@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -70,6 +71,7 @@ public final class MachineTracker implements AutoCloseable {
     private final Consumer<MachineSnapshot> snapshots;
     private final BiConsumer<MachineSnapshot, FaultObservation> faults;
     private final Function<UUID, Set<Kind>> storedFaults;
+    private final BooleanSupplier faultsRestored;
     private final UUID worldId;
     private List<TileEntity> scanTiles = Collections.emptyList();
     private Chunk scanChunk;
@@ -84,11 +86,13 @@ public final class MachineTracker implements AutoCloseable {
     private SampleStats lastStats = new SampleStats(0, 0, 0, 0);
 
     public MachineTracker(WorldServer overworld, Consumer<MachineSnapshot> snapshots,
-        BiConsumer<MachineSnapshot, FaultObservation> faults, Function<UUID, Set<Kind>> storedFaults) {
+        BiConsumer<MachineSnapshot, FaultObservation> faults, Function<UUID, Set<Kind>> storedFaults,
+        BooleanSupplier faultsRestored) {
         this.worldId = MonitorWorldData.getOrCreate(overworld);
         this.snapshots = snapshots;
         this.faults = faults;
         this.storedFaults = storedFaults;
+        this.faultsRestored = faultsRestored;
         enqueueLoadedChunks();
         MinecraftForge.EVENT_BUS.register(this);
         FMLCommonHandler.instance().bus().register(this);
@@ -191,23 +195,32 @@ public final class MachineTracker implements AutoCloseable {
 
     void multiProgress(IGregTechTileEntity tile) {
         if (!(tile instanceof BaseMetaTileEntity)) return;
-        Tracked tracked = byTile.get(tile);
-        if (tracked != null && !tracked.active.isEmpty()) recover(tracked);
+        Tracked tracked = findForProgress((BaseMetaTileEntity) tile);
+        if (tracked != null && (tracked.startupRecoveryPending || !tracked.active.isEmpty())) recover(tracked);
     }
 
     void basicEnergy(MTEBasicMachine machine, boolean success) {
         if (!(machine.getBaseMetaTileEntity() instanceof BaseMetaTileEntity)) return;
         BaseMetaTileEntity tile = (BaseMetaTileEntity) machine.getBaseMetaTileEntity();
-        Tracked tracked = success ? byTile.get(tile) : findOrAdd(tile);
+        Tracked tracked = success ? findForProgress(tile) : findOrAdd(tile);
         if (tracked == null) return;
         Kind kind = tile.isSteampowered() ? Kind.STEAM_SUPPLY_LOSS : Kind.ELECTRIC_POWER_LOSS;
         if (success) {
-            if (tracked.active.contains(kind) && tracked.lastFaultTick != tick) {
+            if ((tracked.active.contains(kind) || tracked.startupRecoveryPending) && tracked.lastFaultTick != tick) {
+                tracked.startupRecoveryPending = false;
                 changeFault(tracked, Change.RECOVERED, kind, null, false);
             }
         } else if (!tracked.active.contains(kind)) {
             changeFault(tracked, Change.STARTED, kind, "drainEnergyForProcess", false);
         }
+    }
+
+    private Tracked findForProgress(BaseMetaTileEntity tile) {
+        Tracked tracked = byTile.get(tile);
+        if (tracked != null) return tracked;
+        UUID previous = ((TrackedMachineIdentity) tile).gtnhmonitor$getId();
+        if (previous == null || (faultsRestored.getAsBoolean() && storedFaults.apply(previous).isEmpty())) return null;
+        return findOrAdd(tile, false);
     }
 
     void shutdown(MTEMultiBlockBase machine, ShutDownReason reason) {
@@ -300,6 +313,7 @@ public final class MachineTracker implements AutoCloseable {
         if (chunk == null) return null;
         TrackedMachineIdentity holder = (TrackedMachineIdentity) tile;
         UUID id = holder.gtnhmonitor$getId();
+        boolean restoredIdentity = id != null && !byId.containsKey(id);
         if (id == null || byId.containsKey(id)) {
             if (id != null) LOG.warn("发现重复机器 UUID {}，为新位置重新分配标识", id);
             id = UUID.randomUUID();
@@ -307,6 +321,7 @@ public final class MachineTracker implements AutoCloseable {
             chunk.setChunkModified();
         }
         Tracked tracked = new Tracked(tile, chunk, id, tick + intervalTicks);
+        tracked.startupRecoveryPending = restoredIdentity && !faultsRestored.getAsBoolean();
         tracked.active.addAll(storedFaults.apply(id));
         byTile.put(tile, tracked);
         byId.put(id, tracked);
@@ -378,7 +393,8 @@ public final class MachineTracker implements AutoCloseable {
         else if (multi instanceof MTEExtendedPowerMultiBlockBase) energy = ((MTEExtendedPowerMultiBlockBase<?>) multi).lEUt;
         else if (multi != null) energy = (long) multi.mEUt;
         if (observeRecovery && multi != null && max > 0 && progress > 0 && progress != tracked.lastProgress
-            && tile.isActive() && tracked.lastFaultTick != tick && !tracked.active.isEmpty()) {
+            && tile.isActive() && tracked.lastFaultTick != tick
+            && (!tracked.active.isEmpty() || tracked.startupRecoveryPending)) {
             // 自定义 runMachine 没有经过通用推进钩子时，实际进度仍可提供恢复证据。
             recover(tracked);
         }
@@ -409,7 +425,13 @@ public final class MachineTracker implements AutoCloseable {
     }
 
     private void recover(Tracked tracked) {
-        for (Kind kind : EnumSet.copyOf(tracked.active)) changeFault(tracked, Change.RECOVERED, kind, null, false);
+        // 旧故障尚未载入时也保留第一次真实推进，供写线程按观察顺序恢复旧故障。
+        EnumSet<Kind> recovered = EnumSet.copyOf(tracked.active);
+        if (tracked.startupRecoveryPending) {
+            recovered.addAll(faultsRestored.getAsBoolean() ? storedFaults.apply(tracked.id) : EnumSet.allOf(Kind.class));
+        }
+        tracked.startupRecoveryPending = false;
+        for (Kind kind : recovered) changeFault(tracked, Change.RECOVERED, kind, null, false);
     }
 
     private void changeFault(Tracked tracked, Change change, Kind kind, String reason, boolean baseline) {
@@ -527,6 +549,7 @@ public final class MachineTracker implements AutoCloseable {
         final Chunk chunk;
         final UUID id;
         final EnumSet<Kind> active = EnumSet.noneOf(Kind.class);
+        boolean startupRecoveryPending;
         long lastFaultTick = -1;
         long nextSampleTick;
         int lastProgress;

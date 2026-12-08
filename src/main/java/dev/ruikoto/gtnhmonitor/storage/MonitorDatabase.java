@@ -206,6 +206,11 @@ public final class MonitorDatabase implements AutoCloseable {
         return DatabaseBackup.lastCompletedAt(path, directory);
     }
 
+    /** 仅统计本模块已发布的 SQLite 备份。 */
+    public long backupBytes(Path directory) throws IOException {
+        return DatabaseBackup.bytes(path, directory);
+    }
+
     /** 原子应用一条故障变化，重复或过时的同机观察无效。 */
     public void record(FaultObservation observation) throws SQLException {
         record(observation, (sql, id, event) -> {});

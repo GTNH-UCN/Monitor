@@ -14,7 +14,7 @@ const faultLabels: Record<string, string> = {
 
 const deliveryLabels: Record<string, string> = {
   sent: '已送达', pending: '排队中', sending: '发送中', retry: '等待重试', collecting: '正在合并',
-  rejected: '拒绝发送', delivery_unknown: '送达未知', suppressed: '冷却抑制',
+  rejected: '拒绝发送', target_unavailable: '目标暂不可用', delivery_unknown: '送达未知', suppressed: '冷却抑制',
   muted: '已静音', cancelled: '已取消', no_targets: '没有接收目标', expired: '已过期',
 }
 

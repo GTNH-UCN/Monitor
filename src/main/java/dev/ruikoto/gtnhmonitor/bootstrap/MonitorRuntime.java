@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -58,10 +59,13 @@ final class MonitorRuntime implements AutoCloseable {
     private final ThreadPoolExecutor writer;
     private final ScheduledExecutorService clock;
     private final AtomicBoolean tickQueued = new AtomicBoolean();
+    private final Object liveLock = new Object();
     private final ConcurrentHashMap<UUID, MachineSnapshot> live = new ConcurrentHashMap<>();
+    private final Set<UUID> inactiveMachines = new LinkedHashSet<>();
     private final ConcurrentHashMap<UUID, MachineSnapshot> dirty = new ConcurrentHashMap<>();
     private final Object faultStateLock = new Object();
     private volatile ConcurrentHashMap<UUID, Set<Kind>> openFaults = new ConcurrentHashMap<>();
+    private volatile boolean faultsRestored;
     private final ArrayBlockingQueue<FaultWrite> faults = new ArrayBlockingQueue<>(4096);
     private final Set<MonitorHttpServer> retiredHttp = ConcurrentHashMap.newKeySet();
     private final AtomicLong droppedFaults = new AtomicLong();
@@ -83,7 +87,7 @@ final class MonitorRuntime implements AutoCloseable {
     private long retryStorageAt;
     private long lastStorageError;
     private volatile long configRevision;
-    private volatile long generation;
+    private final AtomicLong generation = new AtomicLong();
     private volatile String status = "正在加载监控配置";
     private volatile String storageError;
     private volatile UUID worldId;
@@ -94,6 +98,7 @@ final class MonitorRuntime implements AutoCloseable {
     private long qqRetryAt;
     private volatile String qqConfigState = "等待配置";
     private volatile StorageMaintenance.Result storageUsage;
+    private volatile Long backupBytes;
 
     MonitorRuntime(Path configFile, Path serverDir) {
         this.configFile = configFile;
@@ -131,15 +136,28 @@ final class MonitorRuntime implements AutoCloseable {
     }
 
     void publish(MachineSnapshot snapshot) {
-        if (live.size() >= MAX_LIVE && !live.containsKey(snapshot.machineId)) {
-            droppedMachines.incrementAndGet();
-            markGap(snapshot.observedAt);
-            return;
+        synchronized (liveLock) {
+            if ((dirty.size() >= MAX_LIVE && !dirty.containsKey(snapshot.machineId))
+                || (live.size() >= MAX_LIVE && !live.containsKey(snapshot.machineId) && !evictInactiveMachine())) {
+                droppedMachines.incrementAndGet();
+                markGap(snapshot.observedAt);
+                return;
+            }
+            live.put(snapshot.machineId, snapshot);
+            if (snapshot.availability == MachineSnapshot.Availability.LOADED) inactiveMachines.remove(snapshot.machineId);
+            else inactiveMachines.add(snapshot.machineId);
+            MachineSnapshot pending = dirty.put(snapshot.machineId, snapshot);
+            if (pending != null && changesHistory(pending, snapshot)) markGap(pending.observedAt);
+            generation.incrementAndGet();
         }
-        live.put(snapshot.machineId, snapshot);
-        MachineSnapshot pending = dirty.put(snapshot.machineId, snapshot);
-        if (pending != null && changesHistory(pending, snapshot)) markGap(pending.observedAt);
-        generation++;
+    }
+
+    private boolean evictInactiveMachine() {
+        var candidates = inactiveMachines.iterator();
+        if (!candidates.hasNext()) return false;
+        live.remove(candidates.next());
+        candidates.remove();
+        return true;
     }
 
     private static boolean changesHistory(MachineSnapshot first, MachineSnapshot second) {
@@ -175,6 +193,7 @@ final class MonitorRuntime implements AutoCloseable {
             // 写线程尚未开始消费队列。用启动期间的观察覆盖磁盘旧状态，再一次性公布。
             for (FaultWrite pending : faults) foldFault(combined, pending.event);
             openFaults = combined;
+            faultsRestored = true;
         }
     }
 
@@ -182,18 +201,21 @@ final class MonitorRuntime implements AutoCloseable {
         return openFaults.getOrDefault(id, Collections.emptySet());
     }
 
+    boolean faultsRestored() { return faultsRestored; }
+
     Map<UUID, MachineSnapshot> live() { return live; }
     Map<UUID, MonitorHistory.Labels> labels() { return labels; }
     List<Map<String, Object>> coverage() { return coverage; }
     String status() { return status; }
     String storageError() { return storageError; }
+    Long backupBytes() { return backupBytes; }
     StorageMaintenance.Result storageUsage() { return storageUsage; }
     MachineTracker.SampleStats samplingStats() { return samplingStats; }
     String qqConfigState() { return qqConfigState; }
     long droppedFaults() { return droppedFaults.get(); }
     long droppedMachines() { return droppedMachines.get(); }
     long configRevision() { return configRevision; }
-    long generation() { return generation; }
+    long generation() { return generation.get(); }
     boolean storageReady() { return database != null && storageError == null; }
     DashboardAuth auth() { return auth; }
     DisplayAssets assets() { return assets; }
@@ -403,15 +425,19 @@ final class MonitorRuntime implements AutoCloseable {
                 QqStore.initialize(connection);
                 labels = MonitorHistory.labels(connection);
                 for (MachineSnapshot snapshot : MonitorHistory.lastMachines(connection, worldId)) {
-                    if (live.size() >= MAX_LIVE) break;
-                    live.putIfAbsent(snapshot.machineId, snapshot);
+                    synchronized (liveLock) {
+                        if (live.size() >= MAX_LIVE) break;
+                        if (live.putIfAbsent(snapshot.machineId, snapshot) == null) inactiveMachines.add(snapshot.machineId);
+                    }
                 }
+                generation.incrementAndGet();
                 restoreFaults(MonitorHistory.activeKinds(connection));
                 return null;
             });
             database = opened;
             maintenanceAt = now + 60_000;
             storageError = null;
+            updateBackupUsage(opened, candidate.databasePath.resolveSibling("backups"));
             try {
                 backupAt = nextBackup(opened, candidate, now);
             } catch (IOException ex) {
@@ -432,7 +458,7 @@ final class MonitorRuntime implements AutoCloseable {
 
     void refreshLabels() throws Exception {
         labels = requireDatabase().execute(MonitorHistory::labels);
-        generation++;
+        generation.incrementAndGet();
     }
 
     private void enqueueTick() {
@@ -468,6 +494,7 @@ final class MonitorRuntime implements AutoCloseable {
                 maintenanceAt = now + TimeUnit.MINUTES.toMillis(10);
                 storageUsage = current.maintenance(now, config.historyDays, config.dailyDays,
                     config.databaseMiB * 1024L * 1024L);
+                updateBackupUsage(current, config.databasePath.resolveSibling("backups"));
             }
             if (now >= backupAt) performBackup(current, config, now);
         } catch (Exception ex) {
@@ -477,7 +504,21 @@ final class MonitorRuntime implements AutoCloseable {
 
     private Path performBackup(MonitorDatabase db, MonitorConfig cfg, long now) throws IOException, java.sql.SQLException {
         backupAt = now + TimeUnit.HOURS.toMillis(cfg.backupIntervalHours);
-        return db.backup(cfg.databasePath.resolveSibling("backups"), now, cfg.backupsToKeep);
+        Path directory = cfg.databasePath.resolveSibling("backups");
+        try {
+            return db.backup(directory, now, cfg.backupsToKeep);
+        } finally {
+            updateBackupUsage(db, directory);
+        }
+    }
+
+    private void updateBackupUsage(MonitorDatabase db, Path directory) {
+        try {
+            backupBytes = db.backupBytes(directory);
+        } catch (IOException ex) {
+            backupBytes = null;
+            LOG.warn("无法统计监控备份占用", ex);
+        }
     }
 
     private static long nextBackup(MonitorDatabase db, MonitorConfig cfg, long now) throws IOException {
@@ -593,13 +634,21 @@ final class MonitorRuntime implements AutoCloseable {
                 LOG.error("关闭监控数据库失败", ex);
             }
         }
-        qq.close();
     }
 
     @Override
     public void close() {
         clock.shutdownNow();
-        writer.shutdown();
+        try {
+            // QQ 发出的请求仍需使用单写线程保存结果，停服等待有上限。
+            qq.stop().get(5, TimeUnit.SECONDS);
+        } catch (ExecutionException | TimeoutException ex) {
+            LOG.warn("QQ 后台未能在停服等待时间内保存全部投递结果", ex);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } finally {
+            writer.shutdown();
+        }
         try {
             if (!writer.awaitTermination(5, TimeUnit.SECONDS)) {
                 writer.shutdownNow();

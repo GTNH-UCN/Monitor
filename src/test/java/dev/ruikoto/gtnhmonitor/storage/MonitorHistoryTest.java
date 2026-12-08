@@ -267,6 +267,7 @@ class MonitorHistoryTest {
             assertTrue(Files.exists(second));
             assertTrue(Files.exists(third));
             assertEquals(3_000L, db.lastBackupAt(backups).longValue());
+            assertEquals(Files.size(second) + Files.size(third), db.backupBytes(backups));
             assertTrue(Files.exists(unrelated));
             Path restored = Files.copy(third, base.resolve("restored.db"));
             try (MonitorDatabase copy = MonitorDatabase.open(restored, 4_000)) {

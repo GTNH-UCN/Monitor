@@ -81,10 +81,13 @@ public final class QqService implements AutoCloseable {
     private final ScheduledThreadPoolExecutor worker;
     private final ArrayBlockingQueue<Command<?>> commands = new ArrayBlockingQueue<>(64);
     private final ArrayDeque<Reply> replies = new ArrayDeque<>();
+    private final CompletableFuture<Void> stopped = new CompletableFuture<>();
     private final AtomicLong droppedFaults = new AtomicLong();
     private final Object configurationLock = new Object();
     private volatile QqConfig config = QqConfig.disabled();
     private volatile QqConfig desiredConfig = config;
+    private volatile long configurationVersion;
+    private boolean cancelNotifications;
     private volatile boolean faultSendingEnabled;
     private volatile Health health = new Health(false, false, 0, 0, 0, "QQ 已停用");
     private volatile boolean closing;
@@ -125,42 +128,50 @@ public final class QqService implements AutoCloseable {
     /** 应用已接受的配置。返回 false 表示它已被更新的配置取代。 */
     public CompletableFuture<Boolean> configure(QqConfig candidate) {
         Objects.requireNonNull(candidate);
+        long version;
+        boolean cancel;
+        synchronized (configurationLock) {
+            if (candidate != desiredConfig) return CompletableFuture.completedFuture(false);
+            version = configurationVersion;
+            cancel = cancelNotifications;
+        }
         return submit(() -> {
-            if (candidate != desiredConfig) return false;
+            if (version != configurationVersion) return false;
             QqConfig previous = config;
             boolean credentialsChanged = !previous.sameCredentials(candidate);
             if (resultWork != null) flushResult(time.getAsLong());
             boolean updated = storage.execute(connection -> {
-                if (candidate != desiredConfig) return false;
+                if (version != configurationVersion) return false;
                 return QqStore.inTransaction(connection, tx -> {
                     QqStore.initialize(tx);
                     if (claimInterrupted && previous.appId != null) {
                         QqStore.releaseUnsentClaim(tx, previous.appId, time.getAsLong());
                     }
-                    if ((previous.notificationsEnabled() && !candidate.notificationsEnabled())
-                        || !Objects.equals(previous.appId, candidate.appId)) {
-                        if (previous.appId != null) QqStore.recoverInterrupted(tx, previous.appId);
+                    if (previous.appId == null) {
+                        QqStore.cancelPendingOtherAccounts(tx, cancel ? null : candidate.appId);
+                    } else if (cancel || !Objects.equals(previous.appId, candidate.appId)) {
+                        QqStore.recoverInterrupted(tx, previous.appId);
                         QqStore.cancelPending(tx, previous.appId);
                     }
                     if (candidate.appId != null) {
                         QqStore.recoverInterrupted(tx, candidate.appId);
-                        if (!candidate.notificationsEnabled()) QqStore.cancelPending(tx, candidate.appId);
-                    } else if (!candidate.notificationsEnabled()) {
-                        QqStore.cancelWithoutAccount(tx);
+                        if (cancel && previous.appId != null && !previous.appId.equals(candidate.appId)) {
+                            QqStore.cancelPending(tx, candidate.appId);
+                        }
                     }
                     return true;
                 });
             });
             if (!updated) return false;
             claimInterrupted = false;
-            if (candidate != desiredConfig) return false;
+            if (version != configurationVersion) return false;
             boolean replaceGateway = credentialsChanged
                 || (candidate.enabled && (gateway == null || gateway.failedPermanently()));
             QqTransport nextTransport = replaceGateway && candidate.enabled ? transports.apply(candidate) : null;
             QqGateway oldGateway = null;
             synchronized (configurationLock) {
                 // 单写线程可在数据库操作和网关构造期间接受新配置，发布时必须重新检查。
-                if (candidate != desiredConfig || closing) return false;
+                if (version != configurationVersion || closing) return false;
                 if (replaceGateway) {
                     oldGateway = gateway;
                     transport = nextTransport;
@@ -170,6 +181,7 @@ public final class QqService implements AutoCloseable {
                 }
                 config = candidate;
                 faultSendingEnabled = candidate.notificationsEnabled();
+                cancelNotifications = false;
             }
             if (oldGateway != null) oldGateway.close();
             pending = 0;
@@ -183,14 +195,16 @@ public final class QqService implements AutoCloseable {
     public void fenceConfiguration(QqConfig candidate) {
         Objects.requireNonNull(candidate);
         synchronized (configurationLock) {
+            if (candidate == desiredConfig) return;
+            if (!candidate.notificationsEnabled()) cancelNotifications = true;
             if (!candidate.notificationsEnabled() || !config.sameCredentials(candidate)) faultSendingEnabled = false;
             desiredConfig = candidate;
+            configurationVersion++;
         }
     }
 
     /** 使用现有故障写入事务同步登记通知。此方法不会等待网络或 QQ 线程。 */
     public void recordFault(Connection connection, QqFault fault) throws SQLException {
-        if (closing) return;
         QqConfig current;
         boolean allowSending;
         synchronized (configurationLock) {
@@ -307,11 +321,6 @@ public final class QqService implements AutoCloseable {
             requireAdmin(authorized);
             return QqStore.removeGroup(c, configuredAccount(), id);
         }));
-    }
-
-    /** 查询故障相关的脱敏投递诊断。 */
-    public CompletableFuture<List<QqStore.Delivery>> deliveries(long incidentId) {
-        return submit(() -> storage.execute(c -> QqStore.deliveries(c, incidentId)));
     }
 
     /** 显式向已登记且启用的目标测试主动发送。由调用者检查管理员身份。 */
@@ -485,8 +494,13 @@ public final class QqService implements AutoCloseable {
 
     @Override
     public void close() {
+        stop();
+    }
+
+    /** 停止领取新投递，已经发出的请求仍可在存储写线程关闭前登记结果。 */
+    public CompletableFuture<Void> stop() {
         synchronized (commands) {
-            if (closing) return;
+            if (closing) return stopped;
             closing = true;
             Command<?> command;
             while ((command = commands.poll()) != null) {
@@ -494,8 +508,20 @@ public final class QqService implements AutoCloseable {
             }
         }
         // 存储线程也可以发起关闭。不能在这里等待正在使用存储线程的 QQ 操作。
-        worker.execute(this::closeGateway);
+        worker.execute(() -> {
+            try {
+                try {
+                    if (resultWork != null) flushResult(time.getAsLong());
+                } finally {
+                    closeGateway();
+                }
+                stopped.complete(null);
+            } catch (Exception ex) {
+                stopped.completeExceptionally(ex);
+            }
+        });
         worker.shutdown();
+        return stopped;
     }
 
     private final class AccountPersistence implements QqGateway.Persistence {

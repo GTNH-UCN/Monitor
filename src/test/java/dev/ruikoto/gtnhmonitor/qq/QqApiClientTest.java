@@ -79,6 +79,28 @@ class QqApiClientTest {
     }
 
     @Test
+    void onlyEndpointSpecificRejectionsMarkTheRecipientUnavailable() {
+        Fixture fixture = new Fixture();
+        fixture.add(200, "{\"access_token\":\"test_token\",\"expires_in\":7200}");
+        Target group = new Target(Target.Kind.GROUP, "group");
+        Target personal = new Target(Target.Kind.PRIVATE, "user");
+        for (int code : new int[] {40034101, 40054003}) {
+            fixture.add(400, "{\"code\":" + code + "}");
+            assertEquals(SendResult.State.TARGET_UNAVAILABLE, fixture.client.send(group, "测试", null, START).state);
+        }
+        for (int code : new int[] {40054004, 40054013}) {
+            fixture.add(400, "{\"code\":" + code + "}");
+            assertEquals(SendResult.State.TARGET_UNAVAILABLE, fixture.client.send(personal, "测试", null, START).state);
+        }
+        fixture.add(403, "{\"code\":40034105}");
+        fixture.add(400, "{\"code\":40054013}");
+        fixture.add(400, "{\"code\":40054006}");
+        assertEquals(SendResult.State.REJECTED, fixture.client.send(personal, "测试", null, START).state);
+        assertEquals(SendResult.State.REJECTED, fixture.client.send(group, "测试", null, START).state);
+        assertEquals(SendResult.State.RETRY, fixture.client.send(personal, "测试", null, START).state);
+    }
+
+    @Test
     void respectsRetryAfterBeyondAMinuteAndInHttpDateForm() {
         Fixture fixture = new Fixture();
         fixture.add(200, "{\"access_token\":\"test_token\",\"expires_in\":7200}");

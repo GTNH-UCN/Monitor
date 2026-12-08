@@ -118,7 +118,7 @@ final class QqApiClient implements QqTransport {
                 invalidateToken();
                 response = request("POST", endpoint, sendToken(now), body);
             }
-            return classify(response);
+            return classify(response, target.kind);
         } catch (RequestFailure ex) {
             return result(
                 ex.bodyMayBeSent ? SendResult.State.DELIVERY_UNKNOWN : SendResult.State.RETRY,
@@ -140,20 +140,25 @@ final class QqApiClient implements QqTransport {
         }
     }
 
-    private static SendResult classify(Response response) {
-        if (response.status == 429 || "22009".equals(response.platformCode())) {
+    private static SendResult classify(Response response, Target.Kind kind) {
+        String code = response.platformCode();
+        if (response.status == 429 || "22009".equals(code) || "40034100".equals(code) || "40054006".equals(code)) {
             return result(
                 SendResult.State.RETRY,
                 null,
-                response.platformCode(),
+                code,
                 response.traceId,
                 response.retryAfterMillis);
         }
         if (response.status >= 500 || response.status == 408) {
-            return result(SendResult.State.DELIVERY_UNKNOWN, null, response.platformCode(), response.traceId, 0);
+            return result(SendResult.State.DELIVERY_UNKNOWN, null, code, response.traceId, 0);
         }
         if (!response.success() || response.failedBusinessResult()) {
-            return result(SendResult.State.REJECTED, null, response.platformCode(), response.traceId, 0);
+            // 仅采用群聊、单聊发送接口各自明确表示目标失效的官方错误码。
+            boolean unavailable = kind == Target.Kind.GROUP ? "40034101".equals(code) || "40054003".equals(code)
+                : "40054004".equals(code) || "40054013".equals(code);
+            return result(unavailable ? SendResult.State.TARGET_UNAVAILABLE : SendResult.State.REJECTED, null, code,
+                response.traceId, 0);
         }
         String messageId = string(response.body, "id");
         return messageId == null || messageId.length() > 512

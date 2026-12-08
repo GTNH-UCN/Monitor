@@ -68,6 +68,7 @@ interface QqTransport {
             SENT,
             RETRY,
             REJECTED,
+            TARGET_UNAVAILABLE,
             DELIVERY_UNKNOWN
         }
 

@@ -78,6 +78,12 @@ final class DatabaseBackup {
         return parseTimestamp(copies.get(0).getFileName().toString());
     }
 
+    static long bytes(Path source, Path directory) throws IOException {
+        long total = 0;
+        for (Path copy : copies(targetDirectory(source, directory))) total += Files.size(copy);
+        return total;
+    }
+
     private static Path targetDirectory(Path source, Path directory) throws IOException {
         Path target = directory.toAbsolutePath().normalize();
         Path expected = source.getParent().resolve("backups");

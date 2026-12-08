@@ -51,6 +51,9 @@ public final class QqConfig {
         this.botMessagesPerMinute = range(botMessagesPerMinute, 1, 30, "机器人每分钟投递数量");
         this.targetMessagesPerMinute = range(targetMessagesPerMinute, 1, 20, "目标每分钟投递数量");
         this.queueMaxAgeMinutes = range(queueMaxAgeMinutes, 1, 120, "投递排队时间");
+        if (this.aggregateWindowSeconds >= this.queueMaxAgeMinutes * 60) {
+            throw new IllegalArgumentException("故障合并窗口必须短于投递排队时间");
+        }
         EnumSet<FaultObservation.Kind> kinds = EnumSet.noneOf(FaultObservation.Kind.class);
         kinds.addAll(allowedFaultKinds);
         this.allowedFaultKinds = Collections.unmodifiableSet(kinds);

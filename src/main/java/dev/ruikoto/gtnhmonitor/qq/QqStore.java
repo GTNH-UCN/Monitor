@@ -30,6 +30,7 @@ public final class QqStore {
     private static final int MAX_FAULTS_PER_BATCH = 512;
     private static final int MAX_PRIVATE_TARGETS = 256;
     private static final int MAX_GROUP_TARGETS = 32;
+    private static final String TERMINAL_PHASES = "('DONE','CANCELLED','EXPIRED')";
     private static final DateTimeFormatter WHEN = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm 'UTC'")
         .withZone(ZoneOffset.UTC);
 
@@ -375,7 +376,8 @@ public final class QqStore {
             + " ORDER BY id DESC LIMIT 1", config.appId, config.route, now, now, MAX_FAULTS_PER_BATCH);
         if (batch == 0) {
             // 存储不可用或 QQ 长时间离线时限制未发送批次，避免故障风暴占满监控数据库。
-            if (number(connection, "SELECT COUNT(*) FROM qq_batches WHERE app=? AND phase<>'DONE'", config.appId) >= 128) {
+            if (number(connection, "SELECT COUNT(*) FROM qq_batches WHERE app=? AND phase NOT IN " + TERMINAL_PHASES,
+                config.appId) >= 128) {
                 return false;
             }
             batch = number(connection, "INSERT INTO qq_batches(app,phase,route,send_at,expires)"
@@ -397,15 +399,19 @@ public final class QqStore {
         if (app == null) return;
         execute(connection, "UPDATE qq_delivery SET state='CANCELLED',platform_code='qq_disabled' WHERE app=?"
             + " AND state IN ('PENDING','STANDBY')", app);
-        execute(connection, "UPDATE qq_batches SET phase='DONE' WHERE app=? AND phase<>'DONE'", app);
+        execute(connection, "UPDATE qq_batches SET phase='CANCELLED' WHERE app=? AND phase NOT IN " + TERMINAL_PHASES,
+            app);
         execute(connection, "UPDATE qq_faults SET recovery_allowed=0 WHERE app=?", app);
     }
 
-    static void cancelWithoutAccount(Connection connection) throws SQLException {
+    /** 首次应用配置时取消其他账号遗留的未完成投递。保留绑定与历史结果。 */
+    static void cancelPendingOtherAccounts(Connection connection, String keepAccount) throws SQLException {
         List<String> accounts = new ArrayList<>();
         try (PreparedStatement query = query(connection,
-            "SELECT DISTINCT app FROM qq_batches WHERE phase<>'DONE' UNION SELECT DISTINCT app FROM qq_delivery"
-                + " WHERE state IN ('PENDING','STANDBY','SENDING')");
+            "SELECT app FROM qq_batches WHERE phase NOT IN " + TERMINAL_PHASES + " AND app IS NOT ?"
+                + " UNION SELECT app FROM qq_delivery WHERE state IN ('PENDING','STANDBY','SENDING') AND app IS NOT ?"
+                + " UNION SELECT app FROM qq_faults WHERE recovery_allowed<>0 AND app IS NOT ?",
+            keepAccount, keepAccount, keepAccount);
             ResultSet rows = query.executeQuery()) {
             while (rows.next()) accounts.add(rows.getString(1));
         }
@@ -413,7 +419,6 @@ public final class QqStore {
             recoverInterrupted(connection, app);
             cancelPending(connection, app);
         }
-        execute(connection, "UPDATE qq_faults SET recovery_allowed=0 WHERE recovery_allowed<>0");
     }
 
     static void recoverInterrupted(Connection connection, String app) throws SQLException {
@@ -441,16 +446,17 @@ public final class QqStore {
         // 顺序保留最长冷却和最近的通知诊断，长期故障仍由主故障表掌握。
         long limit = now - 30L * 86400000;
         execute(connection, "DELETE FROM qq_delivery WHERE batch IN"
-            + " (SELECT id FROM qq_batches WHERE phase='DONE' AND expires<?)"
+            + " (SELECT id FROM qq_batches WHERE phase IN " + TERMINAL_PHASES + " AND expires<?)"
             + " AND state NOT IN ('PENDING','STANDBY','SENDING') AND expires<?"
             + " AND NOT (app=? AND state='SENT' AND operation='FAULT' AND EXISTS"
             + " (SELECT 1 FROM qq_delivery_faults df JOIN qq_faults f ON f.app=qq_delivery.app"
             + " AND f.incident_id=df.incident_id WHERE df.delivery=qq_delivery.id AND df.state='INCLUDED'"
             + " AND f.removed=0 AND (f.recovered IS NULL OR f.recovered>?)))", limit, limit, app, now - 7_200_000L);
         execute(connection, "DELETE FROM qq_faults WHERE batch IN (SELECT id FROM qq_batches"
-            + " WHERE phase='DONE' AND expires<?) AND NOT EXISTS(SELECT 1 FROM qq_delivery d WHERE d.batch=qq_faults.batch)",
+            + " WHERE phase IN " + TERMINAL_PHASES + " AND expires<?)"
+            + " AND NOT EXISTS(SELECT 1 FROM qq_delivery d WHERE d.batch=qq_faults.batch)",
             limit);
-        execute(connection, "DELETE FROM qq_batches WHERE phase='DONE' AND expires<?"
+        execute(connection, "DELETE FROM qq_batches WHERE phase IN " + TERMINAL_PHASES + " AND expires<?"
             + " AND NOT EXISTS (SELECT 1 FROM qq_faults f WHERE f.batch=qq_batches.id)"
             + " AND NOT EXISTS (SELECT 1 FROM qq_delivery d WHERE d.batch=qq_batches.id)", limit);
     }
@@ -458,7 +464,8 @@ public final class QqStore {
     static void prepare(Connection connection, QqConfig config, Set<UUID> online, long now) throws SQLException {
         execute(connection, "UPDATE qq_delivery SET state='EXPIRED',platform_code='queue_expired'"
             + " WHERE app=? AND state IN ('PENDING','STANDBY') AND expires<=?", config.appId, now);
-        execute(connection, "UPDATE qq_batches SET phase='DONE' WHERE app=? AND expires<=?", config.appId, now);
+        execute(connection, "UPDATE qq_batches SET phase='EXPIRED' WHERE app=? AND expires<=? AND phase NOT IN "
+            + TERMINAL_PHASES, config.appId, now);
         prepareCollecting(connection, config.appId, online, now);
         progressBatches(connection, config.appId);
         prepareRecoveries(connection, config, now);
@@ -603,6 +610,7 @@ public final class QqStore {
 
     static void finish(Connection connection, String app, Work work, SendResult result, long now) throws SQLException {
         int failures = work.attempts + 1;
+        if (result.state == SendResult.State.TARGET_UNAVAILABLE) setAvailability(connection, app, work.target, false);
         if (result.state == SendResult.State.SENT || result.state == SendResult.State.DELIVERY_UNKNOWN) {
             execute(connection, "UPDATE qq_cooldowns SET committed_at=?,reservation=NULL WHERE app=? AND reservation=?",
                 now, app, work.id);
@@ -703,7 +711,8 @@ public final class QqStore {
         return player == null ? null : new Target(Target.Kind.PRIVATE, player);
     }
 
-    static List<Delivery> deliveries(Connection connection, long incidentId) throws SQLException {
+    /** 查询故障的脱敏投递历史，独立于当前机器人是否启用。 */
+    public static List<Delivery> deliveries(Connection connection, long incidentId) throws SQLException {
         List<Delivery> result = new ArrayList<>();
         try (PreparedStatement query = query(connection, "SELECT d.id,d.label,d.operation,d.state,d.platform_code,"
             + " d.trace_id,d.attempted_at,df.state FROM qq_delivery d JOIN qq_delivery_faults df ON d.id=df.delivery"
@@ -722,10 +731,16 @@ public final class QqStore {
                 + " ON b.id=f.batch WHERE f.incident_id=? ORDER BY b.id DESC LIMIT 1", incidentId);
                 ResultSet row = query.executeQuery()) {
                 if (row.next()) {
-                    boolean waiting = !"DONE".equals(row.getString(2));
-                    result.add(new Delivery(
-                        -row.getLong(1), "QQ", "FAULT", waiting ? "COLLECTING" : "NO_TARGETS",
-                        waiting ? null : "no_target_available", null, null));
+                    String phase = row.getString(2);
+                    String status = "COLLECTING";
+                    String code = null;
+                    switch (phase) {
+                        case "DONE": status = "NO_TARGETS"; code = "no_target_available"; break;
+                        case "CANCELLED": status = phase; code = "qq_disabled"; break;
+                        case "EXPIRED": status = phase; code = "queue_expired"; break;
+                        default: break;
+                    }
+                    result.add(new Delivery(-row.getLong(1), "QQ", "FAULT", status, code, null, null));
                 }
             }
         }

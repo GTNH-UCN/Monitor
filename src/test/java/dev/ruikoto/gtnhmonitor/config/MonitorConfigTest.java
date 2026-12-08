@@ -39,6 +39,7 @@ class MonitorConfigTest {
             "{\"storage\":{\"dataDirectory\":\"../alias/world\"}}",
             "{\"web\":{\"bindAddress\":\"0.0.0.0\"}}",
             "{\"web\":{\"port\":18080.5}}",
+            "{\"qq\":{\"aggregateWindowSeconds\":90,\"queueMaxAgeMinutes\":1}}",
             "{\"web\":{\"publicBaseUrl\":\"https://monitor.example:0\"}}",
             "{\"web\":{\"enabled\":\"true\"}}",
             "{\"web\":{\"porrt\":18080}}",

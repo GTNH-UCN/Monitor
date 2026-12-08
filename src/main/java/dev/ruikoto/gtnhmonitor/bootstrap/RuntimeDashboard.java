@@ -1,6 +1,5 @@
 package dev.ruikoto.gtnhmonitor.bootstrap;
 
-import java.io.IOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -20,6 +19,7 @@ import dev.ruikoto.gtnhmonitor.assets.DisplayAssets;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.qq.QqService;
+import dev.ruikoto.gtnhmonitor.qq.QqStore;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 import dev.ruikoto.gtnhmonitor.web.DashboardBackend;
@@ -219,17 +219,12 @@ final class RuntimeDashboard implements DashboardBackend {
             long id = numberPart(request, 2);
             JsonObject view = runtime.read(sql -> {
                 MonitorHistory.Fault fault = MonitorHistory.fault(sql, id);
-                return fault == null ? null : faultView(sql, fault, now);
+                if (fault == null) return null;
+                JsonObject result = faultView(sql, fault, now);
+                result.add("deliveries", JSON.toJsonTree(QqStore.deliveries(sql, id)));
+                return result;
             });
             if (view == null) return error(404, "not_found", "故障记录不存在");
-            if (runtime.config() != null && runtime.config().qq.enabled) {
-                try {
-                    List<?> deliveries = MonitorRuntime.await(runtime.qq().deliveries(id));
-                    view.add("deliveries", JSON.toJsonTree(deliveries));
-                } catch (IOException ex) {
-                    view.addProperty("notification", "投递状态暂时不可用");
-                }
-            }
             return Response.ok(view);
         }
         return method("GET, POST");
@@ -307,8 +302,10 @@ final class RuntimeDashboard implements DashboardBackend {
                 health.addProperty("droppedFaults", runtime.droppedFaults());
                 health.addProperty("droppedMachines", runtime.droppedMachines());
                 health.add("storage", JSON.toJsonTree(runtime.storageUsage()));
+                health.addProperty("backupBytes", runtime.backupBytes());
                 health.add("sampling", JSON.toJsonTree(runtime.samplingStats()));
-                if (runtime.assets() != null) health.add("displayAssets", runtime.assets().manifest());
+                DisplayAssets catalog = runtime.assets();
+                if (catalog != null) health.add("displayAssets", catalog.manifest());
                 health.add("qq", JSON.toJsonTree(runtime.qq().health()));
                 health.addProperty("qqConfigState", runtime.qqConfigState());
                 return Response.ok(health);

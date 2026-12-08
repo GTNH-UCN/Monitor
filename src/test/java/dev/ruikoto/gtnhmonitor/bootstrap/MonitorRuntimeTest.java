@@ -114,6 +114,28 @@ class MonitorRuntimeTest {
         }
     }
 
+    @Test
+    void makesRoomForNewObservationsAfterTheLiveIndexFillsWithOldMachines() throws Exception {
+        Path server = Files.createDirectory(base.resolve("server"));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        try (MonitorRuntime runtime = new MonitorRuntime(server.resolve("gtnhmonitor.json"), server)) {
+            MachineSnapshot removed = machine(world, 0, now);
+            runtime.publish(removed.withAvailability(Availability.REMOVED, now + 1, 2, 2));
+            // 预置占用实时索引的其他已加载机器，避免测试把待持久化队列也填满。
+            for (int i = 1; i < 32_768; i++) {
+                MachineSnapshot loaded = machine(world, i, now);
+                runtime.live().put(loaded.machineId, loaded);
+            }
+            MachineSnapshot newMachine = machine(world, 32_768, now + 2);
+            runtime.publish(newMachine);
+            assertEquals(32_768, runtime.live().size());
+            assertTrue(runtime.live().containsKey(newMachine.machineId));
+            assertFalse(runtime.live().containsKey(removed.machineId));
+            assertEquals(0, runtime.droppedMachines());
+        }
+    }
+
     private static MachineSnapshot machine(UUID world, int position, long now) {
         return new MachineSnapshot(UUID.randomUUID(), world, 0, position, 64, 0, 301, "Macerator",
             "fixture.BasicMachine", Availability.LOADED, Activity.RUNNING, true, null, EnergyKind.EU, now,

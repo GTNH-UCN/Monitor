@@ -82,6 +82,38 @@ class QqStoreTest {
     }
 
     @Test
+    void confirmedRecipientFailureSuppressesLaterSendsUntilAvailabilityReturns() throws Exception {
+        try (Connection c = database()) {
+            QqConfig config = config(QqConfig.Route.PRIVATE_ONLY);
+            bind(c, config.appId, PLAYER, "person_abcdef");
+            Set<UUID> online = Collections.singleton(PLAYER);
+            record(c, config, 1, MACHINE, START, STARTED);
+            QqStore.Work attempt = claim(c, config, online, START + 10000);
+            assertNotNull(attempt);
+            QqStore.finish(c, config.appId, attempt, new SendResult(SendResult.State.TARGET_UNAVAILABLE, null,
+                "40054013", null, 0), START + 10001);
+            assertTrue(QqStore.binding(c, config.appId, PLAYER).bound);
+            assertEquals("TARGET_UNAVAILABLE", QqStore.deliveries(c, 1).get(0).status);
+            record(c, config, 2, UUID.randomUUID(), START + 11000, STARTED);
+            assertNull(claim(c, config, online, START + 21000));
+            QqStore.setAvailability(c, config.appId, attempt.target, true);
+            record(c, config, 3, UUID.randomUUID(), START + 22000, STARTED);
+            assertNotNull(claim(c, config, online, START + 32000));
+        }
+    }
+
+    @Test
+    void expiredUnpreparedBatchReportsExpiryInsteadOfNoTargets() throws Exception {
+        try (Connection c = database()) {
+            QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+            registerGroup(c, config.appId);
+            record(c, config, 1, MACHINE, START, STARTED);
+            assertNull(claim(c, config, Collections.emptySet(), START + 30 * 60000L));
+            assertEquals("EXPIRED", QqStore.deliveries(c, 1).get(0).status);
+        }
+    }
+
+    @Test
     void restartPointsInterruptedSendToUnknownAndPersistsMachineCooldown() throws Exception {
         QqConfig config = config(QqConfig.Route.GROUP_ONLY);
         try (Connection c = database()) {
@@ -211,7 +243,7 @@ class QqStoreTest {
         }
         try (Connection c = database()) {
             QqStore.inTransaction(c, tx -> {
-                QqStore.cancelWithoutAccount(tx);
+                QqStore.cancelPendingOtherAccounts(tx, null);
                 return null;
             });
             assertNull(claim(c, config, Collections.emptySet(), START + 10000));

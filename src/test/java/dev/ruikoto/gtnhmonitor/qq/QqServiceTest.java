@@ -89,7 +89,8 @@ class QqServiceTest {
                 assertEquals("mock_user", fault.target.openId);
                 assertTrue(fault.content.contains("蒸汽压缩机"));
                 assertNull(fault.replyTo);
-                assertTrue(service.deliveries(100).get(8, TimeUnit.SECONDS).stream()
+                service.binding(player).get(8, TimeUnit.SECONDS);
+                assertTrue(writer.execute(db -> QqStore.deliveries(db, 100)).stream()
                     .anyMatch(delivery -> "SENT".equals(delivery.status) && delivery.target.startsWith("QQ 私聊")));
             }
         }
@@ -115,7 +116,7 @@ class QqServiceTest {
                     synchronized (c) {
                         result = task.run(c);
                         pause = watchCancellation.get()
-                            && count(c, "SELECT COUNT(*) FROM qq_batches WHERE phase='DONE'") == 1
+                            && count(c, "SELECT COUNT(*) FROM qq_batches WHERE phase='CANCELLED'") == 1
                             && watchCancellation.compareAndSet(true, false);
                     }
                     if (pause) {
@@ -164,6 +165,102 @@ class QqServiceTest {
         }
     }
 
+    @Test
+    void startupRetiresOtherAccountsAndSupersededDisableStillCancelsQueuedFaults() throws Exception {
+        long now = 1770000100000L;
+        QqConfig accountA = QqStoreTest.config(QqConfig.Route.PRIVATE_ONLY);
+        QqConfig accountB = new QqConfig(true, "5678", "other_test_secret", "测试服", QqConfig.Route.PRIVATE_ONLY,
+            600, 10, true, 20, 10, EnumSet.of(ELECTRIC_POWER_LOSS), 30);
+        try (Connection c = new JDBC().connect("jdbc:sqlite:" + directory.resolve("restart.db"), new Properties())) {
+            QqService.Storage writer = serialized(c);
+            writer.execute(db -> {
+                QqStore.initialize(db);
+                QqStore.recordFault(db, accountA, fault(1, now), now);
+                QqStore.recordFault(db, accountB, fault(2, now), now);
+                return null;
+            });
+            try (QqService service = new QqService(writer, Collections::emptySet, (db, machine, kind, at) -> false,
+                () -> now, ignored -> new LocalTransport())) {
+                service.fenceConfiguration(accountB);
+                assertTrue(service.configure(accountB).get(8, TimeUnit.SECONDS));
+                assertEquals(1L, writer.execute(db -> count(db,
+                    "SELECT COUNT(*) FROM qq_batches WHERE app='1234' AND phase='CANCELLED'")).longValue());
+                assertEquals(1L, writer.execute(db -> count(db,
+                    "SELECT COUNT(*) FROM qq_batches WHERE app='5678' AND phase='COLLECTING'")).longValue());
+                service.fenceConfiguration(QqConfig.disabled());
+                service.fenceConfiguration(accountB);
+                assertTrue(service.configure(accountB).get(8, TimeUnit.SECONDS));
+                assertEquals(1L, writer.execute(db -> count(db,
+                    "SELECT COUNT(*) FROM qq_batches WHERE app='5678' AND phase='CANCELLED'")).longValue());
+            }
+        }
+    }
+
+    @Test
+    void waitsForKnownInFlightResultWhileAcceptingFinalFaultWrites() throws Exception {
+        AtomicLong now = new AtomicLong(1770000100000L);
+        CountDownLatch sending = new CountDownLatch(1);
+        CountDownLatch response = new CountDownLatch(1);
+        QqConfig config = QqStoreTest.config(QqConfig.Route.PRIVATE_ONLY);
+        UUID player = UUID.randomUUID();
+        LocalTransport transport = new LocalTransport() {
+            @Override
+            public SendResult send(Target target, String content, String replyTo, long at) {
+                sending.countDown();
+                try {
+                    if (!response.await(8, TimeUnit.SECONDS)) throw new IllegalStateException("未收到测试响应");
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(ex);
+                }
+                return super.send(target, content, replyTo, at);
+            }
+        };
+        try (Connection c = new JDBC().connect("jdbc:sqlite:" + directory.resolve("stopping.db"), new Properties())) {
+            QqService.Storage writer = serialized(c);
+            try (QqService service = new QqService(writer, () -> Collections.singleton(player),
+                (db, machine, kind, at) -> false, now::get, ignored -> transport)) {
+                service.fenceConfiguration(config);
+                assertTrue(service.configure(config).get(8, TimeUnit.SECONDS));
+                writer.execute(db -> {
+                    String code = QqStore.newCode(db, config.appId, player, false, now.get());
+                    assertTrue(QqStore.consume(db, config.appId, false, code, "mock_user", now.get()).contains("已绑定"));
+                    service.recordFault(db, fault(1, now.get()));
+                    return null;
+                });
+                now.addAndGet(10001);
+                try {
+                    assertTrue(sending.await(8, TimeUnit.SECONDS));
+                    var stopped = service.stop();
+                    assertFalse(stopped.isDone());
+                    writer.execute(db -> {
+                        service.recordFault(db, fault(2, now.get()));
+                        return null;
+                    });
+                    response.countDown();
+                    stopped.get(8, TimeUnit.SECONDS);
+                    assertEquals("SENT", QqStore.deliveries(c, 1).get(0).status);
+                    assertEquals("COLLECTING", QqStore.deliveries(c, 2).get(0).status);
+                } finally {
+                    response.countDown();
+                }
+            }
+        }
+    }
+
+    private static QqService.Storage serialized(Connection connection) {
+        return new QqService.Storage() {
+            @Override
+            public synchronized <T> T execute(QqStore.Transaction<T> task) throws Exception {
+                return task.run(connection);
+            }
+        };
+    }
+
+    private static QqFault fault(long id, long now) {
+        return new QqFault(id, UUID.randomUUID(), "测试研磨机", 0, 0, 64, 0, ELECTRIC_POWER_LOSS, STARTED, now);
+    }
+
     private static long count(Connection c, String sql) throws SQLException {
         try (var query = c.createStatement(); var rows = query.executeQuery(sql)) {
             return rows.getLong(1);
@@ -190,7 +287,7 @@ class QqServiceTest {
         return event.toString();
     }
 
-    private static final class LocalTransport implements QqTransport {
+    private static class LocalTransport implements QqTransport {
 
         final BlockingQueue<Listener> listeners = new LinkedBlockingQueue<>();
         final BlockingQueue<Sent> sent = new LinkedBlockingQueue<>();
