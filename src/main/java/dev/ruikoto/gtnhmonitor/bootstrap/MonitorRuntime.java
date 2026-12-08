@@ -90,7 +90,7 @@ final class MonitorRuntime implements AutoCloseable {
     private volatile MachineTracker.SampleStats samplingStats;
     private QqConfig qqApplied;
     private QqConfig qqAttempt;
-    private CompletableFuture<Void> qqConfiguration;
+    private CompletableFuture<Boolean> qqConfiguration;
     private long qqRetryAt;
     private volatile String qqConfigState = "等待配置";
     private volatile StorageMaintenance.Result storageUsage;
@@ -347,6 +347,7 @@ final class MonitorRuntime implements AutoCloseable {
         assets = candidateAssets;
         closeAssets(oldAssets);
         qq.fenceConfiguration(candidate.qq);
+        qqApplied = null;
         activeConfig = candidate;
         configRevision++;
         qqConfigState = "等待应用";
@@ -373,10 +374,11 @@ final class MonitorRuntime implements AutoCloseable {
         if (qqConfiguration != null) {
             if (!qqConfiguration.isDone()) return;
             try {
-                qqConfiguration.join();
-                qqApplied = qqAttempt;
+                if (qqConfiguration.join() && qqAttempt == candidate.qq) {
+                    qqApplied = qqAttempt;
+                    qqConfigState = "已应用";
+                }
                 qqRetryAt = 0;
-                qqConfigState = "已应用";
             } catch (CompletionException ex) {
                 qqRetryAt = now + 5_000;
                 qqConfigState = "配置尚未应用，等待重试";

@@ -82,8 +82,9 @@ public final class QqService implements AutoCloseable {
     private final ArrayBlockingQueue<Command<?>> commands = new ArrayBlockingQueue<>(64);
     private final ArrayDeque<Reply> replies = new ArrayDeque<>();
     private final AtomicLong droppedFaults = new AtomicLong();
-    private final AtomicLong configRequests = new AtomicLong();
+    private final Object configurationLock = new Object();
     private volatile QqConfig config = QqConfig.disabled();
+    private volatile QqConfig desiredConfig = config;
     private volatile boolean faultSendingEnabled;
     private volatile Health health = new Health(false, false, 0, 0, 0, "QQ 已停用");
     private volatile boolean closing;
@@ -121,17 +122,17 @@ public final class QqService implements AutoCloseable {
         worker.scheduleWithFixedDelay(this::tick, 0, 250, TimeUnit.MILLISECONDS);
     }
 
-    /** 加载账号与投递策略。账号替换后，旧账号的待发任务不会迁移。 */
-    public CompletableFuture<Void> configure(QqConfig candidate) {
+    /** 应用已接受的配置。返回 false 表示它已被更新的配置取代。 */
+    public CompletableFuture<Boolean> configure(QqConfig candidate) {
         Objects.requireNonNull(candidate);
-        long revision = configRequests.incrementAndGet();
-        if (!candidate.notificationsEnabled() || !config.sameCredentials(candidate)) faultSendingEnabled = false;
         return submit(() -> {
+            if (candidate != desiredConfig) return false;
             QqConfig previous = config;
             boolean credentialsChanged = !previous.sameCredentials(candidate);
             if (resultWork != null) flushResult(time.getAsLong());
-            storage.execute(connection -> {
-                QqStore.inTransaction(connection, tx -> {
+            boolean updated = storage.execute(connection -> {
+                if (candidate != desiredConfig) return false;
+                return QqStore.inTransaction(connection, tx -> {
                     QqStore.initialize(tx);
                     if (claimInterrupted && previous.appId != null) {
                         QqStore.releaseUnsentClaim(tx, previous.appId, time.getAsLong());
@@ -147,40 +148,56 @@ public final class QqService implements AutoCloseable {
                     } else if (!candidate.notificationsEnabled()) {
                         QqStore.cancelWithoutAccount(tx);
                     }
-                    return null;
+                    return true;
                 });
-                config = candidate;
-                return null;
             });
+            if (!updated) return false;
             claimInterrupted = false;
-            if (credentialsChanged || (candidate.enabled && (gateway == null || gateway.failedPermanently()))) {
-                closeGateway();
-                replies.clear();
-                if (candidate.enabled) {
-                    transport = transports.apply(candidate);
-                    gateway = new QqGateway(transport, new AccountPersistence(candidate.appId));
+            if (candidate != desiredConfig) return false;
+            boolean replaceGateway = credentialsChanged
+                || (candidate.enabled && (gateway == null || gateway.failedPermanently()));
+            QqTransport nextTransport = replaceGateway && candidate.enabled ? transports.apply(candidate) : null;
+            QqGateway oldGateway = null;
+            synchronized (configurationLock) {
+                // 单写线程可在数据库操作和网关构造期间接受新配置，发布时必须重新检查。
+                if (candidate != desiredConfig || closing) return false;
+                if (replaceGateway) {
+                    oldGateway = gateway;
+                    transport = nextTransport;
+                    gateway = nextTransport == null ? null : new QqGateway(nextTransport,
+                        new AccountPersistence(candidate.appId));
+                    replies.clear();
                 }
+                config = candidate;
+                faultSendingEnabled = candidate.notificationsEnabled();
             }
+            if (oldGateway != null) oldGateway.close();
             pending = 0;
             nextStatus = 0;
-            if (revision == configRequests.get()) faultSendingEnabled = candidate.notificationsEnabled();
             publish(null);
-            return null;
+            return true;
         });
     }
 
     /** 在候选配置仍等待后台应用时，禁止旧凭据或已停用的策略继续新投递。 */
     public void fenceConfiguration(QqConfig candidate) {
-        if (!candidate.notificationsEnabled() || !config.sameCredentials(candidate)) {
-            configRequests.incrementAndGet();
-            faultSendingEnabled = false;
+        Objects.requireNonNull(candidate);
+        synchronized (configurationLock) {
+            if (!candidate.notificationsEnabled() || !config.sameCredentials(candidate)) faultSendingEnabled = false;
+            desiredConfig = candidate;
         }
     }
 
     /** 使用现有故障写入事务同步登记通知。此方法不会等待网络或 QQ 线程。 */
     public void recordFault(Connection connection, QqFault fault) throws SQLException {
         if (closing) return;
-        if (!QqStore.recordFault(connection, config, fault, time.getAsLong(), faultSendingEnabled)) {
+        QqConfig current;
+        boolean allowSending;
+        synchronized (configurationLock) {
+            current = config;
+            allowSending = faultSendingEnabled;
+        }
+        if (!QqStore.recordFault(connection, current, fault, time.getAsLong(), allowSending)) {
             droppedFaults.incrementAndGet();
         }
     }
@@ -309,6 +326,7 @@ public final class QqService implements AutoCloseable {
             long now = time.getAsLong();
             Target target = write(connection -> {
                 requireAdmin(authorized);
+                enabledAccount();
                 Target found = QqStore.testTarget(connection, app, aliasOrId);
                 if (found == null) throw new IllegalArgumentException("找不到可用的 QQ 通知目标");
                 if (QqStore.limitUntil(connection, config, found, now) > now) {
@@ -318,6 +336,7 @@ public final class QqService implements AutoCloseable {
                 return found;
             });
             requireAdmin(authorized);
+            enabledAccount();
             return new TestResult(transport.send(target, "【GTNH Monitor】主动通知测试", null, now));
         });
     }
@@ -336,6 +355,7 @@ public final class QqService implements AutoCloseable {
     }
 
     private String configuredAccount() {
+        if (!accountAvailable()) throw new IllegalStateException("QQ 账号正在切换或关闭");
         if (config.appId == null) throw new IllegalStateException("QQ 账号尚未配置");
         return config.appId;
     }
@@ -345,6 +365,10 @@ public final class QqService implements AutoCloseable {
         return configuredAccount();
     }
 
+    private boolean accountAvailable() {
+        return !closing && config.sameCredentials(desiredConfig);
+    }
+
     private void tick() {
         if (closing) return;
         for (int i = 0; i < 8; i++) {
@@ -352,7 +376,7 @@ public final class QqService implements AutoCloseable {
             if (command == null) break;
             command.run();
         }
-        if (!config.enabled || closing || transport == null || gateway == null) return;
+        if (!config.enabled || !accountAvailable() || transport == null || gateway == null) return;
         long now = time.getAsLong();
         gateway.step(now);
         try {
@@ -379,13 +403,14 @@ public final class QqService implements AutoCloseable {
     private boolean sendReply(long now) throws Exception {
         while (!replies.isEmpty() && replies.peekFirst().expires <= now) replies.removeFirst();
         Reply reply = replies.peekFirst();
-        if (reply == null || closing) return false;
+        if (reply == null || !accountAvailable()) return false;
         boolean allowed = write(c -> {
+            if (!accountAvailable()) return false;
             if (QqStore.limitUntil(c, config, reply.target, now) > now) return false;
             QqStore.logDispatch(c, config.appId, reply.target, now);
             return true;
         });
-        if (!allowed) return false;
+        if (!allowed || !accountAvailable()) return false;
         replies.removeFirst();
         transport.send(reply.target, reply.content, reply.messageId, now);
         return true;
@@ -398,6 +423,7 @@ public final class QqService implements AutoCloseable {
         try {
             work = write(c -> {
                 if (recoverClaim) QqStore.releaseUnsentClaim(c, config.appId, now);
+                if (!faultSendingEnabled || closing) return null;
                 QqStore.prepare(c, config, snapshot, now);
                 return QqStore.claim(c, config, snapshot, mute, now);
             });
@@ -497,6 +523,8 @@ public final class QqService implements AutoCloseable {
         public void dispatch(QqGateway.Session session, String type, JsonObject data) throws Exception {
             long now = time.getAsLong();
             Reply reply = write(c -> {
+                // 账号切换期间交由网关重连，避免消费尚未持久化的事件序号。
+                configuredAccount();
                 Reply response = processEvent(c, app, type, data, now);
                 QqStore.saveSession(c, app, session);
                 return response;

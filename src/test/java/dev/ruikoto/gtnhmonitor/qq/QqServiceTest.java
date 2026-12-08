@@ -11,12 +11,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.net.URI;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
@@ -49,7 +54,8 @@ class QqServiceTest {
             try (QqService service = new QqService(
                 writer, () -> Collections.singleton(player), (db, machine, kind, at) -> false, now::get,
                 ignored -> transport)) {
-                service.configure(config).get(8, TimeUnit.SECONDS);
+                service.fenceConfiguration(config);
+                assertTrue(service.configure(config).get(8, TimeUnit.SECONDS));
                 QqTransport.Listener socket = transport.listeners.poll(8, TimeUnit.SECONDS);
                 assertNotNull(socket, "service should start its outbound gateway");
                 socket.message("{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}");
@@ -86,6 +92,81 @@ class QqServiceTest {
                 assertTrue(service.deliveries(100).get(8, TimeUnit.SECONDS).stream()
                     .anyMatch(delivery -> "SENT".equals(delivery.status) && delivery.target.startsWith("QQ 私聊")));
             }
+        }
+    }
+
+    @Test
+    void cancelledAccountCannotPublishItsGatewayAfterStorageFinishes() throws Exception {
+        long now = 1770000100000L;
+        LocalTransport original = new LocalTransport();
+        BlockingQueue<String> builtAccounts = new LinkedBlockingQueue<>();
+        QqConfig accountA = QqStoreTest.config(QqConfig.Route.PRIVATE_ONLY);
+        QqConfig accountB = new QqConfig(true, "5678", "other_test_secret", "测试服", QqConfig.Route.PRIVATE_ONLY,
+            600, 0, true, 20, 10, EnumSet.of(ELECTRIC_POWER_LOSS), 30);
+        AtomicBoolean watchCancellation = new AtomicBoolean();
+        CountDownLatch committed = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (Connection c = new JDBC().connect("jdbc:sqlite:" + directory.resolve("config.db"), new Properties())) {
+            QqService.Storage writer = new QqService.Storage() {
+                @Override
+                public <T> T execute(QqStore.Transaction<T> task) throws Exception {
+                    T result;
+                    boolean pause;
+                    synchronized (c) {
+                        result = task.run(c);
+                        pause = watchCancellation.get()
+                            && count(c, "SELECT COUNT(*) FROM qq_batches WHERE phase='DONE'") == 1
+                            && watchCancellation.compareAndSet(true, false);
+                    }
+                    if (pause) {
+                        committed.countDown();
+                        if (!release.await(8, TimeUnit.SECONDS)) throw new IllegalStateException("回退配置未及时到达");
+                    }
+                    return result;
+                }
+            };
+            try (QqService service = new QqService(writer, Collections::emptySet, (db, machine, kind, at) -> false, () -> now,
+                config -> {
+                    builtAccounts.add(config.appId);
+                    return original;
+                })) {
+                service.fenceConfiguration(accountA);
+                assertTrue(service.configure(accountA).get(8, TimeUnit.SECONDS));
+                assertNotNull(original.listeners.poll(8, TimeUnit.SECONDS));
+                synchronized (c) {
+                    service.recordFault(c, new QqFault(1, UUID.randomUUID(), "原账号故障", 0, 0, 64, 0,
+                        ELECTRIC_POWER_LOSS, STARTED, now));
+                }
+                service.fenceConfiguration(accountB);
+                // 在数据库事务已提交、QQ 工作线程尚未发布账号 B 时接受回退。
+                watchCancellation.set(true);
+                var obsolete = service.configure(accountB);
+                try {
+                    assertTrue(committed.await(8, TimeUnit.SECONDS));
+                    service.fenceConfiguration(accountA);
+                } finally {
+                    release.countDown();
+                }
+                assertFalse(obsolete.get(8, TimeUnit.SECONDS));
+                synchronized (c) {
+                    service.recordFault(c, new QqFault(2, UUID.randomUUID(), "等待回退", 0, 0, 64, 0,
+                        ELECTRIC_POWER_LOSS, STARTED, now));
+                    assertEquals(0, count(c, "SELECT COUNT(*) FROM qq_faults WHERE incident_id=2"));
+                }
+                assertTrue(service.configure(accountA).get(8, TimeUnit.SECONDS));
+                assertEquals(Collections.singletonList(accountA.appId), new ArrayList<>(builtAccounts));
+                synchronized (c) {
+                    service.recordFault(c, new QqFault(3, UUID.randomUUID(), "回退已应用", 0, 0, 64, 0,
+                        ELECTRIC_POWER_LOSS, STARTED, now));
+                    assertEquals(1, count(c, "SELECT COUNT(*) FROM qq_faults WHERE incident_id=3 AND app='1234'"));
+                }
+            }
+        }
+    }
+
+    private static long count(Connection c, String sql) throws SQLException {
+        try (var query = c.createStatement(); var rows = query.executeQuery(sql)) {
+            return rows.getLong(1);
         }
     }
 
