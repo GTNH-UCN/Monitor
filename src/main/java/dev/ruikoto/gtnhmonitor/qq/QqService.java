@@ -169,6 +169,14 @@ public final class QqService implements AutoCloseable {
         });
     }
 
+    /** 在候选配置仍等待后台应用时，禁止旧凭据或已停用的策略继续新投递。 */
+    public void fenceConfiguration(QqConfig candidate) {
+        if (!candidate.notificationsEnabled() || !config.sameCredentials(candidate)) {
+            configRequests.incrementAndGet();
+            faultSendingEnabled = false;
+        }
+    }
+
     /** 使用现有故障写入事务同步登记通知。此方法不会等待网络或 QQ 线程。 */
     public void recordFault(Connection connection, QqFault fault) throws SQLException {
         if (closing) return;
@@ -197,15 +205,36 @@ public final class QqService implements AutoCloseable {
     }
 
     public CompletableFuture<String> bindingCode(UUID player) {
-        return submit(() -> write(c -> QqStore.newCode(c, enabledAccount(), player, false, time.getAsLong())));
+        return bindingCode(player, () -> true);
+    }
+
+    public CompletableFuture<String> bindingCode(UUID player, BooleanSupplier session) {
+        return submit(() -> write(c -> {
+            requireSession(session);
+            return QqStore.newCode(c, enabledAccount(), player, false, time.getAsLong());
+        }));
     }
 
     public CompletableFuture<QqStore.Binding> preferences(UUID player, boolean enabled) {
-        return submit(() -> write(c -> QqStore.preferences(c, configuredAccount(), player, enabled)));
+        return preferences(player, enabled, () -> true);
+    }
+
+    public CompletableFuture<QqStore.Binding> preferences(UUID player, boolean enabled, BooleanSupplier session) {
+        return submit(() -> write(c -> {
+            requireSession(session);
+            return QqStore.preferences(c, configuredAccount(), player, enabled);
+        }));
     }
 
     public CompletableFuture<Boolean> unbind(UUID player) {
-        return submit(() -> write(c -> QqStore.unbind(c, configuredAccount(), player)));
+        return unbind(player, () -> true);
+    }
+
+    public CompletableFuture<Boolean> unbind(UUID player, BooleanSupplier session) {
+        return submit(() -> write(c -> {
+            requireSession(session);
+            return QqStore.unbind(c, configuredAccount(), player);
+        }));
     }
 
     /** 在同一事务内撤销绑定并记录管理审计。 */
@@ -295,6 +324,15 @@ public final class QqService implements AutoCloseable {
 
     private static void requireAdmin(BooleanSupplier authorized) {
         if (!authorized.getAsBoolean()) throw new SecurityException("需要独立的监控管理员权限");
+    }
+
+    private static void requireSession(BooleanSupplier session) {
+        if (!session.getAsBoolean()) throw new StaleSession();
+    }
+
+    public static final class StaleSession extends SecurityException {
+
+        private StaleSession() { super("会话已失效，请重新登录"); }
     }
 
     private String configuredAccount() {

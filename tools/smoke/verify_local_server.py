@@ -7,6 +7,7 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import errno
 import fcntl
+import hashlib
 import http.client
 import json
 from pathlib import Path
@@ -30,6 +31,8 @@ BOOTSTRAP = "lwjgl3ify-forgePatches.jar"
 COORDINATES = (0, 64, 0)
 RECIPE_COORDINATES = (1, 64, 0)
 STEAM_COORDINATES = (2, 64, 0)
+STEAM_OWNERLESS_COORDINATES = (3, 64, 0)
+STEAM_BASELINE_COORDINATES = (4, 64, 0)
 MACERATOR_LV = 301
 END_STONE = 121
 GT_NBT_VERSION = 509054277
@@ -306,32 +309,56 @@ def build_steam_fixture(fixture: Path, javac: Path, output: Path) -> Path:
 
 def verify_steam(server: LocalServer, database: Path) -> None:
     position = " ".join(map(str, STEAM_COORDINATES))
-    server.command(f"setblock {position} gregtech:gt.blockmachines 0 replace {{mID:{STEAM_MACERATOR}s,mWorks:0b}}")
+    # 通过控制台放置的机器也需要有效属主，让 GT 自带的停机通知能查找玩家队伍。
+    offline_uuid = uuid.UUID(
+        bytes=hashlib.md5(f"OfflinePlayer:{USERNAME}".encode("utf-8"), usedforsecurity=False).digest(), version=3,
+    )
+    server.command(
+        f"setblock {position} gregtech:gt.blockmachines 0 replace "
+        f'{{mID:{STEAM_MACERATOR}s,mWorks:0b,mOwnerName:"{USERNAME}",mOwnerUuid:"{offline_uuid}"}}'
+    )
     server.wait_for(
         "空蒸汽供应触发 GT 自身 POWER_LOSS",
         lambda: "GTMon Steam Fixture: GT running tick recorded POWER_LOSS" in server.tail(),
         seconds=45,
     )
+    verify_steam_incident(server, database, STEAM_COORDINATES, baseline=False)
+
+    position = " ".join(map(str, STEAM_OWNERLESS_COORDINATES))
+    server.command(f"setblock {position} gregtech:gt.blockmachines 0 replace {{mID:{STEAM_MACERATOR}s,mWorks:0b}}")
+    server.wait_for(
+        "无属主的机器在 GT 原生通知异常前已记下 POWER_LOSS",
+        lambda: "GTMon Steam Fixture: GT set POWER_LOSS before its ownerless notification failed" in server.tail(),
+        seconds=45,
+    )
+    verify_steam_incident(server, database, STEAM_OWNERLESS_COORDINATES, baseline=False)
+
+    position = " ".join(map(str, STEAM_BASELINE_COORDINATES))
+    server.command(
+        f"setblock {position} gregtech:gt.blockmachines 0 replace "
+        f'{{mID:{STEAM_MACERATOR}s,mWorks:0b,mWasShutdown:1b,shutDownReasonID:"simple_result",'
+        'shutDownReason:{key:"power_loss",wasCritical:1b}}'
+    )
+    verify_steam_incident(server, database, STEAM_BASELINE_COORDINATES, baseline=True)
+    print("真实 GT 缺汽、原生通知异常和已有停机 NBT 均正确记录蒸汽不足", flush=True)
+
+
+def verify_steam_incident(server: LocalServer, database: Path, coordinates: tuple[int, int, int], *,
+                          baseline: bool) -> None:
     records = server.wait_for(
-        "Monitor 记录蒸汽供能故障",
+        f"Monitor 记录 {coordinates} 蒸汽供能故障",
         lambda: sql_rows(
             database,
             "SELECT m.energy_kind,f.kind,f.gt_reason,f.baseline FROM machines m JOIN fault_incidents f USING(machine_id)"
-            " WHERE m.dimension=0 AND m.x=? AND m.y=? AND m.z=? AND m.meta_id=? AND f.kind='STEAM_SUPPLY_LOSS'",
-            (*STEAM_COORDINATES, STEAM_MACERATOR),
+            " WHERE m.dimension=0 AND m.x=? AND m.y=? AND m.z=? AND m.meta_id=? ORDER BY f.id",
+            (*coordinates, STEAM_MACERATOR),
         ),
         seconds=35,
     )
-    electricity = sql_rows(
-        database,
-        "SELECT f.id FROM machines m JOIN fault_incidents f USING(machine_id)"
-        " WHERE m.dimension=0 AND m.x=? AND m.y=? AND m.z=? AND m.meta_id=? AND f.kind='ELECTRIC_POWER_LOSS'",
-        (*STEAM_COORDINATES, STEAM_MACERATOR),
+    check(
+        [tuple(record) for record in records] == [("STEAM", "STEAM_SUPPLY_LOSS", "power_loss", int(baseline))],
+        f"{coordinates} 的蒸汽故障分类、原始原因、基线或数量错误：{[dict(record) for record in records]}",
     )
-    check(len(records) == 1 and records[0]["energy_kind"] == "STEAM" and records[0]["baseline"] == 0
-          and records[0]["gt_reason"] == "power_loss"
-          and not electricity, "GT 蒸汽不足发生误分类或重复告警")
-    print("空蒸汽供应触发真实 GT POWER_LOSS，监控记录蒸汽不足，无电力不足误报", flush=True)
 
 
 def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runtime: bool,

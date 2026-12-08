@@ -12,6 +12,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.Properties;
+import java.util.EnumSet;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
@@ -81,6 +82,35 @@ class MonitorRuntimeTest {
             MonitorRuntime.await(runtime.setting("sampling.intervalMs", new JsonPrimitive(2000), () -> true));
             assertEquals(2000, runtime.config().samplingIntervalMs);
             assertTrue(new String(Files.readAllBytes(config), StandardCharsets.UTF_8).contains("2000"));
+        }
+    }
+
+    @Test
+    void restoresFaultKindsAndReplaysObservationsDuringStorageStartup() throws Exception {
+        Path server = Files.createDirectory(base.resolve("server"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot one = machine(world, 1, now);
+        MachineSnapshot two = machine(world, 2, now);
+        try (MonitorRuntime first = new MonitorRuntime(config, server)) {
+            MonitorRuntime.await(first.reload());
+            for (MachineSnapshot machine : new MachineSnapshot[] {one, two}) {
+                first.publish(machine);
+                first.fault(machine, new FaultObservation(machine.machineId, 2, 2, now, FaultObservation.Change.STARTED,
+                    FaultObservation.Kind.ELECTRIC_POWER_LOSS, "power_loss"));
+            }
+        }
+        try (MonitorRuntime next = new MonitorRuntime(config, server)) {
+            next.fault(one, new FaultObservation(one.machineId, 1, 1, now + 1, FaultObservation.Change.STARTED,
+                FaultObservation.Kind.STRUCTURE_INCOMPLETE, "structure_incomplete"));
+            next.fault(two, new FaultObservation(two.machineId, 1, 1, now + 1, FaultObservation.Change.RECOVERED,
+                FaultObservation.Kind.ELECTRIC_POWER_LOSS, null));
+            MonitorRuntime.await(next.reload());
+            assertEquals(EnumSet.of(FaultObservation.Kind.ELECTRIC_POWER_LOSS, FaultObservation.Kind.STRUCTURE_INCOMPLETE),
+                next.openKinds(one.machineId));
+            assertTrue(next.openKinds(two.machineId).isEmpty());
         }
     }
 

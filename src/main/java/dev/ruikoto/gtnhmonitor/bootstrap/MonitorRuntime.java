@@ -12,6 +12,7 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -38,6 +39,7 @@ import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.qq.QqFault;
+import dev.ruikoto.gtnhmonitor.qq.QqConfig;
 import dev.ruikoto.gtnhmonitor.qq.QqService;
 import dev.ruikoto.gtnhmonitor.qq.QqStore;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
@@ -58,7 +60,8 @@ final class MonitorRuntime implements AutoCloseable {
     private final AtomicBoolean tickQueued = new AtomicBoolean();
     private final ConcurrentHashMap<UUID, MachineSnapshot> live = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, MachineSnapshot> dirty = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<UUID, Set<Kind>> openFaults = new ConcurrentHashMap<>();
+    private final Object faultStateLock = new Object();
+    private volatile ConcurrentHashMap<UUID, Set<Kind>> openFaults = new ConcurrentHashMap<>();
     private final ArrayBlockingQueue<FaultWrite> faults = new ArrayBlockingQueue<>(4096);
     private final Set<MonitorHttpServer> retiredHttp = ConcurrentHashMap.newKeySet();
     private final AtomicLong droppedFaults = new AtomicLong();
@@ -85,6 +88,11 @@ final class MonitorRuntime implements AutoCloseable {
     private volatile String storageError;
     private volatile UUID worldId;
     private volatile MachineTracker.SampleStats samplingStats;
+    private QqConfig qqApplied;
+    private QqConfig qqAttempt;
+    private CompletableFuture<Void> qqConfiguration;
+    private long qqRetryAt;
+    private volatile String qqConfigState = "等待配置";
     private volatile StorageMaintenance.Result storageUsage;
 
     MonitorRuntime(Path configFile, Path serverDir) {
@@ -141,7 +149,17 @@ final class MonitorRuntime implements AutoCloseable {
     }
 
     void fault(MachineSnapshot snapshot, FaultObservation observation) {
-        openFaults.compute(observation.machineId, (id, old) -> {
+        synchronized (faultStateLock) {
+            foldFault(openFaults, observation);
+            if (!faults.offer(new FaultWrite(snapshot, observation))) {
+                droppedFaults.incrementAndGet();
+                markGap(observation.observedAt);
+            }
+        }
+    }
+
+    private static void foldFault(Map<UUID, Set<Kind>> states, FaultObservation observation) {
+        states.compute(observation.machineId, (id, old) -> {
             if (observation.change == FaultObservation.Change.REMOVED) return null;
             EnumSet<Kind> next = EnumSet.noneOf(Kind.class);
             if (old != null) next.addAll(old);
@@ -149,9 +167,14 @@ final class MonitorRuntime implements AutoCloseable {
             else next.remove(observation.kind);
             return next.isEmpty() ? null : Collections.unmodifiableSet(next);
         });
-        if (!faults.offer(new FaultWrite(snapshot, observation))) {
-            droppedFaults.incrementAndGet();
-            markGap(observation.observedAt);
+    }
+
+    private void restoreFaults(Map<UUID, Set<Kind>> saved) {
+        ConcurrentHashMap<UUID, Set<Kind>> combined = new ConcurrentHashMap<>(saved);
+        synchronized (faultStateLock) {
+            // 写线程尚未开始消费队列。用启动期间的观察覆盖磁盘旧状态，再一次性公布。
+            for (FaultWrite pending : faults) foldFault(combined, pending.event);
+            openFaults = combined;
         }
     }
 
@@ -166,6 +189,7 @@ final class MonitorRuntime implements AutoCloseable {
     String storageError() { return storageError; }
     StorageMaintenance.Result storageUsage() { return storageUsage; }
     MachineTracker.SampleStats samplingStats() { return samplingStats; }
+    String qqConfigState() { return qqConfigState; }
     long droppedFaults() { return droppedFaults.get(); }
     long droppedMachines() { return droppedMachines.get(); }
     long configRevision() { return configRevision; }
@@ -322,8 +346,10 @@ final class MonitorRuntime implements AutoCloseable {
         DisplayAssets oldAssets = assets;
         assets = candidateAssets;
         closeAssets(oldAssets);
+        qq.fenceConfiguration(candidate.qq);
         activeConfig = candidate;
         configRevision++;
+        qqConfigState = "等待应用";
         if (replacement != null || !candidate.webEnabled) {
             if (web != null) retire(web);
             web = replacement;
@@ -336,18 +362,33 @@ final class MonitorRuntime implements AutoCloseable {
                 reportStorage(ex);
             }
         }
-        configureQq(candidate);
+        reconcileQq(candidate, System.currentTimeMillis());
         status = (web == null ? "HTTP 未监听" : "HTTP 监听 " + web.address())
             + (database == null ? "，数据库未就绪" : "，数据库就绪") + (webError == null ? "" : "。" + webError);
         LOG.info("配置已应用，{}", status);
         return status;
     }
 
-    private void configureQq(MonitorConfig candidate) {
-        if (database == null) return;
-        qq.configure(candidate.qq).whenComplete((result, error) -> {
-            if (error != null) LOG.warn("QQ 配置尚未应用：{}", error.getMessage());
-        });
+    private void reconcileQq(MonitorConfig candidate, long now) {
+        if (qqConfiguration != null) {
+            if (!qqConfiguration.isDone()) return;
+            try {
+                qqConfiguration.join();
+                qqApplied = qqAttempt;
+                qqRetryAt = 0;
+                qqConfigState = "已应用";
+            } catch (CompletionException ex) {
+                qqRetryAt = now + 5_000;
+                qqConfigState = "配置尚未应用，等待重试";
+                LOG.warn("QQ 配置尚未应用：{}", ex.getCause() == null ? ex.getMessage() : ex.getCause().getMessage());
+            } finally {
+                qqConfiguration = null;
+            }
+        }
+        if (database == null || qqApplied == candidate.qq || (qqAttempt == candidate.qq && now < qqRetryAt)) return;
+        qqAttempt = candidate.qq;
+        qqConfiguration = qq.configure(qqAttempt);
+        qqConfigState = "正在应用";
     }
 
     private void openStorage(MonitorConfig candidate, long now) {
@@ -363,7 +404,7 @@ final class MonitorRuntime implements AutoCloseable {
                     if (live.size() >= MAX_LIVE) break;
                     live.putIfAbsent(snapshot.machineId, snapshot);
                 }
-                MonitorHistory.activeKinds(connection).forEach(openFaults::putIfAbsent);
+                restoreFaults(MonitorHistory.activeKinds(connection));
                 return null;
             });
             database = opened;
@@ -414,10 +455,10 @@ final class MonitorRuntime implements AutoCloseable {
         if (database == null) {
             if (now < retryStorageAt) return;
             openStorage(config, now);
-            configureQq(config);
         }
         MonitorDatabase current = database;
         if (current == null) return;
+        reconcileQq(config, now);
         try {
             flush(current, config, now);
             storageError = null;

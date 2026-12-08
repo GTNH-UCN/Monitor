@@ -48,10 +48,14 @@ public abstract class MultiBlockShutdownMixin implements MultiBlockRecipeAccess 
 
     @Inject(
         method = "stopMachine(Lgregtech/api/util/shutdown/ShutDownReason;)V",
-        at = @At("RETURN"),
+        at = @At(
+            value = "INVOKE",
+            target = "Lgregtech/api/interfaces/tileentity/IGregTechTileEntity;disableWorking()V",
+            shift = At.Shift.AFTER),
         require = 1,
         allow = 1)
     private void gtnhmonitor$observeShutdown(ShutDownReason reason, CallbackInfo callback) {
+        // GT 此时已保存停机原因，原生玩家提示是否成功与该次故障无关。
         GregTechObservations.onShutdown((MTEMultiBlockBase) (Object) this, reason);
     }
 }

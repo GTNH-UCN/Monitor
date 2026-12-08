@@ -64,9 +64,17 @@ class DashboardAuthTest {
         assertTrue(after.admin);
         assertTrue(reopened.isSessionActive(after.sessionId, player));
         assertFalse(reopened.isSessionActive(after.sessionId, UUID.randomUUID()));
+        DashboardAuth.ChallengeView other = reopened.createChallenge(null);
+        assertTrue(reopened.confirm(other.code, UUID.randomUUID(), "Bob"));
+        String otherToken = reopened.claim(other.browserToken).sessionToken;
+        DashboardAuth.Principal target = reopened.authenticate(otherToken);
+        assertNotNull(target);
         assertTrue(reopened.setAdmin(player, false));
+        assertEquals(DashboardAuth.RevokeStatus.NOT_ADMIN, reopened.revokeSessionAs(after, target.sessionId));
         assertFalse(reopened.authenticate(raw).admin);
         assertTrue(reopened.revokeSession(after.sessionId));
+        assertEquals(DashboardAuth.RevokeStatus.NO_SESSION, reopened.revokeSessionAs(after, target.sessionId));
+        assertNotNull(reopened.authenticate(otherToken));
         assertFalse(reopened.isSessionActive(after.sessionId, player));
         assertNull(DashboardAuth.open(file).authenticate(raw));
     }

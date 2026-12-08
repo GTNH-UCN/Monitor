@@ -217,7 +217,7 @@ public final class MachineTracker implements AutoCloseable {
         if (kind == null) return;
         Tracked tracked = findOrAdd(tile, false);
         if (tracked != null && !tracked.active.contains(kind)) {
-            changeFault(tracked, Change.STARTED, kind, reason.getID(), false);
+            changeFault(tracked, Change.STARTED, kind, reasonCode(reason), false);
         }
     }
 
@@ -321,7 +321,7 @@ public final class MachineTracker implements AutoCloseable {
             ShutDownReason reason = tile.getLastShutDownReason();
             Kind kind = classify(tile, machine, reason);
             if (kind != null && !tracked.active.contains(kind)) {
-                changeFault(tracked, Change.STARTED, kind, reason.getID(), true);
+                changeFault(tracked, Change.STARTED, kind, reasonCode(reason), true);
             }
         }
         return tracked;
@@ -426,22 +426,35 @@ public final class MachineTracker implements AutoCloseable {
     }
 
     private static Kind classify(BaseMetaTileEntity tile, IMetaTileEntity machine, ShutDownReason reason) {
-        if (reason == null || reason == ShutDownReasonRegistry.NONE || reason == ShutDownReasonRegistry.CRITICAL_NONE) {
+        if (reason == null) return null;
+        String code = reasonCode(reason);
+        if (sameReason(code, ShutDownReasonRegistry.NONE) || sameReason(code, ShutDownReasonRegistry.CRITICAL_NONE)) {
             return null;
         }
-        if (reason == ShutDownReasonRegistry.POWER_LOSS) {
+        if (sameReason(code, ShutDownReasonRegistry.POWER_LOSS)) {
             return machine instanceof MTESteamMultiBlockBase || tile.isSteampowered()
                 ? Kind.STEAM_SUPPLY_LOSS : Kind.ELECTRIC_POWER_LOSS;
         }
-        if (reason == ShutDownReasonRegistry.STRUCTURE_INCOMPLETE) return Kind.STRUCTURE_INCOMPLETE;
-        if (reason == ShutDownReasonRegistry.NO_REPAIR) return Kind.MAINTENANCE_FAILURE;
-        if (reason == ShutDownReasonRegistry.ITEM_OUTPUT_FAILED || reason == ShutDownReasonRegistry.FLUID_OUTPUT_FAILED
-            || reason == ShutDownReasonRegistry.INSUFFICIENT_DYNAMO) return Kind.OUTPUT_FAILURE;
-        if (reason == ShutDownReasonRegistry.OVERHEAT_FAIL) return Kind.OVERHEAT;
-        if (reason == ShutDownReasonRegistry.NO_TURBINE || reason == ShutDownReasonRegistry.NO_ROTOR
-            || reason == ShutDownReasonRegistry.NO_MACHINE_PART) return Kind.CONSUMABLE_MISSING;
-        if ("computation_loss".equals(reason.getID())) return Kind.COMPUTATION_LOSS;
+        if (sameReason(code, ShutDownReasonRegistry.STRUCTURE_INCOMPLETE)) return Kind.STRUCTURE_INCOMPLETE;
+        if (sameReason(code, ShutDownReasonRegistry.NO_REPAIR)) return Kind.MAINTENANCE_FAILURE;
+        if (sameReason(code, ShutDownReasonRegistry.ITEM_OUTPUT_FAILED)
+            || sameReason(code, ShutDownReasonRegistry.FLUID_OUTPUT_FAILED)
+            || sameReason(code, ShutDownReasonRegistry.INSUFFICIENT_DYNAMO)) return Kind.OUTPUT_FAILURE;
+        if (sameReason(code, ShutDownReasonRegistry.OVERHEAT_FAIL)) return Kind.OVERHEAT;
+        if (sameReason(code, ShutDownReasonRegistry.NO_TURBINE) || sameReason(code, ShutDownReasonRegistry.NO_ROTOR)
+            || sameReason(code, ShutDownReasonRegistry.NO_MACHINE_PART)) return Kind.CONSUMABLE_MISSING;
+        if ("computation_loss".equals(code)) return Kind.COMPUTATION_LOSS;
         return Kind.OTHER;
+    }
+
+    private static boolean sameReason(String code, ShutDownReason registered) {
+        return code.equals(reasonCode(registered));
+    }
+
+    private static String reasonCode(ShutDownReason reason) {
+        // GT 的 simple_result 是序列化类型，具体原因键才会随机器保存并在重载后保持一致。
+        String key = reason.getKey();
+        return key == null || key.isEmpty() ? reason.getID() : key;
     }
 
     public static List<Map<String, Object>> coverage() {

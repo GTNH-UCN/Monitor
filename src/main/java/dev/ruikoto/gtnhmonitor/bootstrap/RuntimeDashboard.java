@@ -156,7 +156,7 @@ final class RuntimeDashboard implements DashboardBackend {
                 return Response.ok(runtime.read(sql -> MonitorHistory.statistics(sql, range[0], range[1], limit(request))));
             }
             return null;
-        } catch (SessionExpired ex) {
+        } catch (SessionExpired | QqService.StaleSession ex) {
             return error(401, "login_required", "会话已失效，请重新登录");
         } catch (AdminRequired | SecurityException ex) {
             return error(403, "admin_required", "需要独立监控管理员权限");
@@ -310,6 +310,7 @@ final class RuntimeDashboard implements DashboardBackend {
                 health.add("sampling", JSON.toJsonTree(runtime.samplingStats()));
                 if (runtime.assets() != null) health.add("displayAssets", runtime.assets().manifest());
                 health.add("qq", JSON.toJsonTree(runtime.qq().health()));
+                health.addProperty("qqConfigState", runtime.qqConfigState());
                 return Response.ok(health);
             case "/admin/coverage":
                 if (!request.method.equals("GET")) return method("GET");
@@ -342,6 +343,7 @@ final class RuntimeDashboard implements DashboardBackend {
         JsonObject response = config.settingsView();
         response.addProperty("revision", runtime.configRevision());
         response.addProperty("status", runtime.status());
+        response.addProperty("qqConfigState", runtime.qqConfigState());
         return Response.ok(response);
     }
 
@@ -349,17 +351,18 @@ final class RuntimeDashboard implements DashboardBackend {
         QqService qq = runtime.qq();
         UUID player = request.player.playerId;
         java.util.function.BooleanSupplier authorized = () -> adminAuthorized(request);
+        java.util.function.BooleanSupplier session = () -> sessionActive(request);
         switch (request.path) {
             case "/me/qq":
                 if (request.method.equals("GET")) return Response.ok(MonitorRuntime.await(qq.binding(player)));
-                if (request.method.equals("DELETE")) return found(MonitorRuntime.await(qq.unbind(player)));
+                if (request.method.equals("DELETE")) return found(MonitorRuntime.await(qq.unbind(player, session)));
                 return method("GET, DELETE");
             case "/me/qq/challenges":
                 if (!request.method.equals("POST")) return method("POST");
-                return code(MonitorRuntime.await(qq.bindingCode(player)));
+                return code(MonitorRuntime.await(qq.bindingCode(player, session)));
             case "/me/qq/preferences":
                 if (!request.method.equals("PATCH")) return method("PATCH");
-                return Response.ok(MonitorRuntime.await(qq.preferences(player, bool(request.body, "enabled"))));
+                return Response.ok(MonitorRuntime.await(qq.preferences(player, bool(request.body, "enabled"), session)));
             case "/admin/qq/group-challenges":
                 if (!request.method.equals("POST")) return method("POST");
                 return code(MonitorRuntime.await(qq.groupCode(player, string(request.body, "alias", null), authorized)));
@@ -403,12 +406,15 @@ final class RuntimeDashboard implements DashboardBackend {
     }
 
     private boolean adminAuthorized(Request request) {
-        return runtime.auth().isAdmin(request.player.playerId)
-            && runtime.auth().isSessionActive(request.player.sessionId, request.player.playerId);
+        return runtime.auth().isAdmin(request.player.playerId) && sessionActive(request);
+    }
+
+    private boolean sessionActive(Request request) {
+        return runtime.auth().isSessionActive(request.player.sessionId, request.player.playerId);
     }
 
     private void requireSession(Request request) throws SessionExpired {
-        if (!runtime.auth().isSessionActive(request.player.sessionId, request.player.playerId)) {
+        if (!sessionActive(request)) {
             throw new SessionExpired();
         }
     }

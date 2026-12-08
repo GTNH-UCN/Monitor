@@ -209,6 +209,17 @@ public final class DashboardAuth {
         }
     }
 
+    public enum RevokeStatus { REVOKED, NO_SESSION, NOT_ADMIN, NOT_FOUND }
+
+    /** 对他人会话的撤销与当前授权检查共用认证状态写锁。 */
+    public RevokeStatus revokeSessionAs(Principal principal, UUID target) throws IOException {
+        synchronized (updates) {
+            if (!isSessionActive(principal.sessionId, principal.playerId)) return RevokeStatus.NO_SESSION;
+            if (!state.admins.contains(principal.playerId)) return RevokeStatus.NOT_ADMIN;
+            return revokeSession(target) ? RevokeStatus.REVOKED : RevokeStatus.NOT_FOUND;
+        }
+    }
+
     private State copyCurrent(long now) {
         State copy = new State();
         copy.admins.addAll(state.admins);

@@ -99,8 +99,7 @@ final class DashboardApi {
             return error(403, "untrusted_origin", "请求来源校验失败");
         }
         boolean secure = expectedOrigin.startsWith("https://")
-            || publicOrigin != null && publicOrigin.getScheme().equals("https")
-                && originString(publicOrigin).equalsIgnoreCase(single(exchange, "Origin"));
+            || matchesPublicOrigin(single(exchange, "Origin"), publicOrigin);
         String authCookie = cookie(exchange, SESSION_COOKIE);
         if (path.equals("/auth/challenges") || path.equals("/auth/challenges/complete")) {
             if (!method.equals("POST")) return method(exchange, "POST");
@@ -139,7 +138,12 @@ final class DashboardApi {
         if (path.startsWith("/admin/sessions/")) {
             if (!method.equals("DELETE")) return method(exchange, "DELETE");
             UUID session = uuid(path.substring("/admin/sessions/".length()));
-            return auth.revokeSession(session) ? new Response(204, null) : error(404, "not_found", "会话不存在");
+            switch (auth.revokeSessionAs(player, session)) {
+                case REVOKED: return new Response(204, null);
+                case NO_SESSION: return error(401, "login_required", "会话已失效，请重新登录");
+                case NOT_ADMIN: return error(403, "admin_required", "需要独立监控管理员权限");
+                default: return error(404, "not_found", "会话不存在");
+            }
         }
         if (!supportedPath(path)) return error(404, "not_found", "接口不存在");
         if (path.matches("/resources/[0-9a-f]{64}")) {
@@ -198,7 +202,7 @@ final class DashboardApi {
 
     private String originForHost(String host, URI publicOrigin) {
         if (host == null) return null;
-        if (publicOrigin != null && publicOrigin.getRawAuthority().equalsIgnoreCase(host)) return originString(publicOrigin);
+        if (matchesPublicHost(host, publicOrigin)) return originString(publicOrigin);
         // SSH 可将远端端口转发到不同的本地端口，仍需校验 Host 与浏览器 Origin 完全对应。
         if (host.matches("(?i)(127\\.0\\.0\\.1|\\[::1\\]|localhost)(:[0-9]{1,5})?")) return "http://" + host;
         return null;
@@ -207,8 +211,19 @@ final class DashboardApi {
     private static boolean validOrigin(String origin, String expected, String host, URI publicOrigin) {
         if (origin == null) return false;
         if (expected.equalsIgnoreCase(origin)) return true;
-        return publicOrigin != null && expected.equalsIgnoreCase("http://" + host)
-            && originString(publicOrigin).equalsIgnoreCase(origin);
+        return matchesPublicOrigin(origin, publicOrigin)
+            && (expected.equalsIgnoreCase("http://" + host) || expected.equalsIgnoreCase(originString(publicOrigin)));
+    }
+
+    private static boolean matchesPublicOrigin(String origin, URI publicOrigin) {
+        return origin != null && origin.regionMatches(true, 0, "https://", 0, 8)
+            && matchesPublicHost(origin.substring(8), publicOrigin);
+    }
+
+    private static boolean matchesPublicHost(String host, URI configured) {
+        if (configured == null || host == null) return false;
+        return configured.getRawAuthority().equalsIgnoreCase(host)
+            || configured.getPort() == -1 && (configured.getRawAuthority() + ":443").equalsIgnoreCase(host);
     }
 
     private static String originString(URI uri) {
