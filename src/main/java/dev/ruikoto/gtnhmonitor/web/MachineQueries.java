@@ -1,0 +1,217 @@
+package dev.ruikoto.gtnhmonitor.web;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+import dev.ruikoto.gtnhmonitor.assets.DisplayAssets;
+import dev.ruikoto.gtnhmonitor.web.DashboardApi.BadRequest;
+
+/** 对不可变机器快照提供分页和基本筛选，不访问游戏世界。 */
+final class MachineQueries {
+
+    private static final Gson GSON = new Gson();
+    private static final Logger LOG = LogManager.getLogger("GTNH Monitor Assets");
+    private final DashboardBackend backend;
+    private Collection<?> indexedSource;
+    private DisplayAssets indexedAssets;
+    private volatile boolean assetErrorReported;
+    private Map<String, JsonObject> indexed = new LinkedHashMap<>();
+
+    MachineQueries(DashboardBackend backend) {
+        this.backend = backend;
+    }
+
+    JsonObject overview() {
+        Collection<JsonObject> rows = index().values();
+        int loaded = 0;
+        int running = 0;
+        int faulted = 0;
+        long observedAt = 0;
+        for (JsonObject row : rows) {
+            observedAt = Math.max(observedAt, number(row, "observedAt"));
+            if (matches(row, "availability", "loaded")) loaded++;
+            if (matches(row, "activity", "running") && matches(row, "availability", "loaded")) running++;
+            if (matches(row, "activity", "faulted") || !string(row, "faultKind").isEmpty()) faulted++;
+        }
+        JsonObject result = new JsonObject();
+        result.addProperty("discovered", rows.size());
+        result.addProperty("loaded", loaded);
+        result.addProperty("running", running);
+        result.addProperty("faulted", faulted);
+        result.addProperty("updatedAt", observedAt);
+        return result;
+    }
+
+    JsonObject find(UUID id) {
+        JsonObject detailed = backend.machineDetail(id);
+        if (detailed != null) {
+            JsonObject owned = detailed.deepCopy();
+            DisplayAssets assets = backend.assets();
+            if (assets != null) decorate(assets, owned);
+            return owned;
+        }
+        return index().get(id.toString());
+    }
+
+    JsonObject search(Map<String, String> query) throws BadRequest {
+        String text = normalized(query.getOrDefault("q", ""));
+        String dimension = normalized(query.getOrDefault("dimension", ""));
+        String activity = normalized(query.getOrDefault("activity", ""));
+        String availability = normalized(query.getOrDefault("availability", ""));
+        String kind = normalized(query.getOrDefault("energyKind", ""));
+        String group = normalized(query.getOrDefault("groupId", ""));
+        String type = normalized(query.getOrDefault("machineClass", ""));
+        String capability = normalized(query.getOrDefault("capability", ""));
+        List<JsonObject> rows = new ArrayList<>();
+        for (JsonObject row : index().values()) {
+            if (!matches(row, "dimension", dimension) || !matches(row, "activity", activity)
+                || !matches(row, "availability", availability) || !matches(row, "energyKind", kind)
+                || !matches(row, "groupId", group) || !matches(row, "machineClass", type)
+                || !matches(row, "dataQuality", capability)) continue;
+            if (!text.isEmpty() && !searchText(row).contains(text)) continue;
+            rows.add(row);
+        }
+        Comparator<JsonObject> order;
+        switch (query.getOrDefault("sort", "id")) {
+            case "id": order = Comparator.comparing(row -> ""); break;
+            case "name": order = Comparator.comparing(row -> string(row, "name"), String.CASE_INSENSITIVE_ORDER); break;
+            case "recent": order = Comparator.comparingLong(row -> -number(row, "observedAt")); break;
+            case "status": order = Comparator.comparing(row -> string(row, "activity")); break;
+            default: throw new BadRequest("未知的机器排序");
+        }
+        rows.sort(order.thenComparing(row -> string(row, "machineId")));
+        int pageSize = pageSize(query.getOrDefault("limit", "100"));
+        String after = query.getOrDefault("after", "");
+        int start = 0;
+        if (!after.isEmpty()) {
+            // UUID 升序可稳定恢复位置，即使这一台机器在两页之间被移除。
+            boolean idSort = query.getOrDefault("sort", "id").equals("id");
+            while (start < rows.size()) {
+                int comparison = string(rows.get(start), "machineId").compareTo(after);
+                if (idSort && comparison > 0) break;
+                start++;
+                if (comparison == 0) break;
+            }
+        }
+        int end = Math.min(rows.size(), start + pageSize);
+        JsonArray items = new JsonArray();
+        for (int i = start; i < end; i++) items.add(summary(rows.get(i)));
+        JsonObject page = new JsonObject();
+        page.add("items", items);
+        page.addProperty("total", rows.size());
+        if (end < rows.size()) page.addProperty("nextCursor", string(rows.get(end - 1), "machineId"));
+        return page;
+    }
+
+    private static JsonObject summary(JsonObject full) {
+        JsonObject row = new JsonObject();
+        for (Map.Entry<String, JsonElement> field : full.entrySet()) {
+            String key = field.getKey();
+            if (!key.equals("recipe") && !key.equals("currentRun") && !key.equals("pendingOutputs")) {
+                row.add(key, field.getValue());
+            }
+        }
+        JsonElement recipe = full.get("recipe");
+        if (recipe != null && recipe.isJsonObject()) {
+            JsonObject value = recipe.getAsJsonObject();
+            String name = string(value, "name");
+            JsonElement outputs = value.get("outputs");
+            if (name.isEmpty() && outputs != null && outputs.isJsonArray() && outputs.getAsJsonArray().size() > 0) {
+                JsonElement first = outputs.getAsJsonArray().get(0);
+                if (first.isJsonObject()) {
+                    JsonObject item = first.getAsJsonObject();
+                    name = string(item, "displayName");
+                    if (name.isEmpty()) name = string(item, "registryId");
+                }
+            }
+            if (!name.isEmpty()) row.addProperty("recipeSummary", name);
+            row.addProperty("hasRecipe", true);
+        }
+        return row;
+    }
+
+    private synchronized Map<String, JsonObject> index() {
+        Collection<?> rows = backend.machines();
+        DisplayAssets assets = backend.assets();
+        if (rows == indexedSource && assets == indexedAssets) return indexed;
+        if (assets != indexedAssets) assetErrorReported = false;
+        Map<String, JsonObject> rebuilt = new LinkedHashMap<>();
+        boolean loadAssets = assets != null;
+        for (Object row : rows) {
+            JsonElement tree = GSON.toJsonTree(row);
+            if (tree.isJsonObject()) {
+                JsonObject object = tree.getAsJsonObject();
+                String id = string(object, "machineId");
+                if (id.length() != 36) continue;
+                if (loadAssets) loadAssets = decorate(assets, object);
+                rebuilt.put(id, object);
+            }
+        }
+        indexed = rebuilt;
+        indexedSource = rows;
+        indexedAssets = assets;
+        return indexed;
+    }
+
+    private boolean decorate(DisplayAssets assets, JsonObject machine) {
+        try {
+            assets.decorate(machine);
+            return true;
+        } catch (IOException ex) {
+            if (!assetErrorReported) {
+                assetErrorReported = true;
+                LOG.warn("显示包无法查询，继续展示服务端的原始名称", ex);
+            }
+            return false;
+        }
+    }
+
+    private static int pageSize(String value) throws BadRequest {
+        try {
+            int number = Integer.parseInt(value);
+            if (number < 1 || number > 200) throw new BadRequest("每页最多 200 行");
+            return number;
+        } catch (NumberFormatException ex) {
+            throw new BadRequest("分页参数无效");
+        }
+    }
+
+    private static boolean matches(JsonObject row, String name, String expected) {
+        return expected.isEmpty() || normalized(string(row, name)).equals(expected);
+    }
+
+    private static String searchText(JsonObject row) {
+        return normalized(string(row, "name") + " " + string(row, "alias") + " " + string(row, "machineClass")
+            + " " + string(row, "x") + " " + string(row, "y") + " " + string(row, "z")
+            + " " + string(row, "x") + "," + string(row, "y") + "," + string(row, "z"));
+    }
+
+    private static String normalized(String value) {
+        return value.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static String string(JsonObject row, String key) {
+        JsonElement value = row.get(key);
+        return value != null && value.isJsonPrimitive() ? value.getAsString() : "";
+    }
+
+    private static long number(JsonObject row, String key) {
+        JsonElement value = row.get(key);
+        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber() ? value.getAsLong() : 0;
+    }
+}

@@ -10,6 +10,8 @@ import java.util.concurrent.TimeUnit;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
+import dev.ruikoto.gtnhmonitor.auth.DashboardAuth;
+
 /** 管理监控网页的监听器和有界工作线程。 */
 public final class MonitorHttpServer implements AutoCloseable {
 
@@ -23,6 +25,12 @@ public final class MonitorHttpServer implements AutoCloseable {
 
     /** 绑定独立 Web 端口。端口被占用时将 IOException 交给调用方处理。 */
     public static MonitorHttpServer start(String host, int port) throws IOException {
+        return start(host, port, null, null);
+    }
+
+    /** 启动认证后台与同源静态网页。热切换端口时复用认证状态。 */
+    public static MonitorHttpServer start(String host, int port, DashboardAuth auth, DashboardBackend backend)
+        throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(host, port), 32);
         ThreadPoolExecutor workers = new ThreadPoolExecutor(
             4,
@@ -35,10 +43,21 @@ public final class MonitorHttpServer implements AutoCloseable {
                 thread.setDaemon(true);
                 return thread;
             });
-        server.setExecutor(workers);
-        server.createContext("/healthz", MonitorHttpServer::health);
-        server.start();
-        return new MonitorHttpServer(server, workers);
+        try {
+            server.setExecutor(workers);
+            server.createContext("/healthz", MonitorHttpServer::health);
+            if (auth != null && backend != null) {
+                DashboardApi api = new DashboardApi(auth, backend);
+                server.createContext("/api/", api::handle);
+                server.createContext("/", DashboardAssets::handle);
+            }
+            server.start();
+            return new MonitorHttpServer(server, workers);
+        } catch (RuntimeException ex) {
+            server.stop(0);
+            workers.shutdownNow();
+            throw ex;
+        }
     }
 
     public InetSocketAddress address() {

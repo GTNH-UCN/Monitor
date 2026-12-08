@@ -1,6 +1,14 @@
 package dev.ruikoto.gtnhmonitor.bootstrap;
 
 import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
+
+import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.WorldServer;
+import net.minecraftforge.common.DimensionManager;
 
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Mod;
@@ -8,9 +16,12 @@ import cpw.mods.fml.common.event.FMLPreInitializationEvent;
 import cpw.mods.fml.common.event.FMLServerStartedEvent;
 import cpw.mods.fml.common.event.FMLServerStartingEvent;
 import cpw.mods.fml.common.event.FMLServerStoppingEvent;
+import cpw.mods.fml.common.eventhandler.SubscribeEvent;
+import cpw.mods.fml.common.gameevent.TickEvent;
 import cpw.mods.fml.relauncher.Side;
 import dev.ruikoto.gtnhmonitor.Tags;
-import dev.ruikoto.gtnhmonitor.command.MonitorConsoleCommand;
+import dev.ruikoto.gtnhmonitor.config.MonitorConfig;
+import dev.ruikoto.gtnhmonitor.gt.MachineTracker;
 
 @Mod(
     modid = GtnhMonitorMod.ID,
@@ -24,6 +35,11 @@ public final class GtnhMonitorMod {
     public static final String ID = "gtnhmonitor";
     private Path configFile;
     private MonitorRuntime runtime;
+    private MonitorCommands commands;
+    private MinecraftServer server;
+    private MachineTracker machines;
+    private MonitorConfig appliedConfig;
+    private int tick;
 
     @Mod.EventHandler
     public void preInit(FMLPreInitializationEvent event) {
@@ -33,20 +49,56 @@ public final class GtnhMonitorMod {
     @Mod.EventHandler
     public void serverStarting(FMLServerStartingEvent event) {
         if (FMLCommonHandler.instance().getSide() != Side.SERVER) return;
+        server = event.getServer();
         runtime = new MonitorRuntime(configFile, configFile.getParent().getParent());
-        event.registerServerCommand(new MonitorConsoleCommand(event.getServer(), runtime::status, runtime::requestReload));
+        commands = new MonitorCommands(server, runtime);
+        event.registerServerCommand(commands);
     }
 
     @Mod.EventHandler
     public void serverStarted(FMLServerStartedEvent event) {
-        if (runtime != null) runtime.requestReload();
+        if (runtime == null) return;
+        WorldServer overworld = DimensionManager.getWorld(0);
+        if (overworld != null) {
+            machines = new MachineTracker(overworld, runtime::publish, runtime::fault, runtime::openKinds);
+            runtime.setWorldId(machines.worldId());
+            runtime.setCoverage(MachineTracker.coverage());
+        }
+        FMLCommonHandler.instance().bus().register(this);
+        runtime.start();
+    }
+
+    @SubscribeEvent
+    public void tick(TickEvent.ServerTickEvent event) {
+        if (event.phase != TickEvent.Phase.END || runtime == null) return;
+        commands.sendReplies();
+        MonitorConfig next = runtime.config();
+        if (machines != null && next != null && next != appliedConfig) {
+            machines.setBudget(next.samplingIntervalMs, next.maxMachinesPerTick, next.samplingBudgetMs);
+            appliedConfig = next;
+        }
+        if (++tick % 10 == 0) {
+            Set<UUID> current = new HashSet<>();
+            if (server.isServerInOnlineMode()) {
+                for (EntityPlayerMP player : server.getConfigurationManager().playerEntityList) {
+                    current.add(player.getUniqueID());
+                }
+            }
+            runtime.setOnline(current);
+            if (machines != null) runtime.setSamplingStats(machines.stats());
+        }
     }
 
     @Mod.EventHandler
     public void serverStopping(FMLServerStoppingEvent event) {
-        if (runtime != null) {
-            runtime.close();
-            runtime = null;
-        }
+        if (runtime == null) return;
+        FMLCommonHandler.instance().bus().unregister(this);
+        if (machines != null) machines.close();
+        runtime.close();
+        machines = null;
+        runtime = null;
+        commands = null;
+        server = null;
+        appliedConfig = null;
     }
 }

@@ -1,0 +1,92 @@
+package dev.ruikoto.gtnhmonitor.bootstrap;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.Properties;
+import java.util.UUID;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.sqlite.JDBC;
+
+import com.google.gson.JsonPrimitive;
+
+import dev.ruikoto.gtnhmonitor.model.FaultObservation;
+import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
+import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Activity;
+import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Availability;
+import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.EnergyKind;
+
+class MonitorRuntimeTest {
+
+    @TempDir
+    Path base;
+
+    @Test
+    void drainsMultipleFaultBatchesAtShutdownAndRestoresOnlyTheActiveWorld() throws Exception {
+        Path server = Files.createDirectory(base.resolve("server"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        UUID oldWorld = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            for (int i = 0; i < 650; i++) {
+                MachineSnapshot snapshot = machine(i == 0 ? oldWorld : world, i, now);
+                runtime.publish(snapshot);
+                runtime.fault(snapshot, new FaultObservation(snapshot.machineId, snapshot.sequence + 1, 2, now,
+                    FaultObservation.Change.STARTED, FaultObservation.Kind.ELECTRIC_POWER_LOSS, "power_loss"));
+            }
+        }
+        Path database = base.resolve("server-monitor-data/monitor.db");
+        try (Connection reader = new JDBC().connect("jdbc:sqlite:" + database, new Properties());
+            Statement sql = reader.createStatement();
+            ResultSet result = sql.executeQuery("SELECT count(*) FROM fault_incidents")) {
+            assertTrue(result.next());
+            assertEquals(650, result.getInt(1));
+        }
+        try (MonitorRuntime next = new MonitorRuntime(config, server)) {
+            next.setWorldId(world);
+            MonitorRuntime.await(next.reload());
+            assertEquals(649, next.live().size());
+            assertTrue(next.live().values().stream().allMatch(row -> row.availability == Availability.UNKNOWN));
+        }
+    }
+
+    @Test
+    void rejectedSettingsDoNotSaveOrReplaceTheRunningConfiguration() throws Exception {
+        Path server = Files.createDirectory(base.resolve("server"));
+        Path config = server.resolve("gtnhmonitor.json");
+        String initial = "{\"web\":{\"enabled\":false}}";
+        Files.write(config, initial.getBytes(StandardCharsets.UTF_8));
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            MonitorRuntime.await(runtime.reload());
+            assertThrows(SecurityException.class,
+                () -> MonitorRuntime.await(runtime.setting("web.enabled", new JsonPrimitive(true), () -> false)));
+            assertThrows(java.io.IOException.class,
+                () -> MonitorRuntime.await(runtime.setting("web.port", new JsonPrimitive(0), () -> true)));
+            assertFalse(runtime.config().webEnabled);
+            assertEquals(initial, new String(Files.readAllBytes(config), StandardCharsets.UTF_8));
+            MonitorRuntime.await(runtime.setting("sampling.intervalMs", new JsonPrimitive(2000), () -> true));
+            assertEquals(2000, runtime.config().samplingIntervalMs);
+            assertTrue(new String(Files.readAllBytes(config), StandardCharsets.UTF_8).contains("2000"));
+        }
+    }
+
+    private static MachineSnapshot machine(UUID world, int position, long now) {
+        return new MachineSnapshot(UUID.randomUUID(), world, 0, position, 64, 0, 301, "Macerator",
+            "fixture.BasicMachine", Availability.LOADED, Activity.RUNNING, true, null, EnergyKind.EU, now,
+            position * 2L + 1, 1, 3, 30, 24L, null);
+    }
+}

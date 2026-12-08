@@ -1,39 +1,62 @@
 package dev.ruikoto.gtnhmonitor.storage;
 
 import java.io.IOException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 import org.sqlite.JDBC;
+import org.sqlite.ProgressHandler;
+import org.sqlite.SQLiteConfig;
 
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
+import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 
 /** 监控数据库写入入口，由单一存储线程持有。 */
 public final class MonitorDatabase implements AutoCloseable {
 
-    private static final int SCHEMA_VERSION = 1;
-
     private final Connection connection;
+    private final Path path;
     private final long runId;
+    private final UUID serverId;
+    private final Semaphore historyReaders = new Semaphore(2);
+    private final SnapshotHistory snapshots;
+    private final StorageMaintenance storage;
 
-    private MonitorDatabase(Connection connection, long runId) {
+    private MonitorDatabase(Connection connection, Path path, long runId, UUID serverId) {
         this.connection = connection;
+        this.path = path;
         this.runId = runId;
+        this.serverId = serverId;
+        snapshots = new SnapshotHistory(connection);
+        storage = new StorageMaintenance(connection, path);
     }
 
     /** 打开监控数据库，初始化表并登记本次运行。调用方负责关闭。 */
     public static MonitorDatabase open(Path file, long startedAt) throws IOException, SQLException {
         Path path = file.toAbsolutePath().normalize();
-        Files.createDirectories(path.getParent());
+        createPrivateDirectories(path.getParent());
+        if (path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            try {
+                Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            } catch (FileAlreadyExistsException ex) {
+                // 已存在的文件沿用其权限，由部署者管理。
+                if (!Files.isRegularFile(path)) throw ex;
+            }
+        }
         // 显式使用驱动，避免 Forge 类加载器与 DriverManager 自动发现的加载器不同。
         Connection connection = new JDBC().connect("jdbc:sqlite:" + path, new Properties());
         try {
@@ -41,19 +64,20 @@ public final class MonitorDatabase implements AutoCloseable {
                 statement.execute("PRAGMA busy_timeout=2000");
                 statement.execute("PRAGMA foreign_keys=ON");
             }
-            migrate(connection);
+            StorageSchema.migrate(connection);
             try (Statement statement = connection.createStatement();
                 ResultSet result = statement.executeQuery("PRAGMA journal_mode=WAL")) {
                 if (!result.next() || !"wal".equalsIgnoreCase(result.getString(1))) {
                     throw new SQLException("无法启用监控数据库 WAL");
                 }
             }
+            UUID serverId = readServerIdentity(connection);
             try (PreparedStatement start = connection.prepareStatement(
                 "INSERT INTO server_runs(started_at) VALUES (?) RETURNING id")) {
                 start.setLong(1, startedAt);
                 try (ResultSet row = start.executeQuery()) {
                     if (!row.next()) throw new SQLException("无法登记本次监控运行");
-                    return new MonitorDatabase(connection, row.getLong(1));
+                    return new MonitorDatabase(connection, path, row.getLong(1), serverId);
                 }
             }
         } catch (SQLException | RuntimeException ex) {
@@ -66,44 +90,139 @@ public final class MonitorDatabase implements AutoCloseable {
         }
     }
 
-    private static void migrate(Connection connection) throws SQLException {
-        try (Statement sql = connection.createStatement()) {
-            int version;
-            try (ResultSet row = sql.executeQuery("PRAGMA user_version")) {
-                if (!row.next()) throw new SQLException("无法读取监控数据库版本");
-                version = row.getInt(1);
-            }
-            if (version == SCHEMA_VERSION) return;
-            if (version != 0) {
-                throw new SQLException("不支持的监控数据库版本 " + version + "，当前版本为 " + SCHEMA_VERSION);
-            }
+    private static UUID readServerIdentity(Connection connection) throws SQLException {
+        try (PreparedStatement insert = connection.prepareStatement(
+            "INSERT INTO monitor_identity(id,server_id) VALUES(1,?) ON CONFLICT(id) DO NOTHING")) {
+            insert.setString(1, UUID.randomUUID().toString());
+            insert.executeUpdate();
         }
+        try (Statement sql = connection.createStatement();
+            ResultSet row = sql.executeQuery("SELECT server_id FROM monitor_identity WHERE id=1")) {
+            if (!row.next()) throw new SQLException("无法读取监控服务器标识");
+            return UUID.fromString(row.getString(1));
+        }
+    }
+
+    public UUID serverId() {
+        return serverId;
+    }
+
+    public long runId() {
+        return runId;
+    }
+
+    /** 在存储线程执行需要复用写连接的操作。回调不可关闭连接或遗留活动事务。 */
+    public <T> T execute(SqlQuery<T> action) throws Exception {
+        return action.run(connection);
+    }
+
+    /** 使用独立的只读连接执行历史查询。查询并发数和执行时间均有上限。 */
+    public <T> T read(SqlQuery<T> action) throws Exception {
+        try {
+            // 四个 HTTP 工作线程可能同一时刻查询。允许短暂排队，避免把正常并发误报成失败。
+            if (!historyReaders.tryAcquire(250, TimeUnit.MILLISECONDS)) {
+                throw new SQLException("历史查询正在处理，请稍后重试");
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new SQLException("等待历史查询连接时中断", ex);
+        }
+        try (Connection reader = openReader(path)) {
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            ProgressHandler.setHandler(reader, 2_000, new ProgressHandler() {
+
+                @Override
+                protected int progress() {
+                    return System.nanoTime() - deadline >= 0 || Thread.currentThread().isInterrupted() ? 1 : 0;
+                }
+            });
+            return action.run(reader);
+        } finally {
+            historyReaders.release();
+        }
+    }
+
+    static Connection openReader(Path path) throws SQLException {
+        SQLiteConfig config = new SQLiteConfig();
+        config.setReadOnly(true);
+        config.setBusyTimeout(1_000);
+        return new JDBC().connect("jdbc:sqlite:" + path, config.toProperties());
+    }
+
+    static void createPrivateDirectories(Path directory) throws IOException {
+        if (directory.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            Files.createDirectories(directory,
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        } else {
+            Files.createDirectories(directory);
+        }
+    }
+
+    /** 单机观察默认按 5 秒判断采样中断，正常游戏采样请使用批量入口。 */
+    public void recordSnapshot(MachineSnapshot snapshot) throws SQLException {
+        recordSnapshots(Collections.singletonList(snapshot), 5_000L);
+    }
+
+    /** 批量保存最新快照、状态变化和可观测时长。仅在存储线程调用。 */
+    public void recordSnapshots(List<MachineSnapshot> observations, long maxObservedGapMs) throws SQLException {
+        if (maxObservedGapMs < 1 || maxObservedGapMs > 60_000) {
+            throw new IllegalArgumentException("观测间隔上限必须在 1 到 60000 毫秒之间");
+        }
+        if (observations.isEmpty()) return;
         transaction(connection, () -> {
-            try (Statement sql = connection.createStatement()) {
-                sql.execute("CREATE TABLE server_runs (id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL,"
-                    + " stopped_at INTEGER)");
-                sql.execute("CREATE TABLE fault_observation_order (machine_id TEXT PRIMARY KEY,"
-                    + " run_id INTEGER NOT NULL REFERENCES server_runs(id), sequence INTEGER NOT NULL)");
-                sql.execute("CREATE TABLE fault_incidents (id INTEGER PRIMARY KEY, machine_id TEXT NOT NULL,"
-                    + " kind TEXT NOT NULL, gt_reason TEXT NOT NULL, started_at INTEGER NOT NULL,"
-                    + " started_run_id INTEGER NOT NULL REFERENCES server_runs(id), started_tick INTEGER NOT NULL,"
-                    + " ended_at INTEGER, end_change TEXT)");
-                sql.execute("CREATE UNIQUE INDEX one_active_fault ON fault_incidents(machine_id, kind)"
-                    + " WHERE ended_at IS NULL");
-                sql.execute("CREATE INDEX fault_history ON fault_incidents(machine_id, started_at DESC, id DESC)");
-                sql.execute("PRAGMA user_version=" + SCHEMA_VERSION);
+            snapshots.record(observations, runId, maxObservedGapMs, !storage.historyPaused());
+            if (storage.historyPaused()) {
+                long latest = 0;
+                for (MachineSnapshot snapshot : observations) latest = Math.max(latest, snapshot.observedAt);
+                storage.advanceBudgetGap(latest);
             }
         });
     }
 
+    /** 记录采样明确丢失的区间。machineId 为空表示影响全服。 */
+    public void recordGap(UUID machineId, long from, long to, String reason) throws SQLException {
+        if (from < 0 || to < from || reason == null || reason.trim().isEmpty() || reason.length() > 80) {
+            throw new IllegalArgumentException("无效的采样缺口");
+        }
+        try (PreparedStatement gap = connection.prepareStatement(
+            "INSERT INTO data_gaps(machine_id,from_at,to_at,reason) VALUES(?,?,?,?)")) {
+            SnapshotHistory.writeGap(gap, machineId == null ? null : machineId.toString(), from, to, reason);
+        }
+    }
+
+    /** 在存储线程定期执行保留策略、聚合与空间检查。 */
+    public StorageMaintenance.Result maintenance(long now, int historyDays, int dailyDays, long budgetBytes)
+        throws SQLException, IOException {
+        return storage.run(now, historyDays, dailyDays, budgetBytes);
+    }
+
+    /** 在后台使用 SQLite 原生一致性备份，发布完整副本后才轮换本模块的备份。 */
+    public Path backup(Path directory, long now, int keep) throws IOException, SQLException {
+        return DatabaseBackup.create(path, directory, now, keep);
+    }
+
+    /** 返回已发布的最近备份在文件名中记录的 UTC 时间。没有备份时返回 null。 */
+    public Long lastBackupAt(Path directory) throws IOException {
+        return DatabaseBackup.lastCompletedAt(path, directory);
+    }
+
     /** 原子应用一条故障变化，重复或过时的同机观察无效。 */
     public void record(FaultObservation observation) throws SQLException {
+        record(observation, (sql, id, event) -> {});
+    }
+
+    /** 在状态实际变化后调用同一事务内的通知写入器。回调失败将回滚故障及观察序号。 */
+    public void record(FaultObservation observation, FaultTransitionHandler handler) throws SQLException {
         transaction(connection, () -> {
             if (!acceptSequence(observation)) return;
             if (observation.change == FaultObservation.Change.STARTED) {
-                openIncident(observation);
+                Long incidentId = openIncident(observation);
+                if (incidentId != null) {
+                    if (!observation.baseline) countFault(observation);
+                    handler.accept(connection, incidentId, observation);
+                }
             } else {
-                closeIncidents(observation);
+                for (long incidentId : closeIncidents(observation)) handler.accept(connection, incidentId, observation);
             }
         });
     }
@@ -122,31 +241,63 @@ public final class MonitorDatabase implements AutoCloseable {
         }
     }
 
-    private void openIncident(FaultObservation observation) throws SQLException {
+    private Long openIncident(FaultObservation observation) throws SQLException {
+        long nextId;
+        try (Statement allocate = connection.createStatement();
+            ResultSet row = allocate.executeQuery("UPDATE fault_ids SET last_id=last_id+1 WHERE id=1 RETURNING last_id")) {
+            if (!row.next()) throw new SQLException("无法分配故障记录编号");
+            nextId = row.getLong(1);
+        }
         try (PreparedStatement insert = connection.prepareStatement(
-            "INSERT INTO fault_incidents(machine_id, kind, gt_reason, started_at, started_run_id, started_tick)"
-                + " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(machine_id, kind) WHERE ended_at IS NULL DO NOTHING")) {
-            insert.setString(1, observation.machineId.toString());
-            insert.setString(2, observation.kind.name());
-            insert.setString(3, observation.gtReason);
-            insert.setLong(4, observation.observedAt);
-            insert.setLong(5, runId);
-            insert.setLong(6, observation.gameTick);
-            insert.executeUpdate();
+            "INSERT INTO fault_incidents(id,machine_id,kind,gt_reason,started_at,started_run_id,started_tick,group_id,group_name,"
+                + "baseline,location)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT group_id FROM machine_labels WHERE machine_id=?),"
+                + " (SELECT g.name FROM machine_labels l JOIN public_groups g ON g.id=l.group_id WHERE l.machine_id=?),"
+                + " ?, (SELECT json_object('dimension',dimension,'x',x,'y',y,'z',z,'name',name)"
+                + " FROM machines WHERE machine_id=?))"
+                + " ON CONFLICT(machine_id,kind) WHERE ended_at IS NULL DO NOTHING RETURNING id")) {
+            insert.setLong(1, nextId);
+            insert.setString(2, observation.machineId.toString());
+            insert.setString(3, observation.kind.name());
+            insert.setString(4, observation.gtReason);
+            insert.setLong(5, observation.observedAt);
+            insert.setLong(6, runId);
+            insert.setLong(7, observation.gameTick);
+            insert.setString(8, observation.machineId.toString());
+            insert.setString(9, observation.machineId.toString());
+            insert.setBoolean(10, observation.baseline);
+            insert.setString(11, observation.machineId.toString());
+            try (ResultSet rows = insert.executeQuery()) {
+                return rows.next() ? rows.getLong(1) : null;
+            }
         }
     }
 
-    private void closeIncidents(FaultObservation observation) throws SQLException {
+    private void countFault(FaultObservation observation) throws SQLException {
+        try (PreparedStatement count = connection.prepareStatement(
+            "INSERT INTO daily_rollups(machine_id,started_at,fault_count) VALUES(?,?,1)"
+                + " ON CONFLICT(machine_id,started_at) DO UPDATE SET fault_count=fault_count+1")) {
+            count.setString(1, observation.machineId.toString());
+            count.setLong(2, observation.observedAt - observation.observedAt % SnapshotHistory.DAY);
+            count.executeUpdate();
+        }
+    }
+
+    private List<Long> closeIncidents(FaultObservation observation) throws SQLException {
         boolean removed = observation.change == FaultObservation.Change.REMOVED;
         String kindFilter = removed ? "" : " AND kind=?";
         try (PreparedStatement update = connection.prepareStatement(
             "UPDATE fault_incidents SET ended_at=max(started_at, ?), end_change=?"
-                + " WHERE machine_id=? AND ended_at IS NULL" + kindFilter)) {
+                + " WHERE machine_id=? AND ended_at IS NULL" + kindFilter + " RETURNING id")) {
             update.setLong(1, observation.observedAt);
             update.setString(2, observation.change.name());
             update.setString(3, observation.machineId.toString());
             if (!removed) update.setString(4, observation.kind.name());
-            update.executeUpdate();
+            List<Long> closed = new ArrayList<>();
+            try (ResultSet rows = update.executeQuery()) {
+                while (rows.next()) closed.add(rows.getLong(1));
+            }
+            return closed;
         }
     }
 
@@ -185,7 +336,11 @@ public final class MonitorDatabase implements AutoCloseable {
         }
     }
 
-    private static void transaction(Connection connection, SqlAction action) throws SQLException {
+    static void transaction(Connection connection, SqlAction action) throws SQLException {
+        if (!connection.getAutoCommit()) {
+            action.run();
+            return;
+        }
         connection.setAutoCommit(false);
         try {
             action.run();
@@ -207,9 +362,19 @@ public final class MonitorDatabase implements AutoCloseable {
         connection.setAutoCommit(true);
     }
 
-    private interface SqlAction {
+    interface SqlAction {
 
         void run() throws SQLException;
+    }
+
+    public interface SqlQuery<T> {
+
+        T run(Connection connection) throws Exception;
+    }
+
+    public interface FaultTransitionHandler {
+
+        void accept(Connection connection, long incidentId, FaultObservation observation) throws SQLException;
     }
 
     /** 单次故障及其结束结果。endedAt 为空表示仍待恢复。 */

@@ -2,148 +2,579 @@ package dev.ruikoto.gtnhmonitor.bootstrap;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+
+import dev.ruikoto.gtnhmonitor.auth.DashboardAuth;
+import dev.ruikoto.gtnhmonitor.assets.DisplayAssets;
 import dev.ruikoto.gtnhmonitor.config.MonitorConfig;
+import dev.ruikoto.gtnhmonitor.gt.MachineTracker;
+import dev.ruikoto.gtnhmonitor.model.FaultObservation;
+import dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind;
+import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
+import dev.ruikoto.gtnhmonitor.qq.QqFault;
+import dev.ruikoto.gtnhmonitor.qq.QqService;
+import dev.ruikoto.gtnhmonitor.qq.QqStore;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
+import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
+import dev.ruikoto.gtnhmonitor.storage.StorageMaintenance;
 import dev.ruikoto.gtnhmonitor.web.MonitorHttpServer;
 
-/** 在后台串行管理配置、HTTP 监听器与 SQLite 连接。 */
+/** 游戏线程发布快照和故障，数据库及模块切换在后台串行处理。 */
 final class MonitorRuntime implements AutoCloseable {
 
     private static final Logger LOG = LogManager.getLogger("GTNH Monitor");
+    private static final int MAX_LIVE = 32_768;
+    private static final int WRITE_BATCH = 512;
     private final Path configFile;
     private final Path serverDir;
-    private final ThreadPoolExecutor control;
-    private MonitorDatabase database;
-    private MonitorConfig activeConfig;
+    private final ThreadPoolExecutor writer;
+    private final ScheduledExecutorService clock;
+    private final AtomicBoolean tickQueued = new AtomicBoolean();
+    private final ConcurrentHashMap<UUID, MachineSnapshot> live = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, MachineSnapshot> dirty = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, Set<Kind>> openFaults = new ConcurrentHashMap<>();
+    private final ArrayBlockingQueue<FaultWrite> faults = new ArrayBlockingQueue<>(4096);
+    private final Set<MonitorHttpServer> retiredHttp = ConcurrentHashMap.newKeySet();
+    private final AtomicLong droppedFaults = new AtomicLong();
+    private final AtomicLong droppedMachines = new AtomicLong();
+    private final AtomicLong gapStart = new AtomicLong();
+    private final RuntimeDashboard dashboard = new RuntimeDashboard(this);
+    private final QqService qq;
+    private volatile MonitorDatabase database;
+    private volatile MonitorConfig activeConfig;
+    private volatile DashboardAuth auth;
+    private volatile DisplayAssets assets;
+    private volatile Set<UUID> online = Collections.emptySet();
+    private volatile List<Map<String, Object>> coverage = Collections.emptyList();
+    private volatile Map<UUID, MonitorHistory.Labels> labels = Collections.emptyMap();
     private MonitorHttpServer web;
+    private FaultWrite retryFault;
+    private long maintenanceAt;
+    private long backupAt;
+    private long retryStorageAt;
+    private long lastStorageError;
+    private volatile long configRevision;
+    private volatile long generation;
     private volatile String status = "正在加载监控配置";
+    private volatile String storageError;
+    private volatile UUID worldId;
+    private volatile MachineTracker.SampleStats samplingStats;
+    private volatile StorageMaintenance.Result storageUsage;
 
     MonitorRuntime(Path configFile, Path serverDir) {
         this.configFile = configFile;
         this.serverDir = serverDir;
-        control = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(2), runnable -> {
-            Thread thread = new Thread(runnable, "GTNH Monitor Storage");
-            thread.setDaemon(true);
-            return thread;
-        }) {
+        writer = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(64),
+            job -> daemon(job, "GTNH Monitor Storage")) {
             @Override
             protected void terminated() {
                 closeServices();
             }
         };
-    }
-
-    boolean requestReload() {
-        try {
-            control.execute(this::reload);
-            return true;
-        } catch (RejectedExecutionException ex) {
-            return false;
-        }
-    }
-
-    String status() {
-        return status;
-    }
-
-    private void reload() {
-        MonitorConfig candidate;
-        try {
-            candidate = MonitorConfig.load(configFile, serverDir);
-            if (database != null && !candidate.databasePath.equals(activeConfig.databasePath)) {
-                throw new IOException("已打开数据库，修改数据目录需要离线迁移");
+        clock = Executors.newSingleThreadScheduledExecutor(job -> daemon(job, "GTNH Monitor Scheduler"));
+        qq = new QqService(new QqService.Storage() {
+            @Override
+            public <T> T execute(QqStore.Transaction<T> task) throws Exception {
+                return await(write(task::run));
             }
-        } catch (IOException | RuntimeException ex) {
-            reportConfigFailure(ex);
+        }, () -> online, MonitorHistory::isSilenced);
+    }
+
+    void start() {
+        reload().whenComplete((result, error) -> {
+            if (error != null) {
+                status = "配置初始化失败，请查看服务端日志";
+                LOG.error(status, error);
+            }
+        });
+        clock.scheduleWithFixedDelay(this::enqueueTick, 200, 200, TimeUnit.MILLISECONDS);
+    }
+
+    private static Thread daemon(Runnable job, String name) {
+        Thread thread = new Thread(job, name);
+        thread.setDaemon(true);
+        return thread;
+    }
+
+    void publish(MachineSnapshot snapshot) {
+        if (live.size() >= MAX_LIVE && !live.containsKey(snapshot.machineId)) {
+            droppedMachines.incrementAndGet();
+            markGap(snapshot.observedAt);
             return;
         }
+        live.put(snapshot.machineId, snapshot);
+        MachineSnapshot pending = dirty.put(snapshot.machineId, snapshot);
+        if (pending != null && changesHistory(pending, snapshot)) markGap(pending.observedAt);
+        generation++;
+    }
 
-        String webError = null;
+    private static boolean changesHistory(MachineSnapshot first, MachineSnapshot second) {
+        return first.activity != second.activity || first.availability != second.availability
+            || !java.util.Objects.equals(first.recipe == null ? null : first.recipe.recipeId,
+                second.recipe == null ? null : second.recipe.recipeId);
+    }
+
+    void fault(MachineSnapshot snapshot, FaultObservation observation) {
+        openFaults.compute(observation.machineId, (id, old) -> {
+            if (observation.change == FaultObservation.Change.REMOVED) return null;
+            EnumSet<Kind> next = EnumSet.noneOf(Kind.class);
+            if (old != null) next.addAll(old);
+            if (observation.change == FaultObservation.Change.STARTED) next.add(observation.kind);
+            else next.remove(observation.kind);
+            return next.isEmpty() ? null : Collections.unmodifiableSet(next);
+        });
+        if (!faults.offer(new FaultWrite(snapshot, observation))) {
+            droppedFaults.incrementAndGet();
+            markGap(observation.observedAt);
+        }
+    }
+
+    Set<Kind> openKinds(UUID id) {
+        return openFaults.getOrDefault(id, Collections.emptySet());
+    }
+
+    Map<UUID, MachineSnapshot> live() { return live; }
+    Map<UUID, MonitorHistory.Labels> labels() { return labels; }
+    List<Map<String, Object>> coverage() { return coverage; }
+    String status() { return status; }
+    String storageError() { return storageError; }
+    StorageMaintenance.Result storageUsage() { return storageUsage; }
+    MachineTracker.SampleStats samplingStats() { return samplingStats; }
+    long droppedFaults() { return droppedFaults.get(); }
+    long droppedMachines() { return droppedMachines.get(); }
+    long configRevision() { return configRevision; }
+    long generation() { return generation; }
+    boolean storageReady() { return database != null && storageError == null; }
+    DashboardAuth auth() { return auth; }
+    DisplayAssets assets() { return assets; }
+    QqService qq() { return qq; }
+    MonitorConfig config() { return activeConfig; }
+    void setOnline(Set<UUID> ids) { online = Collections.unmodifiableSet(ids); }
+    void setCoverage(List<Map<String, Object>> value) { coverage = value; }
+    void setWorldId(UUID id) { worldId = id; }
+    void setSamplingStats(MachineTracker.SampleStats value) { samplingStats = value; }
+
+    private void markGap(long time) {
+        gapStart.accumulateAndGet(Math.max(1L, time), (old, current) -> old == 0 ? current : Math.min(old, current));
+    }
+
+    CompletableFuture<String> reload() {
+        return reload(() -> true);
+    }
+
+    CompletableFuture<String> reload(BooleanSupplier authorized) {
+        return submit(() -> {
+            checkPermission(authorized);
+            return apply(MonitorConfig.load(configFile, serverDir), false);
+        });
+    }
+
+    CompletableFuture<String> patch(JsonObject value, BooleanSupplier authorized) {
+        return submit(() -> {
+            checkPermission(authorized);
+            return apply(requireConfig().withPatch(configFile, serverDir, value), true);
+        });
+    }
+
+    CompletableFuture<String> setting(String key, JsonElement value, BooleanSupplier authorized) {
+        return submit(() -> {
+            checkPermission(authorized);
+            return apply(requireConfig().withSetting(configFile, serverDir, key, value), true);
+        });
+    }
+
+    CompletableFuture<Path> backup(BooleanSupplier authorized) {
+        return submit(() -> {
+            checkPermission(authorized);
+            return performBackup(requireDatabase(), requireConfig(), System.currentTimeMillis());
+        });
+    }
+
+    CompletableFuture<String> restartWeb(BooleanSupplier authorized) {
+        return submit(() -> {
+            checkPermission(authorized);
+            MonitorConfig config = requireConfig();
+            if (web != null) web.close();
+            web = null;
+            return apply(config, false);
+        });
+    }
+
+    private static void checkPermission(BooleanSupplier authorized) {
+        if (!authorized.getAsBoolean()) throw new SecurityException("需要独立的监控管理员权限");
+    }
+
+    private MonitorConfig requireConfig() throws IOException {
+        MonitorConfig current = activeConfig;
+        if (current == null) throw new IOException("监控配置尚未加载");
+        return current;
+    }
+
+    private MonitorDatabase requireDatabase() throws IOException {
+        MonitorDatabase current = database;
+        if (current == null) throw new IOException("监控数据库尚未就绪");
+        return current;
+    }
+
+    <T> T read(MonitorDatabase.SqlQuery<T> job) throws Exception {
+        return requireDatabase().read(job);
+    }
+
+    <T> CompletableFuture<T> write(MonitorDatabase.SqlQuery<T> job) {
+        return submit(() -> requireDatabase().execute(job));
+    }
+
+    <T> CompletableFuture<T> submit(Callable<T> job) {
+        CompletableFuture<T> future = new CompletableFuture<>();
         try {
-            applyWeb(candidate);
-        } catch (IOException | RuntimeException ex) {
-            if (activeConfig != null) {
-                reportConfigFailure(ex);
-                return;
+            writer.execute(() -> {
+                if (future.isCancelled()) return;
+                try {
+                    future.complete(job.call());
+                } catch (Exception ex) {
+                    future.completeExceptionally(ex);
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            future.completeExceptionally(new IOException("监控后台繁忙或正在停止"));
+        }
+        return future;
+    }
+
+    static <T> T await(CompletableFuture<T> task) throws Exception {
+        try {
+            return task.get(8, TimeUnit.SECONDS);
+        } catch (ExecutionException ex) {
+            if (ex.getCause() instanceof Exception) throw (Exception) ex.getCause();
+            throw ex;
+        } catch (TimeoutException ex) {
+            task.cancel(false);
+            throw new IOException("监控后台未及时返回，请查询实际执行结果", ex);
+        } catch (InterruptedException ex) {
+            task.cancel(false);
+            Thread.currentThread().interrupt();
+            throw new IOException("监控请求已中断", ex);
+        }
+    }
+
+    private String apply(MonitorConfig candidate, boolean save) throws IOException {
+        MonitorConfig before = activeConfig;
+        if (before != null && !candidate.databasePath.equals(before.databasePath)) {
+            throw new IOException("修改数据目录需要离线迁移");
+        }
+        if (auth == null) auth = DashboardAuth.open(candidate.databasePath.resolveSibling("auth.json"));
+        DisplayAssets candidateAssets;
+        try {
+            candidateAssets = DisplayAssets.load(candidate.assets);
+        } catch (IOException | java.sql.SQLException ex) {
+            if (before != null) throw new IOException("显示资源加载失败，保留当前资源包", ex);
+            candidateAssets = null;
+            LOG.warn("显示资源加载失败，将使用服务端名称和占位图", ex);
+        }
+        String webError = null;
+        MonitorHttpServer replacement = null;
+        try {
+            if (candidate.webEnabled && (web == null || candidate.webPort != before.webPort
+                || !candidate.webBindAddress.equals(before.webBindAddress))) {
+                replacement = MonitorHttpServer.start(candidate.webBindAddress, candidate.webPort, auth, dashboard);
             }
-            // 首次监听失败时仍初始化存储，修复端口后可从控制台重载。
+        } catch (IOException ex) {
+            if (before != null) {
+                closeAssets(candidateAssets);
+                throw ex;
+            }
             webError = "HTTP 启动失败：" + ex.getMessage();
             LOG.error(webError, ex);
         }
+        try {
+            if (save) candidate.save(configFile);
+        } catch (IOException ex) {
+            if (replacement != null) replacement.close();
+            closeAssets(candidateAssets);
+            throw ex;
+        }
+        DisplayAssets oldAssets = assets;
+        assets = candidateAssets;
+        closeAssets(oldAssets);
         activeConfig = candidate;
-
-        if (database == null) {
+        configRevision++;
+        if (replacement != null || !candidate.webEnabled) {
+            if (web != null) retire(web);
+            web = replacement;
+        }
+        openStorage(candidate, System.currentTimeMillis());
+        if (before != null && before.backupIntervalHours != candidate.backupIntervalHours && database != null) {
             try {
-                database = MonitorDatabase.open(activeConfig.databasePath, System.currentTimeMillis());
-            } catch (IOException | SQLException | LinkageError ex) {
-                status = serviceStatus() + "。数据库初始化失败：" + ex.getMessage();
-                if (webError != null) status += "。" + webError;
-                LOG.error("{}", status, ex);
-                return;
+                backupAt = nextBackup(database, candidate, System.currentTimeMillis());
+            } catch (IOException ex) {
+                reportStorage(ex);
             }
         }
-        status = serviceStatus();
-        if (webError == null) {
-            LOG.info("配置已应用，{}", status);
-        } else {
-            status += "。" + webError;
-            LOG.warn("{}", status);
+        configureQq(candidate);
+        status = (web == null ? "HTTP 未监听" : "HTTP 监听 " + web.address())
+            + (database == null ? "，数据库未就绪" : "，数据库就绪") + (webError == null ? "" : "。" + webError);
+        LOG.info("配置已应用，{}", status);
+        return status;
+    }
+
+    private void configureQq(MonitorConfig candidate) {
+        if (database == null) return;
+        qq.configure(candidate.qq).whenComplete((result, error) -> {
+            if (error != null) LOG.warn("QQ 配置尚未应用：{}", error.getMessage());
+        });
+    }
+
+    private void openStorage(MonitorConfig candidate, long now) {
+        if (database != null) return;
+        retryStorageAt = now + 30_000;
+        MonitorDatabase opened = null;
+        try {
+            opened = MonitorDatabase.open(candidate.databasePath, now);
+            opened.execute(connection -> {
+                QqStore.initialize(connection);
+                labels = MonitorHistory.labels(connection);
+                for (MachineSnapshot snapshot : MonitorHistory.lastMachines(connection, worldId)) {
+                    if (live.size() >= MAX_LIVE) break;
+                    live.putIfAbsent(snapshot.machineId, snapshot);
+                }
+                MonitorHistory.activeKinds(connection).forEach(openFaults::putIfAbsent);
+                return null;
+            });
+            database = opened;
+            maintenanceAt = now + 60_000;
+            storageError = null;
+            try {
+                backupAt = nextBackup(opened, candidate, now);
+            } catch (IOException ex) {
+                backupAt = now + TimeUnit.MINUTES.toMillis(10);
+                LOG.warn("无法检查已有监控备份，稍后重试。", ex);
+            }
+        } catch (Exception | LinkageError ex) {
+            if (opened != null) {
+                try {
+                    opened.close();
+                } catch (Exception cleanup) {
+                    ex.addSuppressed(cleanup);
+                }
+            }
+            reportStorage(ex);
         }
     }
 
-    private void reportConfigFailure(Exception ex) {
-        status = "配置应用失败，" + serviceStatus() + "。原因：" + ex.getMessage();
-        LOG.error("{}", status, ex);
+    void refreshLabels() throws Exception {
+        labels = requireDatabase().execute(MonitorHistory::labels);
+        generation++;
     }
 
-    private void applyWeb(MonitorConfig candidate) throws IOException {
-        if (candidate.webEnabled && (web == null || candidate.webPort != activeConfig.webPort
-            || !candidate.webBindAddress.equals(activeConfig.webBindAddress))) {
-            MonitorHttpServer replacement = MonitorHttpServer.start(candidate.webBindAddress, candidate.webPort);
-            if (web != null) web.close();
-            web = replacement;
-        } else if (!candidate.webEnabled && web != null) {
-            web.close();
-            web = null;
+    private void enqueueTick() {
+        if (!tickQueued.compareAndSet(false, true)) return;
+        try {
+            writer.execute(() -> {
+                try {
+                    tickStorage();
+                } finally {
+                    tickQueued.set(false);
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            tickQueued.set(false);
         }
     }
 
-    private String serviceStatus() {
-        return (web == null ? "HTTP 未监听" : "HTTP 监听 " + web.address())
-            + (database == null ? "，数据库未就绪" : "，数据库就绪");
+    private void tickStorage() {
+        MonitorConfig config = activeConfig;
+        if (config == null) return;
+        long now = System.currentTimeMillis();
+        if (database == null) {
+            if (now < retryStorageAt) return;
+            openStorage(config, now);
+            configureQq(config);
+        }
+        MonitorDatabase current = database;
+        if (current == null) return;
+        try {
+            flush(current, config, now);
+            storageError = null;
+            if (now >= maintenanceAt) {
+                maintenanceAt = now + TimeUnit.MINUTES.toMillis(10);
+                storageUsage = current.maintenance(now, config.historyDays, config.dailyDays,
+                    config.databaseMiB * 1024L * 1024L);
+            }
+            if (now >= backupAt) performBackup(current, config, now);
+        } catch (Exception ex) {
+            reportStorage(ex);
+        }
+    }
+
+    private Path performBackup(MonitorDatabase db, MonitorConfig cfg, long now) throws IOException, java.sql.SQLException {
+        backupAt = now + TimeUnit.HOURS.toMillis(cfg.backupIntervalHours);
+        return db.backup(cfg.databasePath.resolveSibling("backups"), now, cfg.backupsToKeep);
+    }
+
+    private static long nextBackup(MonitorDatabase db, MonitorConfig cfg, long now) throws IOException {
+        Long last = db.lastBackupAt(cfg.databasePath.resolveSibling("backups"));
+        long earliest = now + TimeUnit.MINUTES.toMillis(1);
+        if (last == null) return earliest;
+        return Math.max(earliest, Math.min(last, now) + TimeUnit.HOURS.toMillis(cfg.backupIntervalHours));
+    }
+
+    private void retire(MonitorHttpServer old) {
+        retiredHttp.add(old);
+        try {
+            // 网页发起改端口时，先让发起修改的请求收到保存结果。
+            clock.schedule(() -> {
+                if (retiredHttp.remove(old)) old.close();
+            }, 1, TimeUnit.SECONDS);
+        } catch (RejectedExecutionException ex) {
+            if (retiredHttp.remove(old)) old.close();
+        }
+    }
+
+    private void flush(MonitorDatabase db, MonitorConfig cfg, long now) throws java.sql.SQLException {
+        List<MachineSnapshot> batch = new ArrayList<>(WRITE_BATCH);
+        for (MachineSnapshot snapshot : dirty.values()) {
+            if (dirty.remove(snapshot.machineId, snapshot)) batch.add(snapshot);
+            if (batch.size() >= WRITE_BATCH) break;
+        }
+        long gap = gapStart.getAndSet(0);
+        if (gap != 0) {
+            try {
+                db.recordGap(null, gap, Math.max(gap + 1, now), "observation_queue");
+            } catch (java.sql.SQLException ex) {
+                markGap(gap);
+                for (MachineSnapshot snapshot : batch) dirty.putIfAbsent(snapshot.machineId, snapshot);
+                throw ex;
+            }
+        }
+        long gapThreshold = Math.min(60_000, Math.max(5_000, cfg.samplingIntervalMs * 3L));
+        try {
+            db.recordSnapshots(batch, gapThreshold);
+        } catch (java.sql.SQLException ex) {
+            for (MachineSnapshot snapshot : batch) {
+                MachineSnapshot newer = dirty.putIfAbsent(snapshot.machineId, snapshot);
+                if (newer != null && changesHistory(snapshot, newer)) markGap(snapshot.observedAt);
+            }
+            throw ex;
+        }
+        for (int index = 0; index < WRITE_BATCH; index++) {
+            FaultWrite pending = retryFault == null ? faults.poll() : retryFault;
+            if (pending == null) break;
+            retryFault = pending;
+            if (pending.snapshot != null) db.recordSnapshots(Collections.singletonList(pending.snapshot), gapThreshold);
+            db.record(pending.event, (connection, incident, event) -> {
+                MachineSnapshot machine = pending.snapshot;
+                if (event.change == FaultObservation.Change.REMOVED) {
+                    qq.removeFault(connection, incident);
+                    return;
+                }
+                if (event.baseline || machine == null) return;
+                MonitorHistory.Labels label = labels.get(machine.machineId);
+                qq.recordFault(connection, new QqFault(incident, event.machineId,
+                    label == null || label.alias == null ? machine.name : label.alias, machine.dimension,
+                    machine.x, machine.y, machine.z, event.kind, event.change, event.observedAt));
+            });
+            retryFault = null;
+        }
+    }
+
+    private void reportStorage(Throwable error) {
+        storageError = "存储操作失败，请查看服务端日志";
+        long now = System.currentTimeMillis();
+        if (now - lastStorageError >= 30_000 || now < lastStorageError) {
+            lastStorageError = now;
+            LOG.error(storageError, error);
+        }
+    }
+
+    private static void closeAssets(DisplayAssets catalog) {
+        if (catalog == null) return;
+        try {
+            catalog.close();
+        } catch (java.sql.SQLException ex) {
+            LOG.warn("关闭显示资源索引失败", ex);
+        }
     }
 
     private void closeServices() {
         if (web != null) web.close();
-        if (database != null) {
-            try {
-                database.close();
-            } catch (SQLException ex) {
+        retiredHttp.forEach(MonitorHttpServer::close);
+        closeAssets(assets);
+        MonitorDatabase current = database;
+        if (current != null) {
+            try (MonitorDatabase closing = current) {
+                MonitorConfig cfg = activeConfig;
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                if (cfg != null) {
+                    do {
+                        flush(closing, cfg, System.currentTimeMillis());
+                    } while ((!dirty.isEmpty() || !faults.isEmpty() || retryFault != null)
+                        && System.nanoTime() < deadline);
+                }
+                if (!dirty.isEmpty() || !faults.isEmpty() || retryFault != null) {
+                    long now = System.currentTimeMillis();
+                    long from = now;
+                    for (MachineSnapshot snapshot : dirty.values()) from = Math.min(from, snapshot.observedAt);
+                    for (FaultWrite fault : faults) from = Math.min(from, fault.event.observedAt);
+                    if (retryFault != null) from = Math.min(from, retryFault.event.observedAt);
+                    closing.recordGap(null, from, now + 1, "shutdown_backlog");
+                    LOG.warn("停服写入剩余 {} 台机器和 {} 条故障，已记录历史缺口", dirty.size(),
+                        faults.size() + (retryFault == null ? 0 : 1));
+                }
+            } catch (Exception ex) {
                 LOG.error("关闭监控数据库失败", ex);
             }
         }
+        qq.close();
     }
 
     @Override
     public void close() {
-        control.shutdown();
+        clock.shutdownNow();
+        writer.shutdown();
         try {
-            if (!control.awaitTermination(5, TimeUnit.SECONDS)) {
-                control.shutdownNow();
+            if (!writer.awaitTermination(5, TimeUnit.SECONDS)) {
+                writer.shutdownNow();
                 LOG.warn("监控后台未在停服等待时间内结束");
             }
         } catch (InterruptedException ex) {
-            control.shutdownNow();
+            writer.shutdownNow();
             Thread.currentThread().interrupt();
+        }
+    }
+
+    private static final class FaultWrite {
+        final MachineSnapshot snapshot;
+        final FaultObservation event;
+
+        FaultWrite(MachineSnapshot snapshot, FaultObservation event) {
+            this.snapshot = snapshot;
+            this.event = event;
         }
     }
 }

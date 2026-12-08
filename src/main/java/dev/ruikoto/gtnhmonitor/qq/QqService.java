@@ -1,0 +1,553 @@
+package dev.ruikoto.gtnhmonitor.qq;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import com.google.gson.JsonObject;
+
+import dev.ruikoto.gtnhmonitor.qq.QqTransport.SendResult;
+import dev.ruikoto.gtnhmonitor.qq.QqTransport.Target;
+
+/** 管理 QQ 网关、玩家绑定及故障投递。在独立后台线程推进网络操作。 */
+public final class QqService implements AutoCloseable {
+
+    private static final Pattern COMMAND = Pattern.compile("^/(绑定群|绑定)\\s+([A-Za-z0-9_-]{24})$");
+    private static final Pattern EVENT_ID = Pattern.compile("[A-Za-z0-9_.+/=\\-]{1,512}");
+    private static final long MAINTENANCE_INTERVAL_MS = 60000;
+
+    /** 从 QQ 线程调度到监控数据库的单写线程。回调中不得等待 QQ 线程。 */
+    public interface Storage {
+
+        <T> T execute(QqStore.Transaction<T> transaction) throws Exception;
+    }
+
+    public static final class Health {
+
+        public final boolean enabled;
+        public final boolean gatewayReady;
+        public final long queued;
+        public final long droppedFaults;
+        public final long unknownDeliveries;
+        public final String state;
+
+        private Health(boolean enabled, boolean gatewayReady, long queued, long droppedFaults, long unknownDeliveries,
+            String state) {
+            this.enabled = enabled;
+            this.gatewayReady = gatewayReady;
+            this.queued = queued;
+            this.droppedFaults = droppedFaults;
+            this.unknownDeliveries = unknownDeliveries;
+            this.state = state;
+        }
+    }
+
+    public static final class TestResult {
+
+        public final String state;
+        public final String platformCode;
+        public final String traceId;
+
+        private TestResult(SendResult result) {
+            this.state = result.state.name();
+            this.platformCode = result.platformCode;
+            this.traceId = result.traceId;
+        }
+    }
+
+    private final Storage storage;
+    private final Supplier<Set<UUID>> onlinePlayers;
+    private final QqStore.MuteCheck mute;
+    private final LongSupplier time;
+    private final Function<QqConfig, QqTransport> transports;
+    private final ScheduledThreadPoolExecutor worker;
+    private final ArrayBlockingQueue<Command<?>> commands = new ArrayBlockingQueue<>(64);
+    private final ArrayDeque<Reply> replies = new ArrayDeque<>();
+    private final AtomicLong droppedFaults = new AtomicLong();
+    private volatile QqConfig config = QqConfig.disabled();
+    private volatile Health health = new Health(false, false, 0, 0, 0, "QQ 已停用");
+    private volatile boolean closing;
+    private QqTransport transport;
+    private QqGateway gateway;
+    private QqStore.Work resultWork;
+    private SendResult sendResult;
+    private long nextMaintenance;
+    private long nextStatus;
+    private long pending;
+    private long unknown;
+
+    public QqService(Storage storage, Supplier<Set<UUID>> onlinePlayers) {
+        this(storage, onlinePlayers, (connection, machine, kind, now) -> false);
+    }
+
+    public QqService(Storage storage, Supplier<Set<UUID>> onlinePlayers, QqStore.MuteCheck mute) {
+        this(storage, onlinePlayers, mute, System::currentTimeMillis, QqApiClient::new);
+    }
+
+    QqService(Storage storage, Supplier<Set<UUID>> onlinePlayers, QqStore.MuteCheck mute, LongSupplier time,
+        Function<QqConfig, QqTransport> transports) {
+        this.storage = Objects.requireNonNull(storage);
+        this.onlinePlayers = Objects.requireNonNull(onlinePlayers);
+        this.mute = Objects.requireNonNull(mute);
+        this.time = Objects.requireNonNull(time);
+        this.transports = Objects.requireNonNull(transports);
+        worker = new ScheduledThreadPoolExecutor(1, runnable -> {
+            Thread thread = new Thread(runnable, "GTNH Monitor QQ");
+            thread.setDaemon(true);
+            return thread;
+        });
+        worker.setExecuteExistingDelayedTasksAfterShutdownPolicy(true);
+        worker.scheduleWithFixedDelay(this::tick, 0, 250, TimeUnit.MILLISECONDS);
+    }
+
+    /** 加载账号与投递策略。账号替换后，旧账号的待发任务不会迁移。 */
+    public CompletableFuture<Void> configure(QqConfig candidate) {
+        Objects.requireNonNull(candidate);
+        return submit(() -> {
+            QqConfig previous = config;
+            boolean credentialsChanged = !previous.sameCredentials(candidate);
+            if (resultWork != null) flushResult(time.getAsLong());
+            storage.execute(connection -> {
+                QqStore.inTransaction(connection, tx -> {
+                    QqStore.initialize(tx);
+                    if ((previous.notificationsEnabled() && !candidate.notificationsEnabled())
+                        || !Objects.equals(previous.appId, candidate.appId)) {
+                        if (previous.appId != null) QqStore.recoverInterrupted(tx, previous.appId);
+                        QqStore.cancelPending(tx, previous.appId);
+                    }
+                    if (candidate.appId != null) {
+                        QqStore.recoverInterrupted(tx, candidate.appId);
+                        if (!candidate.notificationsEnabled()) QqStore.cancelPending(tx, candidate.appId);
+                    } else if (!candidate.notificationsEnabled()) {
+                        QqStore.cancelWithoutAccount(tx);
+                    }
+                    return null;
+                });
+                config = candidate;
+                return null;
+            });
+            if (credentialsChanged || (candidate.enabled && (gateway == null || gateway.failedPermanently()))) {
+                closeGateway();
+                replies.clear();
+                if (candidate.enabled) {
+                    transport = transports.apply(candidate);
+                    gateway = new QqGateway(transport, new AccountPersistence(candidate.appId));
+                }
+            }
+            pending = 0;
+            nextStatus = 0;
+            publish(null);
+            return null;
+        });
+    }
+
+    /** 使用现有故障写入事务同步登记通知。此方法不会等待网络或 QQ 线程。 */
+    public void recordFault(Connection connection, QqFault fault) throws SQLException {
+        if (closing) return;
+        if (!QqStore.recordFault(connection, config, fault, time.getAsLong())) droppedFaults.incrementAndGet();
+    }
+
+    /** 使被拆除机器的历史故障结束，不生成恢复通知。 */
+    public void removeFault(Connection connection, long incidentId) throws SQLException {
+        QqStore.removeFault(connection, incidentId);
+    }
+
+    public Health health() {
+        return health;
+    }
+
+    /** 返回绑定状态，不暴露完整 OpenID。 */
+    public CompletableFuture<QqStore.Binding> binding(UUID player) {
+        return submit(() -> storage.execute(c -> QqStore.binding(c, config.appId, player)));
+    }
+
+    /** 查询当前机器人账号的脱敏绑定名单，由调用方校验管理权限。 */
+    public CompletableFuture<List<QqStore.Binding>> bindings() {
+        return submit(() -> storage.execute(c -> QqStore.bindings(c, config.appId)));
+    }
+
+    public CompletableFuture<String> bindingCode(UUID player) {
+        return submit(() -> write(c -> QqStore.newCode(c, enabledAccount(), player, false, time.getAsLong())));
+    }
+
+    public CompletableFuture<QqStore.Binding> preferences(UUID player, boolean enabled) {
+        return submit(() -> write(c -> QqStore.preferences(c, configuredAccount(), player, enabled)));
+    }
+
+    public CompletableFuture<Boolean> unbind(UUID player) {
+        return submit(() -> write(c -> QqStore.unbind(c, configuredAccount(), player)));
+    }
+
+    /** 在同一事务内撤销绑定并记录管理审计。 */
+    public CompletableFuture<Boolean> adminUnbind(UUID player, BooleanSupplier authorized,
+        QqStore.Transaction<Void> audit) {
+        return submit(() -> write(c -> {
+            requireAdmin(authorized);
+            boolean removed = QqStore.unbind(c, configuredAccount(), player);
+            if (removed) audit.run(c);
+            return removed;
+        }));
+    }
+
+    /** 管理员可使用自己的 UUID 生成绑定码，真实控制台可使用独立的固定 UUID。 */
+    public CompletableFuture<String> groupCode(UUID administrator) {
+        return groupCode(administrator, null);
+    }
+
+    /** 生成可预设目标群别名的登记码。 */
+    public CompletableFuture<String> groupCode(UUID administrator, String alias) {
+        return groupCode(administrator, alias, () -> true);
+    }
+
+    public CompletableFuture<String> groupCode(UUID administrator, String alias, BooleanSupplier authorized) {
+        String name = alias == null || alias.trim().isEmpty() ? null : alias.trim();
+        return submit(() -> write(c -> {
+            requireAdmin(authorized);
+            return QqStore.newCode(c, enabledAccount(), administrator, true, name, time.getAsLong());
+        }));
+    }
+
+    public CompletableFuture<List<QqStore.Group>> groups() {
+        return submit(() -> storage.execute(c -> QqStore.groups(c, config.appId)));
+    }
+
+    public CompletableFuture<Boolean> groupEnabled(String id, boolean enabled) {
+        return groupEnabled(id, enabled, () -> true);
+    }
+
+    public CompletableFuture<Boolean> groupEnabled(String id, boolean enabled, BooleanSupplier authorized) {
+        return submit(() -> write(c -> {
+            requireAdmin(authorized);
+            return QqStore.groupEnabled(c, configuredAccount(), id, enabled);
+        }));
+    }
+
+    public CompletableFuture<Boolean> removeGroup(String id) {
+        return removeGroup(id, () -> true);
+    }
+
+    public CompletableFuture<Boolean> removeGroup(String id, BooleanSupplier authorized) {
+        return submit(() -> write(c -> {
+            requireAdmin(authorized);
+            return QqStore.removeGroup(c, configuredAccount(), id);
+        }));
+    }
+
+    /** 查询故障相关的脱敏投递诊断。 */
+    public CompletableFuture<List<QqStore.Delivery>> deliveries(long incidentId) {
+        return submit(() -> storage.execute(c -> QqStore.deliveries(c, incidentId)));
+    }
+
+    /** 显式向已登记且启用的目标测试主动发送。由调用者检查管理员身份。 */
+    public CompletableFuture<TestResult> test(String aliasOrId) {
+        return test(aliasOrId, () -> true);
+    }
+
+    public CompletableFuture<TestResult> test(String aliasOrId, BooleanSupplier authorized) {
+        return submit(() -> {
+            requireAdmin(authorized);
+            String app = enabledAccount();
+            long now = time.getAsLong();
+            Target target = write(connection -> {
+                requireAdmin(authorized);
+                Target found = QqStore.testTarget(connection, app, aliasOrId);
+                if (found == null) throw new IllegalArgumentException("找不到可用的 QQ 通知目标");
+                if (QqStore.limitUntil(connection, config, found, now) > now) {
+                    throw new IllegalStateException("QQ 发送限流中，请稍后再试");
+                }
+                QqStore.logDispatch(connection, app, found, now);
+                return found;
+            });
+            requireAdmin(authorized);
+            return new TestResult(transport.send(target, "【GTNH Monitor】主动通知测试", null, now));
+        });
+    }
+
+    private static void requireAdmin(BooleanSupplier authorized) {
+        if (!authorized.getAsBoolean()) throw new SecurityException("需要独立的监控管理员权限");
+    }
+
+    private String configuredAccount() {
+        if (config.appId == null) throw new IllegalStateException("QQ 账号尚未配置");
+        return config.appId;
+    }
+
+    private String enabledAccount() {
+        if (!config.enabled) throw new IllegalStateException("QQ 模块尚未启用");
+        return configuredAccount();
+    }
+
+    private void tick() {
+        if (closing) return;
+        for (int i = 0; i < 8; i++) {
+            Command<?> command = commands.poll();
+            if (command == null) break;
+            command.run();
+        }
+        if (!config.enabled || closing || transport == null || gateway == null) return;
+        long now = time.getAsLong();
+        gateway.step(now);
+        try {
+            if (resultWork != null) flushResult(now);
+            if (now >= nextMaintenance) {
+                write(c -> {
+                    QqStore.maintain(c, config.appId, now);
+                    return null;
+                });
+                nextMaintenance = now + MAINTENANCE_INTERVAL_MS;
+            }
+            boolean replied = sendReply(now);
+            if (!replied && config.notificationsEnabled() && !closing) dispatchFault(now);
+            if (now >= nextStatus) {
+                pending = storage.execute(c -> QqStore.pendingCount(c, config.appId));
+                nextStatus = now + 2000;
+            }
+            publish(null);
+        } catch (Exception ex) {
+            publish("QQ 存储或发送任务异常，等待重试");
+        }
+    }
+
+    private boolean sendReply(long now) throws Exception {
+        while (!replies.isEmpty() && replies.peekFirst().expires <= now) replies.removeFirst();
+        Reply reply = replies.peekFirst();
+        if (reply == null || closing) return false;
+        boolean allowed = write(c -> {
+            if (QqStore.limitUntil(c, config, reply.target, now) > now) return false;
+            QqStore.logDispatch(c, config.appId, reply.target, now);
+            return true;
+        });
+        if (!allowed) return false;
+        replies.removeFirst();
+        transport.send(reply.target, reply.content, reply.messageId, now);
+        return true;
+    }
+
+    private void dispatchFault(long now) throws Exception {
+        Set<UUID> snapshot = Collections.unmodifiableSet(new HashSet<>(onlinePlayers.get()));
+        QqStore.Work work = write(c -> {
+            QqStore.prepare(c, config, snapshot, now);
+            return QqStore.claim(c, config, snapshot, mute, now);
+        });
+        if (work == null) return;
+        resultWork = work;
+        if (closing) {
+            sendResult = new SendResult(SendResult.State.RETRY, null, "stopping", null, 1000);
+        } else {
+            // 一旦领取并开始发送，无法确认请求结果时按送达未知记录。
+            sendResult = new SendResult(SendResult.State.DELIVERY_UNKNOWN, null, "client_error", null, 0);
+            sendResult = transport.send(work.target, work.content, null, now);
+        }
+        flushResult(time.getAsLong());
+    }
+
+    private void flushResult(long now) throws Exception {
+        write(c -> {
+            QqStore.finish(c, config.appId, resultWork, sendResult, now);
+            return null;
+        });
+        if (sendResult.state == SendResult.State.DELIVERY_UNKNOWN) unknown++;
+        resultWork = null;
+        sendResult = null;
+    }
+
+    private void publish(String error) {
+        String state = error == null
+            ? gateway == null ? config.enabled ? "等待 QQ 网关连接" : "QQ 已停用" : gateway.status()
+            : error;
+        health = new Health(config.enabled, gateway != null && gateway.ready(), pending, droppedFaults.get(), unknown,
+            state);
+    }
+
+    private <T> T write(QqStore.Transaction<T> task) throws Exception {
+        return storage.execute(connection -> QqStore.inTransaction(connection, task));
+    }
+
+    private <T> CompletableFuture<T> submit(Callable<T> body) {
+        Command<T> command = new Command<>(body);
+        synchronized (commands) {
+            if (closing || !commands.offer(command)) {
+                command.result.completeExceptionally(new IllegalStateException("QQ 后台繁忙或正在关闭"));
+            }
+        }
+        return command.result;
+    }
+
+    private void closeGateway() {
+        if (gateway != null) gateway.close();
+        gateway = null;
+        transport = null;
+    }
+
+    @Override
+    public void close() {
+        synchronized (commands) {
+            if (closing) return;
+            closing = true;
+            Command<?> command;
+            while ((command = commands.poll()) != null) {
+                command.result.completeExceptionally(new IllegalStateException("QQ 后台正在关闭"));
+            }
+        }
+        // 存储线程也可以发起关闭。不能在这里等待正在使用存储线程的 QQ 操作。
+        worker.execute(this::closeGateway);
+        worker.shutdown();
+    }
+
+    private final class AccountPersistence implements QqGateway.Persistence {
+
+        private final String app;
+
+        AccountPersistence(String app) {
+            this.app = app;
+        }
+
+        @Override
+        public QqGateway.Session load() throws Exception {
+            return storage.execute(c -> QqStore.loadSession(c, app));
+        }
+
+        @Override
+        public void save(QqGateway.Session session) throws Exception {
+            write(c -> {
+                QqStore.saveSession(c, app, session);
+                return null;
+            });
+        }
+
+        @Override
+        public void dispatch(QqGateway.Session session, String type, JsonObject data) throws Exception {
+            long now = time.getAsLong();
+            Reply reply = write(c -> {
+                Reply response = processEvent(c, app, type, data, now);
+                QqStore.saveSession(c, app, session);
+                return response;
+            });
+            if (reply != null && replies.size() < 128) replies.addLast(reply);
+        }
+    }
+
+    private static Reply processEvent(Connection c, String app, String event, JsonObject data, long now)
+        throws SQLException {
+        switch (event) {
+            case "C2C_MESSAGE_CREATE":
+                return processCommand(c, app, false, data, now);
+            case "GROUP_AT_MESSAGE_CREATE":
+                return processCommand(c, app, true, data, now);
+            case "FRIEND_ADD":
+            case "C2C_MSG_RECEIVE":
+                updateAvailability(c, app, Target.Kind.PRIVATE, data, true);
+                break;
+            case "FRIEND_DEL":
+            case "C2C_MSG_REJECT":
+                updateAvailability(c, app, Target.Kind.PRIVATE, data, false);
+                break;
+            case "GROUP_ADD_ROBOT":
+            case "GROUP_MSG_RECEIVE":
+                updateAvailability(c, app, Target.Kind.GROUP, data, true);
+                break;
+            case "GROUP_DEL_ROBOT":
+            case "GROUP_MSG_REJECT":
+                updateAvailability(c, app, Target.Kind.GROUP, data, false);
+                break;
+            default:
+                break;
+        }
+        return null;
+    }
+
+    private static void updateAvailability(Connection c, String app, Target.Kind kind, JsonObject data,
+        boolean available) throws SQLException {
+        String openId = QqApiClient.string(data, kind == Target.Kind.GROUP ? "group_openid" : "user_openid");
+        if (openId == null) openId = QqApiClient.string(data, "openid");
+        Target target = validTarget(kind, openId);
+        if (target != null) QqStore.setAvailability(c, app, target, available);
+    }
+
+    private static Reply processCommand(Connection c, String app, boolean group, JsonObject data, long now)
+        throws SQLException {
+        String content = QqApiClient.string(data, "content");
+        String messageId = QqApiClient.string(data, "id");
+        if (content == null || content.length() > 256 || messageId == null || !EVENT_ID.matcher(messageId).matches()) {
+            return null;
+        }
+        Matcher matcher = COMMAND.matcher(content.trim());
+        if (!matcher.matches()) return null;
+        JsonObject author = QqApiClient.object(data, "author");
+        if (author.has("bot") && author.get("bot").isJsonPrimitive() && author.get("bot").getAsBoolean()) return null;
+        String openId = group ? QqApiClient.string(data, "group_openid") : QqApiClient.string(author, "user_openid");
+        Target target = validTarget(group ? Target.Kind.GROUP : Target.Kind.PRIVATE, openId);
+        if (target == null || !QqStore.newEvent(c, app, messageId, target, now)) return null;
+
+        String result;
+        boolean groupCommand = "绑定群".equals(matcher.group(1));
+        if (group != groupCommand) {
+            result = group ? "请在 QQ 私聊中提交个人绑定码" : "请在目标群中 @ 机器人提交群登记码";
+        } else {
+            String role = QqApiClient.string(author, "member_role");
+            if (group && !("admin".equals(role) || "owner".equals(role))) {
+                result = "只有群主或群管理员可以使用群登记码";
+            } else {
+                result = QqStore.consume(c, app, group, matcher.group(2), openId, now);
+            }
+        }
+        QqStore.eventResult(c, app, messageId, result);
+        return new Reply(target, messageId, result, now + 120000);
+    }
+
+    private static Target validTarget(Target.Kind kind, String id) {
+        if (id == null || !id.matches("[0-9A-Za-z_-]{1,256}")) return null;
+        return new Target(kind, id);
+    }
+
+    private static final class Reply {
+
+        final Target target;
+        final String messageId;
+        final String content;
+        final long expires;
+
+        Reply(Target target, String messageId, String content, long expires) {
+            this.target = target;
+            this.messageId = messageId;
+            this.content = content;
+            this.expires = expires;
+        }
+    }
+
+    private static final class Command<T> {
+
+        private final Callable<T> body;
+        private final CompletableFuture<T> result = new CompletableFuture<>();
+
+        Command(Callable<T> body) {
+            this.body = body;
+        }
+
+        void run() {
+            try {
+                result.complete(body.call());
+            } catch (Exception ex) {
+                result.completeExceptionally(ex);
+            }
+        }
+    }
+}

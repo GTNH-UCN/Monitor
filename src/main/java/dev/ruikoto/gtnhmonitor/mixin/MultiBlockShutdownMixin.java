@@ -1,16 +1,31 @@
 package dev.ruikoto.gtnhmonitor.mixin;
 
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+
 import dev.ruikoto.gtnhmonitor.gt.GregTechObservations;
+import gregtech.api.logic.ProcessingLogic;
 import gregtech.api.metatileentity.implementations.MTEMultiBlockBase;
 import gregtech.api.util.shutdown.ShutDownReason;
 
 @Mixin(value = MTEMultiBlockBase.class, remap = false)
 public abstract class MultiBlockShutdownMixin {
+
+    @Shadow @Final
+    protected ProcessingLogic processingLogic;
+
+    @WrapMethod(method = "checkRecipe()Z", require = 1, allow = 1)
+    private boolean gtnhmonitor$trackRecipeCommit(Operation<Boolean> original) {
+        return GregTechObservations.observeMultiCommit(
+            (MTEMultiBlockBase) (Object) this, processingLogic, original::call);
+    }
 
     @Inject(
         method = "stopMachine(Lgregtech/api/util/shutdown/ShutDownReason;)V",

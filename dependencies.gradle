@@ -2,6 +2,20 @@ dependencies {
     compileOnly("com.github.GTNewHorizons:GT5-Unofficial:5.09.54.277:dev") {
         transitive = false
     }
+    // BaseMetaTileEntity 与控制器公开继承这些接口。依赖由目标整合包提供。
+    [
+        "com.github.GTNewHorizons:Applied-Energistics-2-Unofficial:rv3-beta-1104-GTNH:dev",
+        "com.github.GTNewHorizons:StructureLib:1.4.47:dev",
+        "com.github.GTNewHorizons:GTNHLib:0.11.58:dev",
+        "com.github.GTNewHorizons:ModularUI:1.3.4:dev",
+        "com.github.GTNewHorizons:ModularUI2:2.3.97-1.7.10:dev",
+        "net.industrial-craft:industrialcraft-2:2.2.828-experimental:dev",
+        "com.github.GTNewHorizons:waila:1.19.36:dev"
+    ].each { dependency ->
+        compileOnly(dependency) {
+            transitive = false
+        }
+    }
 
     shadowImplementation("com.google.code.gson:gson:2.13.2")
     shadowImplementation("org.xerial:sqlite-jdbc:3.54.1.0")

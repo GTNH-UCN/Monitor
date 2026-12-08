@@ -1,0 +1,158 @@
+package dev.ruikoto.gtnhmonitor.qq;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+
+import org.junit.jupiter.api.Test;
+
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import dev.ruikoto.gtnhmonitor.qq.QqTransport.SendResult;
+import dev.ruikoto.gtnhmonitor.qq.QqTransport.Target;
+
+class QqApiClientTest {
+
+    private static final long START = 1770000200000L;
+
+    @Test
+    void proactiveMessagesUseOfficialShapeAndRefreshRejectedCredentialsOnce() {
+        Fixture fixture = new Fixture();
+        fixture.add(200, "{\"access_token\":\"first_account_token\",\"expires_in\":\"7200\"}");
+        fixture.add(401, "{\"code\":1}");
+        fixture.add(200, "{\"access_token\":\"fresh_account_token\",\"expires_in\":\"7200\"}");
+        fixture.add(200, "{\"id\":\"official_message_id\"}");
+        SendResult result = fixture.client.send(new Target(Target.Kind.PRIVATE, "receiver"), "机器故障", null, START);
+        assertEquals(SendResult.State.SENT, result.state);
+        assertEquals("official_message_id", result.messageId);
+        assertEquals("/app/getAppAccessToken", fixture.requests.get(0).getURL().getPath());
+        assertEquals("/v2/users/receiver/messages", fixture.requests.get(1).getURL().getPath());
+        assertEquals("QQBot first_account_token", fixture.requests.get(1).getRequestProperty("Authorization"));
+        assertEquals("QQBot fresh_account_token", fixture.requests.get(3).getRequestProperty("Authorization"));
+        JsonObject proactive = fixture.requests.get(3).body();
+        assertEquals("机器故障", proactive.get("content").getAsString());
+        assertEquals(0, proactive.get("msg_type").getAsInt());
+        assertFalse(proactive.has("msg_id"));
+        assertFalse(proactive.has("msg_seq"));
+    }
+
+    @Test
+    void expiredGatewayAuthenticationAndPostFailureAreDistinguished() {
+        Fixture fixture = new Fixture();
+        fixture.add(200, "{\"access_token\":\"test_token\",\"expires_in\":7200}");
+        fixture.add(429, "{\"code\":22009}").retryAfter = "7";
+        fixture.add(503, "{}");
+        fixture.add(401, "{}");
+        fixture.add(200, "{\"code\":70001}");
+        SendResult throttled = fixture.client.send(new Target(Target.Kind.GROUP, "group"), "测试", "real_id", START);
+        assertEquals(SendResult.State.RETRY, throttled.state);
+        assertEquals(7000, throttled.retryAfterMillis);
+        assertEquals("real_id", fixture.requests.get(1).body().get("msg_id").getAsString());
+        assertEquals(SendResult.State.DELIVERY_UNKNOWN,
+            fixture.client.send(new Target(Target.Kind.GROUP, "group"), "测试", null, START).state);
+        assertEquals(SendResult.State.RETRY,
+            fixture.client.send(new Target(Target.Kind.GROUP, "group"), "测试", null, START).state);
+    }
+
+    @Test
+    void invalidWebSocketEndpointNeverBecomesAConnectionTarget() {
+        Fixture fixture = new Fixture();
+        fixture.add(200, "{\"access_token\":\"test_token\",\"expires_in\":7200}");
+        fixture.add(200, "{\"url\":\"wss://elsewhere.example/socket\",\"shards\":1,"
+            + "\"session_start_limit\":{\"remaining\":8,\"reset_after\":1000}}");
+        assertThrows(IOException.class, () -> fixture.client.gateway(START));
+    }
+
+    private static final class Fixture {
+
+        final ArrayDeque<MockHttp> responses = new ArrayDeque<>();
+        final List<MockHttp> requests = new ArrayList<>();
+        final QqApiClient client = new QqApiClient(
+            QqStoreTest.config(QqConfig.Route.GROUP_ONLY),
+            URI.create("https://official.example"),
+            uri -> {
+                MockHttp http = responses.removeFirst();
+                http.at(uri.toURL());
+                requests.add(http);
+                return http;
+            });
+
+        MockHttp add(int status, String response) {
+            MockHttp http = new MockHttp(status, response);
+            responses.add(http);
+            return http;
+        }
+    }
+
+    private static final class MockHttp extends HttpURLConnection {
+
+        final ByteArrayOutputStream output = new ByteArrayOutputStream();
+        final byte[] response;
+        final int status;
+        String retryAfter;
+
+        MockHttp(int status, String response) {
+            super(null);
+            this.status = status;
+            this.response = response.getBytes(StandardCharsets.UTF_8);
+        }
+
+        void at(URL address) {
+            url = address;
+        }
+
+        JsonObject body() {
+            return JsonParser.parseString(new String(output.toByteArray(), StandardCharsets.UTF_8)).getAsJsonObject();
+        }
+
+        @Override
+        public OutputStream getOutputStream() {
+            return output;
+        }
+
+        @Override
+        public InputStream getInputStream() {
+            return new ByteArrayInputStream(response);
+        }
+
+        @Override
+        public InputStream getErrorStream() {
+            return getInputStream();
+        }
+
+        @Override
+        public int getResponseCode() {
+            return status;
+        }
+
+        @Override
+        public String getHeaderField(String name) {
+            return "Retry-After".equals(name) ? retryAfter : null;
+        }
+
+        @Override
+        public void disconnect() {}
+
+        @Override
+        public boolean usingProxy() {
+            return false;
+        }
+
+        @Override
+        public void connect() {}
+    }
+}

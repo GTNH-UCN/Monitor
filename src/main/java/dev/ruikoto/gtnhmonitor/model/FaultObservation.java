@@ -31,6 +31,7 @@ public final class FaultObservation {
     public final Change change;
     public final Kind kind;
     public final String gtReason;
+    public final boolean baseline;
 
     /**
      * 创建一条故障观察。机器拆除适用于全部故障，其他变化必须指定故障类别。
@@ -38,6 +39,11 @@ public final class FaultObservation {
      */
     public FaultObservation(UUID machineId, long sequence, long gameTick, long observedAt, Change change, Kind kind,
         String gtReason) {
+        this(machineId, sequence, gameTick, observedAt, change, kind, gtReason, false);
+    }
+
+    public FaultObservation(UUID machineId, long sequence, long gameTick, long observedAt, Change change, Kind kind,
+        String gtReason, boolean baseline) {
         this.machineId = Objects.requireNonNull(machineId);
         this.change = Objects.requireNonNull(change);
         if (sequence < 1 || gameTick < 0 || observedAt < 0) {
@@ -54,5 +60,6 @@ public final class FaultObservation {
         this.observedAt = observedAt;
         this.kind = kind;
         this.gtReason = gtReason;
+        this.baseline = baseline;
     }
 }

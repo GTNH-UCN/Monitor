@@ -1,4 +1,5 @@
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
+import java.io.File
 
 plugins {
     id("com.gtnewhorizons.gtnhconvention")
@@ -22,6 +23,32 @@ tasks.withType<JavaCompile>().configureEach {
 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+}
+
+val nodeBin = providers.gradleProperty("nodeBin").orNull
+val npmName = if (System.getProperty("os.name").startsWith("Windows")) "npm.cmd" else "npm"
+val npmExecutable = nodeBin?.let { File(it, npmName).absolutePath } ?: npmName
+val webDir = layout.projectDirectory.dir("web")
+val installWeb = tasks.register<Exec>("installWeb") {
+    workingDir(webDir)
+    commandLine(npmExecutable, "ci", "--no-audit", "--no-fund")
+    if (nodeBin != null) environment("PATH", nodeBin + File.pathSeparator + System.getenv("PATH"))
+    inputs.files(webDir.file("package.json"), webDir.file("package-lock.json"))
+    outputs.dir(webDir.dir("node_modules"))
+}
+val buildWeb = tasks.register<Exec>("buildWeb") {
+    dependsOn(installWeb)
+    workingDir(webDir)
+    commandLine(npmExecutable, "run", "build")
+    if (nodeBin != null) environment("PATH", nodeBin + File.pathSeparator + System.getenv("PATH"))
+    inputs.files(fileTree(webDir) {
+        exclude("node_modules/**", "dist/**", "test-results/**", "playwright-report/**")
+    })
+    outputs.dir(webDir.dir("dist"))
+}
+tasks.processResources {
+    dependsOn(buildWeb)
+    from(webDir.dir("dist")) { into("dashboard") }
 }
 
 tasks.named<ShadowJar>("shadowJar") {

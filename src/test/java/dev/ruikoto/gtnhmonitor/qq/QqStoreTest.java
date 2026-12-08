@@ -1,0 +1,212 @@
+package dev.ruikoto.gtnhmonitor.qq;
+
+import static dev.ruikoto.gtnhmonitor.model.FaultObservation.Change.RECOVERED;
+import static dev.ruikoto.gtnhmonitor.model.FaultObservation.Change.STARTED;
+import static dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind.ELECTRIC_POWER_LOSS;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.Properties;
+import java.util.Set;
+import java.util.UUID;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.sqlite.JDBC;
+
+import dev.ruikoto.gtnhmonitor.model.FaultObservation;
+import dev.ruikoto.gtnhmonitor.qq.QqTransport.SendResult;
+import dev.ruikoto.gtnhmonitor.qq.QqTransport.Target;
+
+class QqStoreTest {
+
+    private static final long START = 1770000000000L;
+    private static final UUID MACHINE = UUID.fromString("efdc7645-f547-4971-8b3b-27831c356922");
+    private static final UUID PLAYER = UUID.fromString("dc12fa12-e752-4ac2-8f12-3818ac5f8a94");
+    private static final QqStore.MuteCheck UNMUTED = (c, machine, kind, now) -> false;
+
+    @TempDir
+    Path directory;
+
+    @Test
+    void bindingIsOneToOneAccountScopedAndChallengeConsumptionIsAtomic() throws Exception {
+        try (Connection c = database()) {
+            QqStore.Binding binding = bind(c, "1234", PLAYER, "person_one");
+            assertTrue(binding.bound);
+            assertFalse(binding.maskedOpenId.contains("person"));
+            assertFalse(QqStore.binding(c, "9999", PLAYER).bound);
+            UUID other = UUID.randomUUID();
+            String challenge = QqStore.newCode(c, "1234", other, false, START);
+            String conflict = QqStore.consume(c, "1234", false, challenge, "person_one", START + 1);
+            assertTrue(conflict.contains("解除原绑定"));
+            assertTrue(QqStore.unbind(c, "1234", PLAYER));
+            assertTrue(QqStore.consume(c, "1234", false, challenge, "person_one", START + 2).contains("已绑定"));
+            assertTrue(QqStore.consume(c, "1234", false, challenge, "person_two", START + 3).contains("无效"));
+            assertFalse(QqStore.binding(c, "1234", PLAYER).bound);
+            assertTrue(QqStore.binding(c, "1234", other).bound);
+        }
+    }
+
+    @Test
+    void allPrivateRejectionsActivateGroupButAnUnknownResultDoesNot() throws Exception {
+        try (Connection c = database()) {
+            QqConfig config = config(QqConfig.Route.ONLINE_PRIVATE_FALLBACK_GROUP);
+            bind(c, config.appId, PLAYER, "person_abcdef");
+            registerGroup(c, config.appId);
+            Set<UUID> online = Collections.singleton(PLAYER);
+            record(c, config, 1, MACHINE, START, STARTED);
+            QqStore.Work personal = claim(c, config, online, START + 10000);
+            assertNotNull(personal);
+            assertEquals(Target.Kind.PRIVATE, personal.target.kind);
+            QqStore.finish(c, config.appId, personal, state(SendResult.State.REJECTED), START + 10001);
+            QqStore.Work group = claim(c, config, online, START + 10002);
+            assertNotNull(group);
+            assertEquals(Target.Kind.GROUP, group.target.kind);
+            QqStore.finish(c, config.appId, group, state(SendResult.State.SENT), START + 10003);
+
+            record(c, config, 2, UUID.randomUUID(), START + 11000, STARTED);
+            QqStore.Work unknown = claim(c, config, online, START + 21000);
+            assertEquals(Target.Kind.PRIVATE, unknown.target.kind);
+            QqStore.finish(c, config.appId, unknown, state(SendResult.State.DELIVERY_UNKNOWN), START + 21001);
+            assertNull(claim(c, config, online, START + 21002));
+            assertTrue(QqStore.deliveries(c, 2).stream().anyMatch(d -> "DELIVERY_UNKNOWN".equals(d.status)));
+            assertTrue(QqStore.deliveries(c, 2).stream().anyMatch(d -> "fallback_not_needed".equals(d.platformCode)));
+        }
+    }
+
+    @Test
+    void restartPointsInterruptedSendToUnknownAndPersistsMachineCooldown() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            record(c, config, 1, MACHINE, START, STARTED);
+            record(c, config, 2, UUID.randomUUID(), START + 5000, STARTED);
+            QqStore.Work aggregate = claim(c, config, Collections.emptySet(), START + 10000);
+            assertNotNull(aggregate);
+            assertTrue(aggregate.content.contains("（2 条）"));
+            // 模拟平台请求发出后宿主退出，尚无发件回执。
+        }
+        try (Connection c = database()) {
+            QqStore.recoverInterrupted(c, config.appId);
+            assertEquals("DELIVERY_UNKNOWN", QqStore.deliveries(c, 1).get(0).status);
+            assertEquals("DELIVERY_UNKNOWN", QqStore.deliveries(c, 2).get(0).status);
+            record(c, config, 3, MACHINE, START + 30000, STARTED);
+            assertNull(claim(c, config, Collections.emptySet(), START + 40000));
+            assertEquals("SUPPRESSED", QqStore.deliveries(c, 3).get(0).status);
+            record(c, config, 4, MACHINE, START + 610000, STARTED);
+            assertNotNull(claim(c, config, Collections.emptySet(), START + 620000));
+        }
+    }
+
+    @Test
+    void cancelsOfflinePrivateBeforeSendAndRecoveryTargetsOriginallyNotifiedPlayer() throws Exception {
+        QqConfig config = config(QqConfig.Route.ONLINE_PRIVATE_FALLBACK_GROUP);
+        try (Connection c = database()) {
+            bind(c, config.appId, PLAYER, "person_abcdef");
+            String group = registerGroup(c, config.appId).id;
+            record(c, config, 1, MACHINE, START, STARTED);
+            QqStore.prepare(c, config, Collections.singleton(PLAYER), START + 10000);
+            assertNull(QqStore.claim(c, config, Collections.emptySet(), UNMUTED, START + 10001));
+            QqStore.Work fallback = claim(c, config, Collections.emptySet(), START + 10002);
+            assertEquals(Target.Kind.GROUP, fallback.target.kind);
+            assertEquals(group, fallback.targetId);
+            QqStore.finish(c, config.appId, fallback, state(SendResult.State.SENT), START + 10003);
+
+            UUID second = UUID.randomUUID();
+            record(c, config, 2, second, START + 10010, STARTED);
+            QqStore.Work original = claim(c, config, Collections.singleton(PLAYER), START + 20010);
+            assertEquals(Target.Kind.PRIVATE, original.target.kind);
+            QqStore.finish(c, config.appId, original, state(SendResult.State.SENT), START + 20011);
+            record(c, config, 2, second, START + 22000, RECOVERED);
+            QqStore.Work recovery = claim(c, config, Collections.emptySet(), START + 22001);
+            assertNotNull(recovery);
+            assertEquals("RECOVERY", recovery.operation);
+            assertEquals(original.target.openId, recovery.target.openId);
+            assertTrue(recovery.content.contains("恢复"));
+        }
+    }
+
+    @Test
+    void aShortFaultResolvedDuringAggregationProducesOnlyOneMessage() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            record(c, config, 1, MACHINE, START, STARTED);
+            record(c, config, 1, MACHINE, START + 500, RECOVERED);
+            QqStore.Work aggregate = claim(c, config, Collections.emptySet(), START + 10000);
+            assertTrue(aggregate.content.contains("短时故障已恢复"));
+            QqStore.finish(c, config.appId, aggregate, state(SendResult.State.SENT), START + 10001);
+            assertNull(claim(c, config, Collections.emptySet(), START + 10002));
+            assertEquals(1, QqStore.deliveries(c, 1).size());
+        }
+    }
+
+    @Test
+    void disablingWithoutCredentialsPreventsOldNotificationsWhenEnabledAgain() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            record(c, config, 1, MACHINE, START, STARTED);
+            assertEquals("COLLECTING", QqStore.deliveries(c, 1).get(0).status);
+        }
+        try (Connection c = database()) {
+            QqStore.inTransaction(c, tx -> {
+                QqStore.cancelWithoutAccount(tx);
+                return null;
+            });
+            assertNull(claim(c, config, Collections.emptySet(), START + 10000));
+            record(c, config, 2, MACHINE, START + 30000, STARTED);
+            assertNotNull(claim(c, config, Collections.emptySet(), START + 40000));
+        }
+    }
+
+    private Connection database() throws Exception {
+        Connection connection = new JDBC().connect("jdbc:sqlite:" + directory.resolve("test.db"), new Properties());
+        QqStore.initialize(connection);
+        return connection;
+    }
+
+    static QqConfig config(QqConfig.Route route) {
+        return new QqConfig(true, "1234", "fake_secret", "测试服", route, 600, 10, true, 20, 10,
+            EnumSet.of(ELECTRIC_POWER_LOSS), 30);
+    }
+
+    private static QqStore.Binding bind(Connection connection, String app, UUID player, String openId) throws Exception {
+        String code = QqStore.newCode(connection, app, player, false, START);
+        assertTrue(QqStore.consume(connection, app, false, code, openId, START + 1).contains("已绑定"));
+        return QqStore.binding(connection, app, player);
+    }
+
+    private static QqStore.Group registerGroup(Connection connection, String app) throws Exception {
+        String code = QqStore.newCode(connection, app, PLAYER, true, START);
+        assertTrue(QqStore.consume(connection, app, true, code, "group_abcdef", START + 2).contains("已登记"));
+        return QqStore.groups(connection, app).get(0);
+    }
+
+    private static void record(Connection c, QqConfig config, long id, UUID machine, long at,
+        FaultObservation.Change change) throws Exception {
+        QqStore.inTransaction(c, tx -> {
+            QqStore.recordFault(tx, config, new QqFault(id, machine, "研磨机", 0, -1, 62, 13, ELECTRIC_POWER_LOSS,
+                change, at), at);
+            return null;
+        });
+    }
+
+    private static QqStore.Work claim(Connection c, QqConfig config, Set<UUID> online, long now) throws Exception {
+        return QqStore.inTransaction(c, tx -> {
+            QqStore.prepare(tx, config, online, now);
+            return QqStore.claim(tx, config, online, UNMUTED, now);
+        });
+    }
+
+    private static SendResult state(SendResult.State state) {
+        return new SendResult(state, state == SendResult.State.SENT ? "test_message" : null, null, null, 0);
+    }
+}

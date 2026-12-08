@@ -1,0 +1,284 @@
+package dev.ruikoto.gtnhmonitor.storage;
+
+import static dev.ruikoto.gtnhmonitor.model.FaultObservation.Change.RECOVERED;
+import static dev.ruikoto.gtnhmonitor.model.FaultObservation.Change.STARTED;
+import static dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind.ELECTRIC_POWER_LOSS;
+import static dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Activity.IDLE;
+import static dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Activity.RUNNING;
+import static dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Availability.LOADED;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.Collections;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.sqlite.JDBC;
+
+import dev.ruikoto.gtnhmonitor.model.FaultObservation;
+import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
+import dev.ruikoto.gtnhmonitor.model.RecipeSnapshot;
+
+class MonitorHistoryTest {
+
+    @TempDir
+    Path base;
+    private final UUID machine = UUID.randomUUID();
+    private final UUID world = UUID.randomUUID();
+    private final UUID player = UUID.randomUUID();
+
+    @Test
+    void migrationPreservesVersionOneFaultsAndAllocatesLargerIds() throws Exception {
+        Path file = base.resolve("v1.db");
+        try (Connection connection = new JDBC().connect("jdbc:sqlite:" + file, new java.util.Properties());
+            Statement sql = connection.createStatement()) {
+            sql.execute("CREATE TABLE server_runs(id INTEGER PRIMARY KEY,started_at INTEGER,stopped_at INTEGER)");
+            sql.execute("CREATE TABLE fault_observation_order(machine_id TEXT PRIMARY KEY,run_id INTEGER,sequence INTEGER)");
+            sql.execute("CREATE TABLE fault_incidents(id INTEGER PRIMARY KEY,machine_id TEXT NOT NULL,"
+                + "kind TEXT NOT NULL,gt_reason TEXT NOT NULL,started_at INTEGER NOT NULL,started_run_id INTEGER,"
+                + "started_tick INTEGER,ended_at INTEGER,end_change TEXT)");
+            sql.execute("CREATE UNIQUE INDEX one_active_fault ON fault_incidents(machine_id,kind) WHERE ended_at IS NULL");
+            sql.execute("INSERT INTO server_runs(id,started_at) VALUES(1,10)");
+            sql.execute("INSERT INTO fault_incidents VALUES(99,'" + machine
+                + "','ELECTRIC_POWER_LOSS','power_loss',10,1,0,NULL,NULL)");
+            sql.execute("PRAGMA user_version=1");
+        }
+        try (MonitorDatabase db = MonitorDatabase.open(file, 10)) {
+            assertEquals(99L, db.read(c -> MonitorHistory.fault(c, 99)).id);
+            db.record(new FaultObservation(machine, 1, 1, 20, RECOVERED, ELECTRIC_POWER_LOSS, null));
+            long now = 35L * SnapshotHistory.DAY;
+            db.maintenance(now, 30, 180, 512 * 1024 * 1024L);
+            assertNull(db.read(c -> MonitorHistory.fault(c, 99)));
+            db.record(new FaultObservation(machine, 2, 2, now, STARTED, ELECTRIC_POWER_LOSS, "power_loss"));
+            assertTrue(db.recentFaults(machine, 1).get(0).id > 99);
+        }
+    }
+
+    @Test
+    void protectsNewStorageAndRejectsAnotherApplicationsDatabase() throws Exception {
+        Path privateDirectory = base.resolve("new-data");
+        Path privateDatabase = privateDirectory.resolve("monitor.db");
+        try (MonitorDatabase ignored = MonitorDatabase.open(privateDatabase, 0)) {
+            if (privateDatabase.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+                assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(privateDirectory)));
+                assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(privateDatabase)));
+            }
+        }
+        Path other = base.resolve("other.db");
+        try (Connection connection = new JDBC().connect("jdbc:sqlite:" + other, new java.util.Properties());
+            Statement sql = connection.createStatement()) {
+            sql.execute("CREATE TABLE other_application (value TEXT NOT NULL)");
+            sql.execute("INSERT INTO other_application VALUES('keep')");
+        }
+        assertThrows(SQLException.class, () -> MonitorDatabase.open(other, 0));
+        try (Connection connection = MonitorDatabase.openReader(other);
+            Statement sql = connection.createStatement();
+            java.sql.ResultSet row = sql.executeQuery("SELECT value FROM other_application")) {
+            assertTrue(row.next());
+            assertEquals("keep", row.getString(1));
+        }
+    }
+
+    @Test
+    void brieflyQueuesConcurrentReadsWithoutRaisingTheConnectionLimit() throws Exception {
+        ExecutorService callers = Executors.newFixedThreadPool(3);
+        CountDownLatch acquired = new CountDownLatch(2);
+        CountDownLatch release = new CountDownLatch(1);
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("readers.db"), 0)) {
+            MonitorDatabase.SqlQuery<Void> holdReader = connection -> {
+                acquired.countDown();
+                assertTrue(release.await(3, TimeUnit.SECONDS));
+                return null;
+            };
+            Future<Void> first = callers.submit(() -> db.read(holdReader));
+            Future<Void> second = callers.submit(() -> db.read(holdReader));
+            assertTrue(acquired.await(1, TimeUnit.SECONDS));
+            try {
+                Future<Integer> busy = callers.submit(() -> db.read(connection -> 42));
+                ExecutionException refusal = assertThrows(ExecutionException.class,
+                    () -> busy.get(1, TimeUnit.SECONDS));
+                assertTrue(refusal.getCause() instanceof SQLException);
+
+                CountDownLatch queued = new CountDownLatch(1);
+                Future<Integer> next = callers.submit(() -> {
+                    queued.countDown();
+                    return db.read(connection -> 42);
+                });
+                assertTrue(queued.await(1, TimeUnit.SECONDS));
+                assertThrows(TimeoutException.class, () -> next.get(40, TimeUnit.MILLISECONDS));
+                release.countDown();
+                assertEquals(42, next.get(1, TimeUnit.SECONDS).intValue());
+                first.get(1, TimeUnit.SECONDS);
+                second.get(1, TimeUnit.SECONDS);
+            } finally {
+                release.countDown();
+            }
+        } finally {
+            callers.shutdownNow();
+        }
+    }
+
+    @Test
+    void recordsStateTransitionsWithExactRecipeAndHonorsGapsAndRestart() throws Exception {
+        Path file = base.resolve("monitor.db");
+        RecipeSnapshot recipe = new RecipeSnapshot("recipe-A", Collections.emptyList(), Collections.emptyList(), 10, 30);
+        try (MonitorDatabase db = MonitorDatabase.open(file, 0)) {
+            db.recordSnapshot(snapshot(1, 1_000, RUNNING, recipe));
+            db.recordSnapshot(snapshot(2, 2_000, RUNNING, recipe));
+            db.recordSnapshot(snapshot(3, 3_000, IDLE, null));
+            db.recordGap(machine, 3_000, 4_000, "queue_overflow");
+            db.recordSnapshot(snapshot(4, 4_000, RUNNING, recipe));
+            db.recordSnapshot(snapshot(5, 10_000, IDLE, null));
+            db.recordSnapshot(snapshot(4, 11_000, RUNNING, recipe));
+            MonitorHistory.History first = db.read(c -> MonitorHistory.history(c, machine, 0, 12_000, 2, null, null));
+            assertEquals(2, first.events.size());
+            assertEquals("recipe-A", first.events.get(1).recipe.recipeId);
+            assertEquals("4000:3", first.nextCursor);
+            assertEquals(2, first.gaps.size());
+            assertEquals("sampling_gap", first.gaps.get(1).reason);
+            assertEquals(2_000, first.buckets.get(0).runningMs);
+            assertEquals(2_000, first.buckets.get(0).observedMs);
+            assertEquals("30", first.buckets.get(0).energyPerTick);
+            MonitorHistory.History next = db.read(c -> MonitorHistory.history(c, machine, 0, 12_000, 2, 4_000L, 3L));
+            assertEquals(2, next.events.size());
+            assertEquals("RUNNING", next.events.get(1).activity);
+            assertNull(next.nextCursor);
+            assertThrows(SQLException.class, () -> db.read(c -> c.createStatement().execute("DELETE FROM machines")));
+        }
+        try (MonitorDatabase db = MonitorDatabase.open(file, 30_000)) {
+            MachineSnapshot previous = db.read(MonitorHistory::lastMachines).get(0);
+            assertEquals(MachineSnapshot.Availability.UNKNOWN, previous.availability);
+            assertEquals(1, db.read(c -> MonitorHistory.lastMachines(c, world)).size());
+            assertTrue(db.read(c -> MonitorHistory.lastMachines(c, UUID.randomUUID())).isEmpty());
+            db.recordSnapshot(snapshot(1, 30_000, IDLE, null));
+            MonitorHistory.History past = db.read(c -> MonitorHistory.history(c, machine, 0, 40_000, 10, null, null));
+            assertEquals("server_restart", past.gaps.get(2).reason);
+            assertEquals(2_000, past.buckets.get(0).observedMs);
+            MonitorHistory.Statistics statistics = db.read(c -> MonitorHistory.statistics(c, 0, 40_000, 10));
+            assertEquals(2_000, statistics.days.get(0).runningMs);
+        }
+    }
+
+    @Test
+    void historyCapsOversizedRecipePayloadWithoutHidingRecipeChange() throws Exception {
+        char[] value = new char[70_000];
+        java.util.Arrays.fill(value, 'x');
+        RecipeSnapshot recipe = new RecipeSnapshot("large",
+            Collections.singletonList(new RecipeSnapshot.Resource("item", "gt:resource", 0, null,
+                new String(value), "1", "item", null)),
+            Collections.emptyList(), 5, 1);
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("monitor.db"), 0)) {
+            db.recordSnapshot(snapshot(1, 100, RUNNING, recipe));
+            MonitorHistory.History history = db.read(c -> MonitorHistory.history(c, machine, 0, 1_000, 1, null, null));
+            assertTrue(history.coverage.recipesTruncated);
+            assertEquals("large", history.events.get(0).recipeId);
+            assertNull(history.events.get(0).recipe);
+        }
+    }
+
+    @Test
+    void rollsUpRetainsActiveFaultAndPausesThenResumesHistory() throws Exception {
+        long day = SnapshotHistory.DAY;
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("monitor.db"), 0)) {
+            db.recordSnapshot(snapshot(1, 100, RUNNING, null));
+            db.recordSnapshot(snapshot(2, 1_100, IDLE, null));
+            db.record(new FaultObservation(machine, 3, 3, day, STARTED, ELECTRIC_POWER_LOSS, "power_loss"));
+            db.maintenance(2 * day, 30, 180, 512 * 1024 * 1024L);
+            MonitorHistory.History history = db.read(c -> MonitorHistory.history(c, machine, 0, 2 * day, 10, null, null));
+            assertEquals(900_000, history.buckets.get(0).bucketMs);
+            assertEquals(1_000, history.buckets.get(0).observedMs);
+            assertTrue(db.maintenance(40 * day, 30, 180, 1).historyPaused);
+            db.recordSnapshot(snapshot(4, 40 * day + 100, RUNNING, null));
+            assertTrue(db.read(MonitorHistory::activeKinds).get(machine).contains(ELECTRIC_POWER_LOSS));
+            assertFalse(db.maintenance(40 * day + 1_000, 30, 180, 512 * 1024 * 1024L).historyPaused);
+            db.recordSnapshot(snapshot(5, 40 * day + 1_500, RUNNING, null));
+            db.recordSnapshot(snapshot(6, 40 * day + 2_500, IDLE, null));
+            MonitorHistory.History resumed = db.read(
+                c -> MonitorHistory.history(c, machine, 40 * day, 41 * day, 10, null, null));
+            assertEquals("history_budget", resumed.gaps.get(0).reason);
+            assertEquals(1_000, resumed.buckets.get(0).observedMs);
+            assertEquals(2, resumed.events.size());
+        }
+    }
+
+    @Test
+    void atomicFaultHandlerAndHistoricalGroupSurviveMetadataChanges() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("monitor.db"), 0)) {
+            db.recordSnapshot(snapshot(1, 100, RUNNING, null));
+            MonitorHistory.Group group = db.execute(c -> MonitorHistory.createGroup(c, "北区", player, 101));
+            db.execute(c -> MonitorHistory.setLabels(c, machine, "主机", group.id, "测试", player, 102));
+            final FaultObservation event = new FaultObservation(machine, 2, 2, 103, STARTED, ELECTRIC_POWER_LOSS,
+                "power_loss");
+            assertThrows(SQLException.class, () -> db.record(event, (c, id, signal) -> {
+                MonitorHistory.audit(c, player, 103, "fault_handler", "test");
+                throw new SQLException("测试通知写入失败");
+            }));
+            assertTrue(db.recentFaults(machine, 20).isEmpty());
+            assertEquals(0, db.read(c -> {
+                try (Statement sql = c.createStatement();
+                    java.sql.ResultSet rows = sql.executeQuery("SELECT count(*) FROM audit_events WHERE action='fault_handler'")) {
+                    rows.next();
+                    return rows.getInt(1);
+                }
+            }).intValue());
+            db.record(event);
+            long id = db.recentFaults(machine, 10).get(0).id;
+            db.execute(c -> MonitorHistory.deleteGroup(c, group.id, player, 104));
+            assertNull(db.read(MonitorHistory::labels).get(machine).groupId);
+            assertEquals("北区", db.read(c -> MonitorHistory.fault(c, id)).groupName);
+            assertTrue(db.execute(c -> MonitorHistory.acknowledge(c, id, player, 105)).booleanValue());
+            assertFalse(db.execute(c -> MonitorHistory.acknowledge(c, id, player, 106)).booleanValue());
+            assertEquals(105L, db.read(c -> MonitorHistory.fault(c, id)).acknowledgedAt.longValue());
+            assertNull(db.read(c -> MonitorHistory.fault(c, id)).endedAt);
+        }
+    }
+
+    @Test
+    void keepsOnlyOwnBackupsAndReopensAnIndependentCopy() throws Exception {
+        Path file = base.resolve("monitor.db");
+        Path backups = Files.createDirectories(base.resolve("backups"));
+        Path unrelated = Files.write(backups.resolve("user.db"), new byte[] { 5 });
+        try (MonitorDatabase db = MonitorDatabase.open(file, 0)) {
+            assertNull(db.lastBackupAt(backups));
+            db.recordSnapshot(snapshot(1, 100, RUNNING, null));
+            Path first = db.backup(backups, 1_000, 2);
+            db.record(new FaultObservation(machine, 2, 2, 101, STARTED, ELECTRIC_POWER_LOSS, "power_loss"));
+            Path second = db.backup(backups, 2_000, 2);
+            Path third = db.backup(backups, 3_000, 2);
+            assertFalse(Files.exists(first));
+            assertTrue(Files.exists(second));
+            assertTrue(Files.exists(third));
+            assertEquals(3_000L, db.lastBackupAt(backups).longValue());
+            assertTrue(Files.exists(unrelated));
+            Path restored = Files.copy(third, base.resolve("restored.db"));
+            try (MonitorDatabase copy = MonitorDatabase.open(restored, 4_000)) {
+                assertEquals(db.serverId(), copy.serverId());
+                assertNotEquals(db.runId(), copy.runId());
+                assertEquals(1, copy.recentFaults(machine, 10).size());
+            }
+        }
+    }
+
+    private MachineSnapshot snapshot(long seq, long at, MachineSnapshot.Activity activity, RecipeSnapshot recipe) {
+        return new MachineSnapshot(machine, world, 0, 3, 60, 0, 43, "研磨机", "GtMachine", LOADED, activity, true, null,
+            MachineSnapshot.EnergyKind.EU, at, seq, seq, 0, recipe == null ? 0 : 10, 30L, recipe);
+    }
+}

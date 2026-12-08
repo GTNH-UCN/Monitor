@@ -1,0 +1,176 @@
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string, readonly code = '') {
+    super(message)
+  }
+}
+
+export interface User {
+  uuid: string
+  name: string
+  role: 'viewer' | 'admin'
+  csrfToken: string
+}
+
+export interface Page<T> {
+  items: T[]
+  nextCursor?: string
+  total?: number
+}
+
+export interface Resource {
+  displayName?: string
+  name?: string
+  registryId?: string
+  identifier?: string
+  icon?: string
+  iconUrl?: string
+  quantity?: string | number
+  amount?: string | number
+  chance?: number
+  type?: string
+  kind?: string
+  unit?: string
+}
+
+export interface Recipe {
+  name?: string
+  inputs?: Resource[]
+  outputs?: Resource[]
+  itemInputs?: Resource[]
+  itemOutputs?: Resource[]
+  fluidInputs?: Resource[]
+  fluidOutputs?: Resource[]
+  duration?: number
+  durationTicks?: number
+  energyPerTick?: string | number
+  eut?: string | number
+  parallel?: number
+  source?: string
+}
+
+export interface Machine {
+  machineId: string
+  worldId?: string
+  dimension: number
+  x: number
+  y: number
+  z: number
+  metaId?: number
+  name: string
+  machineClass?: string
+  alias?: string
+  groupId?: string | null
+  notes?: string
+  remark?: string
+  availability: string
+  activity: string
+  enabled?: boolean | null
+  formed?: boolean | null
+  energyKind: string
+  energyPerTick?: number | string | null
+  progress?: number
+  maxProgress?: number
+  observedAt: number
+  recipe?: Recipe | null
+  pendingOutputs?: Resource[]
+  recipeSummary?: string
+  hasRecipe?: boolean
+  dataQuality?: string
+  display?: { name?: string; iconUrl?: string }
+  icon?: string
+  iconUrl?: string
+  faultKind?: string
+}
+
+export interface Fault {
+  id?: string | number
+  incidentId?: string | number
+  machineId: string
+  machineName?: string
+  name?: string
+  dimension?: number
+  x?: number
+  y?: number
+  z?: number
+  groupId?: string | number
+  groupName?: string
+  faultKind?: string
+  kind?: string
+  gtReason?: string
+  startedAt: number
+  endedAt?: number | null
+  endChange?: string
+  acknowledgedAt?: number | null
+  acknowledgedBy?: string | null
+  silenced?: boolean
+  availability?: string
+  notification?: string
+  deliveries?: Delivery[]
+}
+
+export interface Delivery {
+  id: number
+  target: string
+  kind: string
+  status: string
+  platformCode?: string
+  traceId?: string
+  attemptedAt?: number
+}
+
+export interface Group { id: string | number; name: string }
+export interface ChartPoint {
+  observedAt?: number
+  startedAt?: number
+  at?: number
+  activity?: string
+  availability?: string
+  runningMs?: number
+  observedMs?: number
+  energyPerTick?: number | string
+  avgProgress?: number
+  faults?: number
+  faultCount?: number
+  day?: string
+}
+
+export interface History {
+  events?: ChartPoint[]
+  buckets?: ChartPoint[]
+  gaps?: { from?: number; to?: number; fromAt?: number; toAt?: number; reason?: string }[]
+  coverage?: { from?: number; to?: number; actualFrom?: number; actualTo?: number; gapsTruncated?: boolean;
+    bucketsTruncated?: boolean; targetDays?: number; bucketMinutes?: number; degraded?: boolean }
+  nextCursor?: string
+}
+
+export interface Overview {
+  discovered: number
+  loaded: number
+  running: number
+  faulted: number
+  updatedAt: number
+}
+
+export async function request<T>(path: string, method = 'GET', csrf?: string, body?: unknown): Promise<T> {
+  const headers = new Headers({ Accept: 'application/json' })
+  if (csrf) headers.set('X-CSRF-Token', csrf)
+  if (body !== undefined) headers.set('Content-Type', 'application/json')
+  const response = await fetch('/api/v1' + path, {
+    method, headers, credentials: 'same-origin', cache: 'no-store',
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(10000),
+  })
+  if (response.status === 204) return undefined as T
+  const value = await response.json().catch(() => null)
+  if (!response.ok) throw new ApiError(response.status, value?.message ?? '暂时无法连接监控服务', value?.code)
+  return value as T
+}
+
+export function items<T>(value: Page<T> | T[] | null | undefined): T[] {
+  if (Array.isArray(value)) return value
+  return Array.isArray(value?.items) ? value.items : []
+}
+
+export function message(error: unknown): string {
+  return error instanceof ApiError ? error.message : '暂时无法连接监控服务'
+}

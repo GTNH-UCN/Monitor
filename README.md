@@ -1,33 +1,73 @@
 # GTNH Monitor
 
-面向 GTNH 2.9.2 的服务端 GregTech 机器监测 MOD。目标版本为 Minecraft 1.7.10、Forge 10.13.4.1614、GregTech 5.09.54.277。
+GTNH 2.9.2 服务端机器监控。支持已加载区块内的 GT 机器、能耗与配方观察、SQLite 历史与统计、玩家网页，以及 QQ 官方机器人群聊和私聊通知。玩家客户端使用原整合包。游戏目标版本为 Minecraft 1.7.10、Forge 10.13.4.1614、GregTech 5.09.54.277，已使用本地独立 GTNH 服务端的 Temurin 26.0.2.1 验证启动。
 
-当前工程可构建并在本地隔离服务端验证。机器数据采集、玩家网页、通知和账号绑定按[实施计划](docs/implementation-plan.md)继续接入。
+[实施计划与验收范围](docs/implementation-plan.md)
 
-## 构建
+## 构建和验证
 
-使用 JDK 25 和仓库中的 Gradle Wrapper。
+使用 JDK 25、Node.js 24 和仓库中的 Gradle Wrapper。
 
 ~~~bash
 ./gradlew test build
+npm --prefix web run test
+npm --prefix web exec -- playwright install chromium
+npm --prefix web run test:browser
+python3 -m unittest discover -s tools -p test_display_assets.py
 ~~~
 
-当前服务端产物为 build/libs/gtnhmonitor-0.1.0-dev.jar。带 dev-dev 或 preshadow 后缀的 JAR 用于构建和开发。完整服务端集成以 GTNH 2.9.2 官方服务端包和 Temurin 26.0.2.1 为基线。
+Gradle 会从锁文件安装网页依赖并将 Vue 产物打包。Node 位于独立目录时可传入 `-PnodeBin=/path/to/node/bin`。当前可安装产物为 `build/libs/gtnhmonitor-0.1.0-dev.jar`。带 `dev-dev` 或 `preshadow` 后缀的 JAR 用于构建和开发。
 
-## 本地验证入口
+`tools/smoke/verify_local_server.py` 面向已准备的本地隔离 GTNH 2.9.2 实例。程序通过回环端口验证并使用独立测试世界。真实 QQ 权限和实际账号发送需要联调，自动化测试使用模拟接口。
 
-当前提供回环 HTTP 存活接口、SQLite 初始化和控制台诊断。配置文件为测试实例的 config/gtnhmonitor.json。没有配置文件时使用以下默认值，数据目录默认位于 MC 实例的同级目录，命名为实例目录名加 -monitor-data。
+## 网页与权限
+
+默认监听 `http://127.0.0.1:18080/`，在服务器本机使用或通过 SSH 本地转发访问。打开网页并生成一次性码后，在游戏内执行 `/gtmon login <码>`。只有 Minecraft 正版验证后的玩家身份可以在游戏内确认。玩家登录后可查看全服机器与故障，设置个人收藏和 QQ 绑定。
+
+监控管理员按 UUID 独立授权。首次由真实服务器控制台执行 `gtmon admin grant <游戏 UUID>`。`gtmon admin revoke <UUID>` 撤销权限，`gtmon admin list` 查看名单。管理员可编辑分组、标签、告警确认与静音，管理配置与 QQ 目标。MC 的 OP 权限不会授予监控权限。
+
+公网入口可以配置 `web.publicBaseUrl` 为经过确认的 HTTPS 源站地址，保留应用监听在回环地址，并由同机 HTTPS 反向代理转发。雨云服务器部署和域名配置见实施计划，服务器启停操作只走 MCSManager 面板。
+
+## 配置与常用指令
+
+配置文件位于 MC 实例的 `config/gtnhmonitor.json`。不存在时按以下默认值运行。数据目录默认为与 MC 实例同级的 `<实例目录名>-monitor-data`。
 
 ~~~json
 {
-  "web": {
-    "enabled": true,
-    "bindAddress": "127.0.0.1",
-    "port": 18080
-  }
+  "web": {"enabled": true, "bindAddress": "127.0.0.1", "port": 18080, "publicBaseUrl": ""},
+  "sampling": {"intervalMs": 1000, "maxMachinesPerTick": 100, "budgetMs": 2},
+  "history": {"eventRetentionDays": 30, "dailyRetentionDays": 180, "databaseBudgetMiB": 512, "backupIntervalHours": 24, "backupsToKeep": 2},
+  "qq": {"enabled": false, "serverName": "GTNH", "route": "online_private_fallback_group", "cooldownSeconds": 600, "aggregateWindowSeconds": 10, "sendRecovery": true, "botMessagesPerMinute": 20, "targetMessagesPerMinute": 10, "allowedFaultKinds": ["ELECTRIC_POWER_LOSS", "STEAM_SUPPLY_LOSS"], "queueMaxAgeMinutes": 30}
 }
 ~~~
 
-启动本地测试实例后，请求 http://127.0.0.1:18080/healthz。控制台执行 gtmon status 可查看 HTTP 和数据库状态，编辑配置后执行 gtmon reload 即可重新加载。新端口绑定失败时，原监听端口继续工作。数据库目录变更需要单独迁移。
+| 指令 | 用途 |
+| --- | --- |
+| `/gtmon help` | 查看当前角色可用指令 |
+| `/gtmon status` | 查看 HTTP、数据库、机器和 QQ 状态 |
+| `/gtmon config get <组.字段>` | 查看有效设置 |
+| `/gtmon config set <组.字段> <值>` | 校验、保存并热应用配置 |
+| `/gtmon reload` | 重新加载配置、凭据和资源包 |
+| `/gtmon web restart` | 单独重建网页监听器 |
+| `/gtmon storage backup` | 创建监控数据库的一致性备份 |
+| `/gtmon coverage` | 查看 GT 适配型号统计，详情见管理接口 |
+| `/gtmon qq bind`、`status`、`unbind` | 自助绑定、查看状态与解绑 |
+| `/gtmon qq group-code [群别名]` | 管理员创建群登记码 |
+| `/gtmon qq test <群别名或游戏 UUID>` | 向已启用目标发送显式标记的测试通知 |
 
-正式雨云服务器的安装和重启步骤见实施计划。该服务器只通过 MCSManager 面板启停。
+数据库目录可通过 `storage.dataDirectory` 指定，需位于 MC 目录外。修改目录需离线迁移。SQLite 在线数据库不纳入 World 的直接文件归档。监控备份进入数据目录中的 `backups`，按本 MOD 的配置轮换。
+
+## QQ 官方机器人
+
+在已决定启用机器人且确认该 AppID 的事件消费归属后，在实例的 `config/gtnhmonitor-secrets.json` 写入 `appId` 和 `clientSecret` 两个字符串字段。Linux 只授予文件所有者读写权限。密钥不出现在普通配置、控制台指令或网页。配置 `qq.enabled` 后执行 `/gtmon reload`。QQ 使用出站 WSS 接收事件，经 HTTPS 发送主动消息。
+
+- 玩家执行 `/gtmon qq bind` 后在 QQ 私聊机器人发送 `/绑定 <码>`。也可在已登录网页申请绑定码。
+- 管理员创建群登记码，由目标 QQ 群的群主或管理员在群内发送 `@机器人 /绑定群 <码>`。群须允许机器人主动发送。
+- `qq.route` 可选 `disabled`、`group_only`、`private_only`、`online_private_fallback_group`。默认先通知当前在线且已绑定玩家，无可用对象或全部确认未送达时发群。结果未知会显示在网页，避免重复推送。
+- 同一机器、故障类别和接收者默认 10 分钟最多一次故障通知。历史仍保留实际故障。恢复通知发给此前成功收到该故障且仍启用接收的目标。
+
+## 采集范围与显示资源
+
+监控发现已加载区块里的 GT 机器，并保留已发现机器的最后观测。常规单方块和多方块在实际提交配方时采集，特殊版型可能只有基础状态、停机原因或进度。初次发现已经开工的机器可以展示可用进度和实际待输出，完整配方在捕获到加工提交后显示。未知或卸载的时间段不会计为已观测的停机。
+
+可选中文名称和图标包按独立文档生成，完成后在 `assets.path` 配置其目录并热重载。缺失条目显示游戏端名称和占位图。[显示资源包生成说明](tools/README.display-assets.md)

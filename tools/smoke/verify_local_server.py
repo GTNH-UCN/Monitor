@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""在已接受 EULA 的本机 GTNH 2.9.2 实例验证服务端 MOD。"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import ExitStack, contextmanager
+import errno
+import fcntl
+import http.client
+import json
+from pathlib import Path
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import time
+import uuid
+
+from fml_client import HOST, USERNAME, probe_without_monitor
+
+
+ROOT = Path(__file__).resolve().parents[2]
+LOCAL = ROOT / ".local"
+FIXTURE = LOCAL / "gtnh-test-server"
+RUNTIME = LOCAL / "tools/jdk-26.0.2.1+1-jre/bin/java"
+BOOTSTRAP = "lwjgl3ify-forgePatches.jar"
+COORDINATES = (0, 64, 0)
+RECIPE_COORDINATES = (1, 64, 0)
+MACERATOR_LV = 301
+END_STONE = 121
+GT_NBT_VERSION = 509054277
+
+
+def check(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
+def read_properties(path: Path) -> dict[str, str]:
+    rows = path.read_text(encoding="utf-8").splitlines()
+    return {
+        key: value
+        for row in rows
+        if row and not row.startswith("#")
+        for key, equal, value in (row.partition("="),)
+        if equal
+    }
+
+
+def available_ports() -> tuple[int, int]:
+    with socket.socket() as game, socket.socket() as http:
+        game.bind((HOST, 0))
+        http.bind((HOST, 0))
+        return game.getsockname()[1], http.getsockname()[1]
+
+
+def other_server_running(fixture: Path) -> bool:
+    for folder in Path("/proc").iterdir():
+        if not folder.name.isdecimal():
+            continue
+        try:
+            if (folder / "cwd").resolve(strict=True) == fixture:
+                if BOOTSTRAP.encode() in (folder / "cmdline").read_bytes().split(b"\0"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+@contextmanager
+def reserve_fixture(fixture: Path):
+    lock_path = fixture / ".gtmon-smoke.lock"
+    with lock_path.open("a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                raise RuntimeError("另一个冒烟进程已锁定这个实例") from exc
+            raise
+        check(not other_server_running(fixture), "隔离实例正在运行，无法并行启动")
+        yield
+
+
+@contextmanager
+def stage_file(target: Path, original: Path):
+    check(not target.is_symlink(), "拒绝覆盖符号链接：" + str(target))
+    if target.exists():
+        check(target.is_file(), "预期普通文件：" + str(target))
+        shutil.copy2(target, original)
+    try:
+        yield target
+    finally:
+        if original.exists():
+            shutil.copy2(original, target)
+        elif target.exists():
+            target.unlink()
+
+
+class LocalServer:
+    def __init__(self, java: Path, fixture: Path, log: Path, heap: str):
+        self.java = java
+        self.fixture = fixture
+        self.log = log
+        self.heap = heap
+        self.output = None
+        self.process = None
+
+    def __enter__(self) -> LocalServer:
+        self.output = self.log.open("wb")
+        try:
+            self.process = subprocess.Popen(
+                [
+                    str(self.java),
+                    "-Xms1G",
+                    "-Xmx" + self.heap,
+                    "-XX:ActiveProcessorCount=4",
+                    "-Dfml.readTimeout=180",
+                    "-Duser.language=en",
+                    "@java9args.txt",
+                    "-jar",
+                    BOOTSTRAP,
+                    "nogui",
+                ],
+                cwd=self.fixture,
+                stdin=subprocess.PIPE,
+                stdout=self.output,
+                stderr=subprocess.STDOUT,
+            )
+        except BaseException:
+            self.output.close()
+            raise
+        return self
+
+    def __exit__(self, exc_type, *_details):
+        try:
+            assert self.process is not None
+            if self.process.poll() is None:
+                self.command("stop")
+                try:
+                    self.process.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=20)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait(timeout=20)
+                    raise RuntimeError("隔离服务端未在 60 秒内完成停服") from None
+            if exc_type is None and self.process.returncode != 0:
+                raise RuntimeError(f"隔离服务端退出码 {self.process.returncode}。日志：{self.log}")
+        finally:
+            if self.process is not None and self.process.stdin is not None:
+                self.process.stdin.close()
+            if self.output is not None:
+                self.output.close()
+
+    def command(self, command: str) -> None:
+        assert self.process is not None and self.process.stdin is not None
+        self.process.stdin.write((command + "\n").encode("utf-8"))
+        self.process.stdin.flush()
+
+    def tail(self) -> str:
+        with self.log.open("rb") as stream:
+            stream.seek(max(0, self.log.stat().st_size - 192 * 1024))
+            return stream.read().decode("utf-8", errors="replace")
+
+    def wait_for(self, description: str, predicate, *, seconds: int) -> object:
+        assert self.process is not None
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                break
+            result = predicate()
+            if result:
+                return result
+            time.sleep(0.25)
+        tail = "\n".join(self.tail().splitlines()[-16:])
+        raise RuntimeError(f"{description}未通过。日志：{self.log}\n{tail}")
+
+    def ready(self, timeout: int) -> None:
+        self.wait_for(
+            "GTNH 2.9.2 启动及监控数据库就绪",
+            lambda: "数据库就绪" in self.tail() and "Done (" in self.tail(),
+            seconds=timeout,
+        )
+
+
+def response(port: int, method: str, path: str, headers: dict[str, str] | None = None):
+    client = http.client.HTTPConnection(HOST, port, timeout=5)
+    try:
+        client.request(method, path, headers=headers or {})
+        reply = client.getresponse()
+        return reply.status, reply.getheaders(), reply.read(1024 * 1024)
+    finally:
+        client.close()
+
+
+def verify_http(port: int) -> None:
+    status, _, body = response(port, "GET", "/healthz")
+    check(status == 200 and json.loads(body) == {"status": "ok"}, "HTTP 存活检查失败")
+    status, _, body = response(port, "GET", "/")
+    check(status == 200 and b"<html" in body.lower(), "JAR 未提供内嵌网页")
+    status, _, _ = response(port, "GET", "/api/v1/machines")
+    check(status == 401, "未授权页面能够查询机器")
+    status, _, _ = response(
+        port, "POST", "/api/v1/auth/challenges", {"Origin": "https://invalid.local.test"}
+    )
+    check(status == 403, "网页登录挑战未拒绝外部 Origin")
+    origin = {"Origin": f"http://{HOST}:{port}"}
+    status, headers, body = response(port, "POST", "/api/v1/auth/challenges", origin)
+    cookies = [value for key, value in headers if key.lower() == "set-cookie"]
+    challenge = next((value for value in cookies if value.startswith("gtmon_challenge=")), None)
+    check(status == 201 and json.loads(body).get("code") and challenge, "网页登录挑战不可用")
+    status, _, _ = response(port, "POST", "/api/v1/auth/challenges/complete", origin)
+    check(status == 410, "没有挑战 Cookie 的浏览器可以认领挑战")
+    status, _, body = response(
+        port,
+        "POST",
+        "/api/v1/auth/challenges/complete",
+        {**origin, "Cookie": challenge.partition(";")[0]},
+    )
+    check(status == 200 and json.loads(body).get("status") == "pending", "未获正版游戏确认的挑战未保持待定")
+    print("内嵌网页、HTTP 401/403、登录挑战及浏览器绑定：通过", flush=True)
+
+
+def sql_rows(database: Path, statement: str, parameters: tuple = ()) -> list[sqlite3.Row]:
+    if not database.exists():
+        return []
+    connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)
+    try:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(statement, parameters).fetchall()
+    finally:
+        connection.close()
+
+
+def live_machine(database: Path, *, different_from: str | None = None) -> sqlite3.Row | None:
+    rows = sql_rows(
+        database,
+        "SELECT machine_id,world_id,run_id,activity,meta_id FROM machines"
+        " WHERE dimension=0 AND x=? AND y=? AND z=? AND meta_id=? AND availability='LOADED'"
+        " AND run_id=(SELECT max(id) FROM server_runs) AND (? IS NULL OR machine_id<>?)"
+        " ORDER BY observed_at DESC LIMIT 1",
+        (*COORDINATES, MACERATOR_LV, different_from, different_from),
+    )
+    return rows[0] if rows else None
+
+
+def faults(database: Path, machine: str) -> list[sqlite3.Row]:
+    return sql_rows(
+        database,
+        "SELECT id,kind,gt_reason,baseline,ended_at,end_change FROM fault_incidents"
+        " WHERE machine_id=? ORDER BY id",
+        (machine,),
+    )
+
+
+def recorded_recipe(database: Path) -> sqlite3.Row | None:
+    rows = sql_rows(
+        database,
+        "SELECT m.machine_id,m.world_id,r.recipe_json FROM machines m JOIN machine_state_events e USING(machine_id)"
+        " JOIN recipe_snapshots r ON r.id=e.recipe_id WHERE m.dimension=0 AND m.x=? AND m.y=? AND m.z=?"
+        " AND m.meta_id=? AND e.activity='RUNNING' ORDER BY e.id DESC LIMIT 1",
+        (*RECIPE_COORDINATES, MACERATOR_LV),
+    )
+    return rows[0] if rows else None
+
+
+def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runtime: bool) -> None:
+    check(fixture == FIXTURE and fixture == FIXTURE.resolve(), "只允许操作已明确授权的 .local/gtnh-test-server")
+    check(all((fixture / name).resolve() == fixture / name for name in ("mods", "config")),
+          "隔离实例的 MOD 和配置目录必须在实例内")
+    check(jar.is_relative_to(ROOT / "build" / "libs"), "JAR 必须来自当前仓库 build/libs")
+    check(re.fullmatch(r"gtnhmonitor-.+\.jar", jar.name) is not None and not jar.name.endswith(
+        ("-dev-dev.jar", "-preshadow.jar", "-sources.jar")
+    ), "请选择重混淆的 GTNH Monitor 服务端 JAR")
+    check(read_properties(fixture / "eula.txt").get("eula", "").lower() == "true", "隔离实例尚未接受 EULA")
+    check((fixture / BOOTSTRAP).is_file() and (fixture / "java9args.txt").is_file(), "缺少官方 GTNH 启动文件")
+    check((fixture / "mods" / "gregtech-5.09.54.277.jar").is_file(), "测试需要 GregTech 5.09.54.277")
+    check(java.is_file() and jar.is_file(), "Java 或 MOD JAR 不存在")
+    check(re.fullmatch(r"[2-4]G", heap) is not None, "本机测试堆内存限制为 2G 到 4G")
+    check(30 <= timeout <= 420, "服务端启动超时必须在 30 至 420 秒之间")
+
+    name = "gtmon-smoke-" + uuid.uuid4().hex[:12]
+    output = LOCAL / name
+    output.mkdir(mode=0o700)
+    database = output / "data" / "monitor.db"
+    level_name = name + "-World"
+    game_port, web_port = available_ports()
+    properties = fixture / "server.properties"
+    config = fixture / "config" / "gtnhmonitor.json"
+    jar_destination = fixture / "mods" / jar.name
+    with reserve_fixture(fixture), ExitStack() as cleanup:
+        existing = {path for path in (fixture / "mods").glob("gtnhmonitor-*.jar")}
+        check(existing <= {jar_destination}, "隔离实例有其他 GTNH Monitor JAR，先确认版本")
+        cleanup.enter_context(stage_file(properties, output / "original-server.properties"))
+        cleanup.enter_context(stage_file(config, output / "original-gtnhmonitor.json"))
+        cleanup.enter_context(stage_file(jar_destination, output / "original-monitor.jar"))
+        original = read_properties(properties)
+        original.update({
+            "server-ip": HOST,
+            "server-port": str(game_port),
+            "enable-query": "false",
+            "enable-rcon": "false",
+            "snooper-enabled": "false",
+            "white-list": "false",
+            "online-mode": "false",
+            "level-name": level_name,
+            "level-type": "FLAT",
+            "generator-settings": "2;7,2x3,2;1;",
+            "level-seed": "5938",
+            "generate-structures": "false",
+            "allow-nether": "false",
+            "spawn-npcs": "false",
+            "spawn-animals": "false",
+            "spawn-monsters": "false",
+            "gamemode": "1",
+            "view-distance": "4",
+            "spawn-protection": "0",
+        })
+        properties.write_text("".join(f"{key}={value}\n" for key, value in original.items()), encoding="utf-8")
+        config.write_text(json.dumps({
+            "web": {"enabled": True, "bindAddress": HOST, "port": web_port},
+            "storage": {"dataDirectory": str(database.parent)},
+            "qq": {"enabled": False},
+        }, indent=2) + "\n", encoding="utf-8")
+        shutil.copyfile(jar, jar_destination)
+        print(f"隔离实例和日志：{output}", flush=True)
+        with LocalServer(java, fixture, output / "start.log", heap) as first:
+            first.ready(timeout)
+            verify_http(web_port)
+            # 先把生成式状态设置到已加载的主世界出生点，再在该出生点完成 FML 握手。
+            first.command("setworldspawn 0 64 0")
+            count = probe_without_monitor(game_port)
+            first.wait_for(
+                "真实 FML 服务端接纳模拟玩家",
+                lambda: any(
+                    USERNAME in line and "logged in with entity id" in line for line in first.tail().splitlines()
+                ),
+                seconds=30,
+            )
+            print(f"FML 探针公布 {count} 个其他模组，未公布 Monitor，已进入 Join Game", flush=True)
+            if only_runtime:
+                return
+            fixture_position = " ".join(map(str, COORDINATES))
+            first.command(
+                f"setblock {fixture_position} gregtech:gt.blockmachines 0 replace "
+                "{mID:301s,mProgresstime:6,mMaxProgresstime:300,mEUt:16,mWorks:0b,mActive:1b,mStoredEnergy:0L}"
+            )
+            machine = first.wait_for("发现 LV 研磨机", lambda: live_machine(database), seconds=90)
+            machine_id = machine["machine_id"]
+            world_id = machine["world_id"]
+            original_faults = first.wait_for("检测到 GT 单方块能量请求失败", lambda: faults(database, machine_id), seconds=45)
+            check(
+                len(original_faults) == 1 and original_faults[0]["kind"] == "ELECTRIC_POWER_LOSS"
+                and original_faults[0]["baseline"] == 0 and original_faults[0]["ended_at"] is None,
+                "电力故障没有成为唯一的实时未恢复事件",
+            )
+            incident_id = original_faults[0]["id"]
+            print("LV 研磨机被发现，真实 drainEnergyForProcess 失败已写入 SQLite", flush=True)
+            recipe_position = " ".join(map(str, RECIPE_COORDINATES))
+            first.command(
+                f"setblock {recipe_position} gregtech:gt.blockmachines 0 replace "
+                f"{{mID:{MACERATOR_LV}s,nbtVersion:{GT_NBT_VERSION},mStoredEnergy:8000L,mWorks:0b,"
+                f"Inventory:[{{IntSlot:5,id:{END_STONE}s,Count:1b,Damage:0s}}]}}"
+            )
+            committed = first.wait_for("已供电研磨机提交末地石配方", lambda: recorded_recipe(database), seconds=45)
+            recipe = json.loads(committed["recipe_json"])
+            check(
+                committed["machine_id"] != machine_id and committed["world_id"] == world_id
+                and any(entry["registryId"] == "minecraft:end_stone" for entry in recipe["inputs"])
+                and any("endstone" in re.sub(r"\s+", "", entry["name"].lower())
+                        and "dust" in entry["name"].lower() for entry in recipe["outputs"])
+                and recipe["durationTicks"] > 0,
+                f"GT 提交的末地石配方不完整或材料不匹配：{recipe}",
+            )
+            print("已供电 LV 研磨机实际启动末地石加工，历史保存准确输入与粉末产物", flush=True)
+
+        with LocalServer(java, fixture, output / "restart.log", heap) as second:
+            second.ready(timeout)
+            loaded = second.wait_for("重启后重新发现测试机器", lambda: live_machine(database), seconds=90)
+            check(
+                loaded["machine_id"] == machine_id and loaded["world_id"] == world_id
+                and loaded["run_id"] != machine["run_id"],
+                "服务器重启后机器 UUID 或世界 UUID 未保留",
+            )
+            original_faults = faults(database, machine_id)
+            check(
+                len(original_faults) == 1 and original_faults[0]["id"] == incident_id
+                and original_faults[0]["ended_at"] is None,
+                "重启造成电力故障丢失、重复或提前恢复",
+            )
+            second.command(f"setblock {fixture_position} minecraft:air")
+            second.wait_for(
+                "移除机器后标记已移除",
+                lambda: sql_rows(database, "SELECT 1 FROM machines WHERE machine_id=? AND availability='REMOVED'",
+                                 (machine_id,)),
+                seconds=35,
+            )
+            second.wait_for(
+                "移除机器后关闭未结束故障",
+                lambda: sql_rows(database, "SELECT 1 FROM fault_incidents WHERE id=? AND end_change='REMOVED'",
+                                 (incident_id,)),
+                seconds=35,
+            )
+            second.command(
+                f"setblock {fixture_position} gregtech:gt.blockmachines 0 replace {{mID:{MACERATOR_LV}s,mWorks:0b}}"
+            )
+            replanted = second.wait_for(
+                "同坐标重新放置得到新机器 UUID",
+                lambda: live_machine(database, different_from=machine_id),
+                seconds=45,
+            )
+            check(replanted["world_id"] == world_id, "同一世界内的设备监控身份错位")
+            print("重启保留机器/世界 UUID 与故障；拆除结束故障，同坐标重放生成新 UUID", flush=True)
+        runs = sql_rows(database, "SELECT id,stopped_at FROM server_runs ORDER BY id")
+        check(len(runs) == 2 and all(row["stopped_at"] for row in runs), "数据库未写入两次正常停服时间")
+        print("两次本地停服均通过游戏控制台完成", flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--java", type=Path, default=RUNTIME, help="测试用 Temurin 26 java")
+    parser.add_argument("--jar", type=Path, default=ROOT / "build/libs/gtnhmonitor-0.1.0-dev.jar")
+    parser.add_argument("--heap", default="4G", help="Java 测试实例堆，默认 4G")
+    parser.add_argument("--startup-timeout", type=int, default=240)
+    parser.add_argument("--runtime-only", action="store_true", help="仅验证启动、HTTP 和 FML 握手")
+    args = parser.parse_args()
+    run(FIXTURE.resolve(), args.java.resolve(), args.jar.resolve(), args.heap, args.startup_timeout, args.runtime_only)
+    print("隔离实例原配置与 MOD JAR 已恢复。网页完整登录仍需真实正版玩家确认。", flush=True)
+
+
+if __name__ == "__main__":
+    main()
