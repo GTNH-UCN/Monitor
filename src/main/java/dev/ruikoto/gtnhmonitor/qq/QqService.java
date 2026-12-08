@@ -171,8 +171,10 @@ public final class QqService implements AutoCloseable {
 
     /** 使用现有故障写入事务同步登记通知。此方法不会等待网络或 QQ 线程。 */
     public void recordFault(Connection connection, QqFault fault) throws SQLException {
-        if (closing || !faultSendingEnabled) return;
-        if (!QqStore.recordFault(connection, config, fault, time.getAsLong())) droppedFaults.incrementAndGet();
+        if (closing) return;
+        if (!QqStore.recordFault(connection, config, fault, time.getAsLong(), faultSendingEnabled)) {
+            droppedFaults.incrementAndGet();
+        }
     }
 
     /** 使被拆除机器的历史故障结束，不生成恢复通知。 */

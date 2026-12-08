@@ -183,7 +183,9 @@ class LocalServer:
                 return result
             time.sleep(0.25)
         tail = "\n".join(self.tail().splitlines()[-16:])
-        raise RuntimeError(f"{description}未通过。日志：{self.log}\n{tail}")
+        code = self.process.poll()
+        status = f"服务端退出码 {code}" if code is not None else f"等待超过 {seconds} 秒"
+        raise RuntimeError(f"{description}未通过（{status}）。日志：{self.log}\n{tail}")
 
     def ready(self, timeout: int) -> None:
         self.wait_for(

@@ -170,6 +170,22 @@ class QqStoreTest {
     }
 
     @Test
+    void disabledPeriodClosesOldFaultWithoutSendingAfterReenable() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            record(c, config, 1, MACHINE, START, STARTED);
+            QqStore.Work original = claim(c, config, Collections.emptySet(), START + 10000);
+            assertNotNull(original);
+            QqStore.finish(c, config.appId, original, state(SendResult.State.SENT), START + 10001);
+            record(c, QqConfig.disabled(), 1, MACHINE, START + 11000, RECOVERED);
+            assertNull(claim(c, config, Collections.emptySet(), START + 12000));
+            QqStore.maintain(c, config.appId, START + 31L * 86_400_000);
+            assertTrue(QqStore.deliveries(c, 1).isEmpty());
+        }
+    }
+
+    @Test
     void aCommittedClaimWithoutAnySendCanBeSafelyReclaimed() throws Exception {
         QqConfig config = config(QqConfig.Route.GROUP_ONLY);
         try (Connection c = database()) {

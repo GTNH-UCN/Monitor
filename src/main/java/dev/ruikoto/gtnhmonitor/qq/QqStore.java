@@ -352,13 +352,19 @@ public final class QqStore {
     }
 
     static boolean recordFault(Connection connection, QqConfig config, QqFault fault, long now) throws SQLException {
-        if (!config.notificationsEnabled()) return true;
+        return recordFault(connection, config, fault, now, config.notificationsEnabled());
+    }
+
+    static boolean recordFault(Connection connection, QqConfig config, QqFault fault, long now, boolean allowSending)
+        throws SQLException {
         if (fault.change == FaultObservation.Change.RECOVERED) {
-            execute(connection, "UPDATE qq_faults SET recovered=?,recovery_allowed=? WHERE app=? AND incident_id=?"
-                + " AND removed=0 AND recovered IS NULL", fault.observedAt, config.sendRecovery, config.appId,
-                fault.incidentId);
+            // 停用或更换账号期间也必须结束原关联，且只为仍启用的当前账号排队恢复。
+            execute(connection, "UPDATE qq_faults SET recovered=?,recovery_allowed=CASE WHEN app=? AND ? THEN 1 ELSE 0 END"
+                + " WHERE incident_id=? AND removed=0 AND recovered IS NULL", fault.observedAt, config.appId,
+                allowSending && config.sendRecovery, fault.incidentId);
             return true;
         }
+        if (!allowSending) return true;
         if (!config.allowedFaultKinds.contains(fault.kind)
             || number(connection, "SELECT 1 FROM qq_faults WHERE app=? AND incident_id=?", config.appId,
                 fault.incidentId) != 0) return true;
