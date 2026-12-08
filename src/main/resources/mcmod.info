@@ -1,0 +1,10 @@
+[
+  {
+    "modid": "${modId}",
+    "name": "${modName}",
+    "description": "Server-side GregTech machine monitoring for GTNH 2.9.2.",
+    "version": "${modVersion}",
+    "mcversion": "${minecraftVersion}",
+    "dependencies": ["gregtech"]
+  }
+]

@@ -1,0 +1,13 @@
+.gradle/
+.local/
+build/
+run/
+logs/
+gtnhmonitor-secrets.json
+web/node_modules/
+web/dist/
+web/playwright-report/
+web/test-results/
+.idea/
+*.iml
+.vscode/

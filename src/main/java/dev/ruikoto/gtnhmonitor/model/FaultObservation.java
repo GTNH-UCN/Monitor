@@ -1,0 +1,58 @@
+package dev.ruikoto.gtnhmonitor.model;
+
+import java.util.Objects;
+import java.util.UUID;
+
+/** 游戏线程已确认的故障变化，只携带脱离游戏对象的数据。 */
+public final class FaultObservation {
+
+    public enum Change {
+        STARTED,
+        RECOVERED,
+        REMOVED
+    }
+
+    public enum Kind {
+        ELECTRIC_POWER_LOSS,
+        STEAM_SUPPLY_LOSS,
+        STRUCTURE_INCOMPLETE,
+        MAINTENANCE_FAILURE,
+        OUTPUT_FAILURE,
+        OVERHEAT,
+        COMPUTATION_LOSS,
+        CONSUMABLE_MISSING,
+        OTHER
+    }
+
+    public final UUID machineId;
+    public final long sequence;
+    public final long gameTick;
+    public final long observedAt;
+    public final Change change;
+    public final Kind kind;
+    public final String gtReason;
+
+    /**
+     * 创建一条故障观察。机器拆除适用于全部故障，其他变化必须指定故障类别。
+     * sequence 为当前服务器运行批次中此机器的观察序号，从 1 开始。
+     */
+    public FaultObservation(UUID machineId, long sequence, long gameTick, long observedAt, Change change, Kind kind,
+        String gtReason) {
+        this.machineId = Objects.requireNonNull(machineId);
+        this.change = Objects.requireNonNull(change);
+        if (sequence < 1 || gameTick < 0 || observedAt < 0) {
+            throw new IllegalArgumentException("无效的观察序号或时间");
+        }
+        if (change != Change.REMOVED && kind == null) {
+            throw new IllegalArgumentException("故障变化缺少故障类别");
+        }
+        if (change == Change.STARTED && (gtReason == null || gtReason.isEmpty())) {
+            throw new IllegalArgumentException("故障变化缺少 GT 原始原因");
+        }
+        this.sequence = sequence;
+        this.gameTick = gameTick;
+        this.observedAt = observedAt;
+        this.kind = kind;
+        this.gtReason = gtReason;
+    }
+}
