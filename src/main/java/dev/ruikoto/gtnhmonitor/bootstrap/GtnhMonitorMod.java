@@ -1,9 +1,12 @@
 package dev.ruikoto.gtnhmonitor.bootstrap;
 
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
+
+import org.apache.logging.log4j.LogManager;
 
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.server.MinecraftServer;
@@ -22,6 +25,7 @@ import cpw.mods.fml.relauncher.Side;
 import dev.ruikoto.gtnhmonitor.Tags;
 import dev.ruikoto.gtnhmonitor.config.MonitorConfig;
 import dev.ruikoto.gtnhmonitor.gt.MachineTracker;
+import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 
 @Mod(
     modid = GtnhMonitorMod.ID,
@@ -44,6 +48,12 @@ public final class GtnhMonitorMod {
     @Mod.EventHandler
     public void preInit(FMLPreInitializationEvent event) {
         configFile = event.getModConfigurationDirectory().toPath().resolve("gtnhmonitor.json").toAbsolutePath();
+        if (FMLCommonHandler.instance().getSide() != Side.SERVER) return;
+        try {
+            MonitorDatabase.initializeDriver();
+        } catch (SQLException | LinkageError ex) {
+            LogManager.getLogger("GTNH Monitor").error("预初始化 SQLite 驱动失败，监控存储将在后台尝试打开", ex);
+        }
     }
 
     @Mod.EventHandler

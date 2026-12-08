@@ -45,6 +45,15 @@ public final class MonitorDatabase implements AutoCloseable {
         storage = new StorageMaintenance(connection, path);
     }
 
+    /** 在 Forge 启动线程加载 JDBC JNI 并验证连接，避免后台首次加载时撞上启动类加载。 */
+    public static void initializeDriver() throws SQLException {
+        try (Connection connection = new JDBC().connect("jdbc:sqlite::memory:", new Properties());
+            Statement statement = connection.createStatement();
+            ResultSet result = statement.executeQuery("SELECT 1")) {
+            if (!result.next() || result.getInt(1) != 1) throw new SQLException("SQLite 驱动自检未返回预期结果");
+        }
+    }
+
     /** 打开监控数据库，初始化表并登记本次运行。调用方负责关闭。 */
     public static MonitorDatabase open(Path file, long startedAt) throws IOException, SQLException {
         Path path = file.toAbsolutePath().normalize();
