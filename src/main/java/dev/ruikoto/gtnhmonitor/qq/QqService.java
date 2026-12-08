@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -32,7 +33,8 @@ public final class QqService implements AutoCloseable {
 
     private static final Pattern COMMAND = Pattern.compile("^/(绑定群|绑定)\\s+([A-Za-z0-9_-]{24})$");
     private static final Pattern EVENT_ID = Pattern.compile("[A-Za-z0-9_.+/=\\-]{1,512}");
-    private static final long MAINTENANCE_INTERVAL_MS = 60000;
+    /** 真实服务端控制台签发群登记码时使用的保留标识。 */
+    public static final UUID CONSOLE_OWNER = new UUID(0, 0);
 
     /** 从 QQ 线程调度到监控数据库的单写线程。回调中不得等待 QQ 线程。 */
     public interface Storage {
@@ -76,6 +78,7 @@ public final class QqService implements AutoCloseable {
     private final Storage storage;
     private final Supplier<Set<UUID>> onlinePlayers;
     private final QqStore.MuteCheck mute;
+    private final Predicate<UUID> groupCodeIssuer;
     private final LongSupplier time;
     private final Function<QqConfig, QqTransport> transports;
     private final ScheduledThreadPoolExecutor worker;
@@ -95,25 +98,22 @@ public final class QqService implements AutoCloseable {
     private QqGateway gateway;
     private QqStore.Work resultWork;
     private SendResult sendResult;
-    private long nextMaintenance;
     private long nextStatus;
     private long pending;
     private long unknown;
     private boolean claimInterrupted;
 
-    public QqService(Storage storage, Supplier<Set<UUID>> onlinePlayers) {
-        this(storage, onlinePlayers, (connection, machine, kind, now) -> false);
+    public QqService(Storage storage, Supplier<Set<UUID>> onlinePlayers, QqStore.MuteCheck mute,
+        Predicate<UUID> groupCodeIssuer) {
+        this(storage, onlinePlayers, mute, groupCodeIssuer, System::currentTimeMillis, QqApiClient::new);
     }
 
-    public QqService(Storage storage, Supplier<Set<UUID>> onlinePlayers, QqStore.MuteCheck mute) {
-        this(storage, onlinePlayers, mute, System::currentTimeMillis, QqApiClient::new);
-    }
-
-    QqService(Storage storage, Supplier<Set<UUID>> onlinePlayers, QqStore.MuteCheck mute, LongSupplier time,
-        Function<QqConfig, QqTransport> transports) {
+    QqService(Storage storage, Supplier<Set<UUID>> onlinePlayers, QqStore.MuteCheck mute,
+        Predicate<UUID> groupCodeIssuer, LongSupplier time, Function<QqConfig, QqTransport> transports) {
         this.storage = Objects.requireNonNull(storage);
         this.onlinePlayers = Objects.requireNonNull(onlinePlayers);
         this.mute = Objects.requireNonNull(mute);
+        this.groupCodeIssuer = Objects.requireNonNull(groupCodeIssuer);
         this.time = Objects.requireNonNull(time);
         this.transports = Objects.requireNonNull(transports);
         worker = new ScheduledThreadPoolExecutor(1, runnable -> {
@@ -292,7 +292,7 @@ public final class QqService implements AutoCloseable {
     public CompletableFuture<String> groupCode(UUID administrator, String alias, BooleanSupplier authorized) {
         String name = alias == null || alias.trim().isEmpty() ? null : alias.trim();
         return submit(() -> write(c -> {
-            requireAdmin(authorized);
+            requireAdmin(() -> authorized.getAsBoolean() && groupCodeIssuer.test(administrator));
             return QqStore.newCode(c, enabledAccount(), administrator, true, name, time.getAsLong());
         }));
     }
@@ -390,13 +390,6 @@ public final class QqService implements AutoCloseable {
         gateway.step(now);
         try {
             if (resultWork != null) flushResult(now);
-            if (now >= nextMaintenance) {
-                write(c -> {
-                    QqStore.maintain(c, config.appId, now);
-                    return null;
-                });
-                nextMaintenance = now + MAINTENANCE_INTERVAL_MS;
-            }
             boolean replied = sendReply(now);
             if (!replied && faultSendingEnabled && !closing) dispatchFault();
             if (now >= nextStatus) {
@@ -571,7 +564,7 @@ public final class QqService implements AutoCloseable {
         }
     }
 
-    private static Reply processEvent(Connection c, String app, String event, JsonObject data, long now)
+    private Reply processEvent(Connection c, String app, String event, JsonObject data, long now)
         throws SQLException {
         switch (event) {
             case "C2C_MESSAGE_CREATE":
@@ -608,7 +601,7 @@ public final class QqService implements AutoCloseable {
         if (target != null) QqStore.setAvailability(c, app, target, available);
     }
 
-    private static Reply processCommand(Connection c, String app, boolean group, JsonObject data, long now)
+    private Reply processCommand(Connection c, String app, boolean group, JsonObject data, long now)
         throws SQLException {
         String content = QqApiClient.string(data, "content");
         String messageId = QqApiClient.string(data, "id");
@@ -632,7 +625,7 @@ public final class QqService implements AutoCloseable {
             if (group && !("admin".equals(role) || "owner".equals(role))) {
                 result = "只有群主或群管理员可以使用群登记码";
             } else {
-                result = QqStore.consume(c, app, group, matcher.group(2), openId, now);
+                result = QqStore.consume(c, app, group, matcher.group(2), openId, now, groupCodeIssuer);
             }
         }
         QqStore.eventResult(c, app, messageId, result);

@@ -44,11 +44,13 @@ class QqStoreTest {
             assertFalse(QqStore.binding(c, "9999", PLAYER).bound);
             UUID other = UUID.randomUUID();
             String challenge = QqStore.newCode(c, "1234", other, false, START);
-            String conflict = QqStore.consume(c, "1234", false, challenge, "person_one", START + 1);
+            String conflict = QqStore.consume(c, "1234", false, challenge, "person_one", START + 1, admin -> false);
             assertTrue(conflict.contains("解除原绑定"));
             assertTrue(QqStore.unbind(c, "1234", PLAYER));
-            assertTrue(QqStore.consume(c, "1234", false, challenge, "person_one", START + 2).contains("已绑定"));
-            assertTrue(QqStore.consume(c, "1234", false, challenge, "person_two", START + 3).contains("无效"));
+            assertTrue(QqStore.consume(c, "1234", false, challenge, "person_one", START + 2, admin -> false)
+                .contains("已绑定"));
+            assertTrue(QqStore.consume(c, "1234", false, challenge, "person_two", START + 3, admin -> false)
+                .contains("无效"));
             assertFalse(QqStore.binding(c, "1234", PLAYER).bound);
             assertTrue(QqStore.binding(c, "1234", other).bound);
         }
@@ -110,6 +112,22 @@ class QqStoreTest {
             record(c, config, 1, MACHINE, START, STARTED);
             assertNull(claim(c, config, Collections.emptySet(), START + 30 * 60000L));
             assertEquals("EXPIRED", QqStore.deliveries(c, 1).get(0).status);
+        }
+    }
+
+    @Test
+    void maintenanceRetiresOldDeliveryHistoryWithoutAConfiguredAccount() throws Exception {
+        try (Connection c = database()) {
+            QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+            registerGroup(c, config.appId);
+            record(c, config, 1, MACHINE, START, STARTED);
+            QqStore.Work attempted = claim(c, config, Collections.emptySet(), START + 10000);
+            assertNotNull(attempted);
+            QqStore.finish(c, config.appId, attempted, state(SendResult.State.SENT), START + 10001);
+            assertNull(claim(c, config, Collections.emptySet(), START + 10002));
+            QqStore.maintain(c, null, START + 31L * 86_400_000);
+            assertTrue(QqStore.deliveries(c, 1).isEmpty());
+            assertEquals(1, QqStore.groups(c, config.appId).size());
         }
     }
 
@@ -281,13 +299,14 @@ class QqStoreTest {
 
     private static QqStore.Binding bind(Connection connection, String app, UUID player, String openId) throws Exception {
         String code = QqStore.newCode(connection, app, player, false, START);
-        assertTrue(QqStore.consume(connection, app, false, code, openId, START + 1).contains("已绑定"));
+        assertTrue(QqStore.consume(connection, app, false, code, openId, START + 1, admin -> false).contains("已绑定"));
         return QqStore.binding(connection, app, player);
     }
 
     private static QqStore.Group registerGroup(Connection connection, String app) throws Exception {
         String code = QqStore.newCode(connection, app, PLAYER, true, START);
-        assertTrue(QqStore.consume(connection, app, true, code, "group_abcdef", START + 2).contains("已登记"));
+        assertTrue(QqStore.consume(connection, app, true, code, "group_abcdef", START + 2, PLAYER::equals)
+            .contains("已登记"));
         return QqStore.groups(connection, app).get(0);
     }
 

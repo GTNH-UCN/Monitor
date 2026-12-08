@@ -45,6 +45,7 @@ class QqServiceTest {
         LocalTransport transport = new LocalTransport();
         QqConfig config = QqStoreTest.config(QqConfig.Route.ONLINE_PRIVATE_FALLBACK_GROUP);
         UUID player = UUID.randomUUID();
+        AtomicBoolean issuerIsAdmin = new AtomicBoolean(true);
         try (Connection c = new JDBC().connect("jdbc:sqlite:" + directory.resolve("module.db"), new Properties())) {
             QqService.Storage writer = new QqService.Storage() {
                 @Override
@@ -53,7 +54,8 @@ class QqServiceTest {
                 }
             };
             try (QqService service = new QqService(
-                writer, () -> Collections.singleton(player), (db, machine, kind, at) -> false, now::get,
+                writer, () -> Collections.singleton(player), (db, machine, kind, at) -> false,
+                issuer -> player.equals(issuer) && issuerIsAdmin.get(), now::get,
                 ignored -> transport)) {
                 service.fenceConfiguration(config);
                 assertTrue(service.configure(config).get(8, TimeUnit.SECONDS));
@@ -78,6 +80,12 @@ class QqServiceTest {
                 socket.message(dm);
                 assertTrue(transport.waitForMessage().content.contains("已绑定"));
                 assertTrue(service.binding(player).get(8, TimeUnit.SECONDS).bound);
+                String revokedCode = service.groupCode(player).get(8, TimeUnit.SECONDS);
+                issuerIsAdmin.set(false);
+                socket.message(frame(6, "GROUP_AT_MESSAGE_CREATE", "group4", "/绑定群 " + revokedCode, "another_group",
+                    "admin"));
+                assertTrue(transport.waitForMessage().content.contains("签发者已无监控管理权限"));
+                assertEquals(1, service.groups().get(8, TimeUnit.SECONDS).size());
 
                 writer.execute(db -> {
                     service.recordFault(db, new QqFault(100, UUID.randomUUID(), "蒸汽压缩机", -7, 41, 23, -812,
@@ -127,7 +135,8 @@ class QqServiceTest {
                     return result;
                 }
             };
-            try (QqService service = new QqService(writer, Collections::emptySet, (db, machine, kind, at) -> false, () -> now,
+            try (QqService service = new QqService(writer, Collections::emptySet, (db, machine, kind, at) -> false,
+                admin -> true, () -> now,
                 config -> {
                     builtAccounts.add(config.appId);
                     return original;
@@ -181,7 +190,7 @@ class QqServiceTest {
                 return null;
             });
             try (QqService service = new QqService(writer, Collections::emptySet, (db, machine, kind, at) -> false,
-                () -> now, ignored -> new LocalTransport())) {
+                admin -> true, () -> now, ignored -> new LocalTransport())) {
                 service.fenceConfiguration(accountB);
                 assertTrue(service.configure(accountB).get(8, TimeUnit.SECONDS));
                 assertEquals(1L, writer.execute(db -> count(db,
@@ -220,12 +229,13 @@ class QqServiceTest {
         try (Connection c = new JDBC().connect("jdbc:sqlite:" + directory.resolve("stopping.db"), new Properties())) {
             QqService.Storage writer = serialized(c);
             try (QqService service = new QqService(writer, () -> Collections.singleton(player),
-                (db, machine, kind, at) -> false, now::get, ignored -> transport)) {
+                (db, machine, kind, at) -> false, admin -> true, now::get, ignored -> transport)) {
                 service.fenceConfiguration(config);
                 assertTrue(service.configure(config).get(8, TimeUnit.SECONDS));
                 writer.execute(db -> {
                     String code = QqStore.newCode(db, config.appId, player, false, now.get());
-                    assertTrue(QqStore.consume(db, config.appId, false, code, "mock_user", now.get()).contains("已绑定"));
+                    assertTrue(QqStore.consume(db, config.appId, false, code, "mock_user", now.get(), admin -> false)
+                        .contains("已绑定"));
                     service.recordFault(db, fault(1, now.get()));
                     return null;
                 });
@@ -273,12 +283,12 @@ class QqServiceTest {
                 }
             };
             try (QqService service = new QqService(writer, () -> Collections.singleton(player),
-                (db, machine, kind, at) -> false, now::get, ignored -> transport)) {
+                (db, machine, kind, at) -> false, admin -> true, now::get, ignored -> transport)) {
                 service.fenceConfiguration(config);
                 assertTrue(service.configure(config).get(8, TimeUnit.SECONDS));
                 writer.execute(db -> {
                     String code = QqStore.newCode(db, config.appId, player, false, now.get());
-                    QqStore.consume(db, config.appId, false, code, "mock_user", now.get());
+                    QqStore.consume(db, config.appId, false, code, "mock_user", now.get(), admin -> false);
                     service.recordFault(db, fault(1, now.get()));
                     return null;
                 });

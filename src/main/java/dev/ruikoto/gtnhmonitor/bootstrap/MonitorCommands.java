@@ -21,6 +21,7 @@ import com.google.gson.JsonParseException;
 import com.google.gson.JsonPrimitive;
 
 import dev.ruikoto.gtnhmonitor.auth.DashboardAuth;
+import dev.ruikoto.gtnhmonitor.qq.QqService;
 
 /** 监控指令的角色由游戏身份和独立管理员名单决定。 */
 final class MonitorCommands extends CommandBase {
@@ -128,7 +129,7 @@ final class MonitorCommands extends CommandBase {
                 break;
             case "group-code":
                 requireAdmin(player);
-                UUID actor = player == null ? new UUID(0, 0) : player;
+                UUID actor = player == null ? QqService.CONSOLE_OWNER : player;
                 complete(sender, runtime.qq().groupCode(actor, args.length == 3 ? args[2] : null, () -> isAdmin(player)),
                     code -> "请在目标群由群主或管理员发送：@机器人 /绑定群 " + code);
                 break;

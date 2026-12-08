@@ -80,6 +80,8 @@ const statistics = ref<Statistics | null>(null)
 const selectedId = ref('')
 const selectedFaultId = ref('')
 const faultDetail = ref<Fault | null>(null)
+const faultDetailError = ref('')
+const faultDetailLoading = ref(false)
 const detail = ref<Machine | null>(null)
 const history = ref<History | null>(null)
 const mobileDetail = ref(false)
@@ -106,6 +108,8 @@ watch(faultGroup, () => {
   resetFaultList(true)
   selectedFaultId.value = ''
   faultDetail.value = null
+  faultDetailError.value = ''
+  faultDetailLoading.value = false
   mobileDetail.value = false
   void refresh()
 })
@@ -373,11 +377,21 @@ function choose(id: string) {
 
 async function loadFault(id: string) {
   const epoch = ++faultEpoch
+  faultDetailLoading.value = true
   try {
     const view = await request<Fault>('/faults/' + id)
-    if (epoch === faultEpoch && selectedFaultId.value === id) faultDetail.value = view
+    if (epoch !== faultEpoch || selectedFaultId.value !== id) return
+    faultDetail.value = view
+    faultDetailError.value = ''
   } catch (ex) {
-    if (epoch === faultEpoch && ex instanceof ApiError && ex.status === 401) noteFailure(ex)
+    if (epoch !== faultEpoch || selectedFaultId.value !== id) return
+    if (unauthorized(ex)) noteFailure(ex)
+    else {
+      faultDetail.value = null
+      faultDetailError.value = message(ex)
+    }
+  } finally {
+    if (epoch === faultEpoch && selectedFaultId.value === id) faultDetailLoading.value = false
   }
 }
 
@@ -385,6 +399,7 @@ function chooseFault(id: string) {
   selectedFaultId.value = id
   mobileDetail.value = true
   faultDetail.value = null
+  faultDetailError.value = ''
   void loadFault(id)
 }
 
@@ -438,6 +453,8 @@ function clearSessionView() {
   selectedId.value = ''
   selectedFaultId.value = ''
   faultDetail.value = null
+  faultDetailError.value = ''
+  faultDetailLoading.value = false
   groups.value = []
   favorites.value = new Set()
   favoritesOnly.value = false
@@ -634,9 +651,14 @@ onBeforeUnmount(() => {
                 <div><dt>状态</dt><dd>{{ selectedFault.endedAt ? (lower(selectedFault.endChange) === 'removed' ? '机器已移除' : '已恢复') : lower(selectedFault.availability) === 'unloaded' ? '等待重新观测' : '未恢复' }}</dd></div>
                 <div><dt>原始原因</dt><dd><code>{{ selectedFault.gtReason ?? '—' }}</code></dd></div>
                 <div><dt>确认</dt><dd>{{ shortTime(selectedFault.acknowledgedAt) }}</dd></div>
-                <div v-if="!selectedFault.deliveries?.length"><dt>通知</dt><dd>{{ selectedFault.notification ?? '—' }}</dd></div>
+                <div v-if="faultDetail && !selectedFault.deliveries?.length"><dt>通知</dt><dd>{{ selectedFault.notification ?? '暂无投递记录' }}</dd></div>
               </dl>
-              <section v-if="selectedFault.deliveries?.length" class="detail-section">
+              <div v-if="faultDetailError" class="warning" role="alert">
+                <p>故障详情读取失败：{{ faultDetailError }}。QQ 投递结果暂不可用。</p>
+                <button class="small quiet" :disabled="faultDetailLoading" @click="loadFault(selectedFaultId)">重试故障详情</button>
+              </div>
+              <p v-else-if="faultDetailLoading && !faultDetail" class="muted" role="status">正在读取故障详情…</p>
+              <section v-if="faultDetail && selectedFault.deliveries?.length" class="detail-section">
                 <h3>QQ 投递记录</h3>
                 <ul class="history-list">
                   <li v-for="delivery in selectedFault.deliveries" :key="delivery.id">

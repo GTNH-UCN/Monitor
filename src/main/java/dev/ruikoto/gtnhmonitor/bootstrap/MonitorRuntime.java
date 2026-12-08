@@ -116,7 +116,12 @@ final class MonitorRuntime implements AutoCloseable {
             public <T> T execute(QqStore.Transaction<T> task) throws Exception {
                 return await(write(task::run));
             }
-        }, () -> online, MonitorHistory::isSilenced);
+        }, () -> online, MonitorHistory::isSilenced, this::canRedeemGroupCode);
+    }
+
+    private boolean canRedeemGroupCode(UUID owner) {
+        DashboardAuth current = auth;
+        return QqService.CONSOLE_OWNER.equals(owner) || (current != null && current.isAdmin(owner));
     }
 
     void start() {
@@ -497,6 +502,10 @@ final class MonitorRuntime implements AutoCloseable {
             storageError = null;
             if (now >= maintenanceAt) {
                 maintenanceAt = now + TimeUnit.MINUTES.toMillis(10);
+                current.execute(connection -> MonitorDatabase.transact(connection, () -> {
+                    QqStore.maintain(connection, config.qq.appId, now);
+                    return null;
+                }));
                 storageUsage = current.maintenance(now, config.historyDays, config.dailyDays,
                     config.databaseMiB * 1024L * 1024L);
                 updateBackupUsage(current, config.databasePath.resolveSibling("backups"));

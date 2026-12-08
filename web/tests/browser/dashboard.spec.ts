@@ -195,6 +195,48 @@ test('既有故障区分首次观测与未知的发生时间', async ({ page }) 
   await expect(detail.getByText('持续', { exact: true })).toBeHidden()
 })
 
+test('故障详情失败保留列表，隐藏旧投递结果，并可重试恢复', async ({ page }) => {
+  await mockMonitor(page)
+  let outcome: 'failed' | 'empty' | 'sent' | 'pending' = 'failed'
+  await page.route('**/api/v1/faults/2', route => {
+    if (outcome === 'failed') return route.fulfill({ json: { message: '通知记录暂不可读取' }, status: 503 })
+    return route.fulfill({ json: { ...fault, deliveries: outcome === 'empty' ? [] : [
+      { id: 7, target: '测试群', kind: 'FAULT', status: outcome },
+    ] } })
+  })
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: /当前故障/ }).click()
+  const row = page.getByRole('button', { name: /蒸汽不足/ })
+  await row.click()
+  const detail = page.getByRole('region', { name: '故障详情' })
+  const failure = detail.getByRole('alert')
+  await expect(failure).toContainText('QQ 投递结果暂不可用')
+  await expect(row).toBeVisible()
+  await expect(detail.getByText('power_loss', { exact: true })).toBeVisible()
+  await expect(detail.getByText('暂无投递记录')).toBeHidden()
+
+  outcome = 'empty'
+  await detail.getByRole('button', { name: '重试故障详情' }).click()
+  await expect(failure).toBeHidden()
+  await expect(detail.getByText('暂无投递记录')).toBeVisible()
+
+  outcome = 'sent'
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(detail.getByText('已送达', { exact: true })).toBeVisible()
+  await expect(detail.getByText('暂无投递记录')).toBeHidden()
+
+  outcome = 'failed'
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(failure).toContainText('通知记录暂不可读取')
+  await expect(detail.getByText('已送达', { exact: true })).toBeHidden()
+  await expect(detail.getByRole('heading', { name: 'QQ 投递记录' })).toBeHidden()
+
+  outcome = 'pending'
+  await detail.getByRole('button', { name: '重试故障详情' }).click()
+  await expect(failure).toBeHidden()
+  await expect(detail.getByText('排队中', { exact: true })).toBeVisible()
+})
+
 test('私聊告警只允许绑定玩家修改，并以服务端确认的设置为准', async ({ page }) => {
   await mockMonitor(page)
   let binding = { bound: false, enabled: false }

@@ -17,6 +17,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.SendResult;
@@ -254,14 +255,18 @@ public final class QqStore {
         return execute(connection, "DELETE FROM qq_groups WHERE app=? AND id=?", app, id) == 1;
     }
 
-    static String consume(Connection connection, String app, boolean group, String code, String openId, long now)
-        throws SQLException {
+    static String consume(Connection connection, String app, boolean group, String code, String openId, long now,
+        Predicate<UUID> groupCodeIssuer) throws SQLException {
         String scope = group ? "GROUP" : "PRIVATE";
         String hash = digest(code);
         String owner = string(connection, "SELECT owner FROM qq_challenges"
             + " WHERE app=? AND scope=? AND digest=? AND expires>?", app, scope, hash, now);
         if (owner == null) return "绑定码无效或已过期，请重新申请";
         if (group) {
+            if (!groupCodeIssuer.test(UUID.fromString(owner))) {
+                execute(connection, "DELETE FROM qq_challenges WHERE app=? AND scope=? AND digest=?", app, scope, hash);
+                return "群登记码签发者已无监控管理权限，请重新申请";
+            }
             String existing = string(connection, "SELECT alias FROM qq_groups WHERE app=? AND openid=?", app, openId);
             if (existing == null) {
                 if (number(connection, "SELECT COUNT(*) FROM qq_groups WHERE app=?", app) >= MAX_GROUP_TARGETS) {
@@ -411,7 +416,8 @@ public final class QqStore {
             + " next_at=?,platform_code='claim_interrupted' WHERE app=? AND state='SENDING'", now, app);
     }
 
-    static void maintain(Connection connection, String app, long now) throws SQLException {
+    /** 在单写线程的维护事务内清理 QQ 历史，包括停用期间。 */
+    public static void maintain(Connection connection, String app, long now) throws SQLException {
         execute(connection, "DELETE FROM qq_dispatch WHERE attempted_at<=?", now - 60000);
         execute(connection, "DELETE FROM qq_receipts WHERE seen_at<?", now - 86400000L);
         execute(connection, "DELETE FROM qq_challenges WHERE expires<=?", now);
@@ -422,7 +428,7 @@ public final class QqStore {
         execute(connection, "DELETE FROM qq_delivery WHERE batch IN"
             + " (SELECT id FROM qq_batches WHERE phase IN " + TERMINAL_PHASES + " AND expires<?)"
             + " AND state NOT IN ('PENDING','STANDBY','SENDING') AND expires<?"
-            + " AND NOT (app=? AND state='SENT' AND operation='FAULT' AND EXISTS"
+            + " AND NOT (app IS ? AND state='SENT' AND operation='FAULT' AND EXISTS"
             + " (SELECT 1 FROM qq_delivery_faults df JOIN qq_faults f ON f.app=qq_delivery.app"
             + " AND f.incident_id=df.incident_id WHERE df.delivery=qq_delivery.id AND df.state='INCLUDED'"
             + " AND f.removed=0 AND (f.recovered IS NULL OR f.recovered>?)))", limit, limit, app, now - 7_200_000L);
