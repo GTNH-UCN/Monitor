@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import ExitStack, contextmanager
 import errno
 import fcntl
@@ -12,6 +13,7 @@ import http.client
 import json
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -37,7 +39,9 @@ MACERATOR_LV = 301
 END_STONE = 121
 GT_NBT_VERSION = 509054277
 STEAM_MACERATOR = 31041
-STEAM_FIXTURE_JAR = "gtmon-smoke-steam-fixture.jar"
+FIXTURE_JAR = "gtmon-smoke-fixtures.jar"
+MULTIBLOCK_COORDINATES = (8, 64, 0)
+INDUSTRIAL_MACERATOR = 15539
 
 
 def check(condition: bool, message: str) -> None:
@@ -106,12 +110,12 @@ def stage_file(target: Path, original: Path):
 
 
 class LocalServer:
-    def __init__(self, java: Path, fixture: Path, log: Path, heap: str, *, steam_fixture: bool = False):
+    def __init__(self, java: Path, fixture: Path, log: Path, heap: str, *, scenarios: tuple[str, ...] = ()):
         self.java = java
         self.fixture = fixture
         self.log = log
         self.heap = heap
-        self.steam_fixture = steam_fixture
+        self.scenarios = scenarios
         self.output = None
         self.process = None
 
@@ -126,7 +130,7 @@ class LocalServer:
                     "-XX:ActiveProcessorCount=4",
                     "-Dfml.readTimeout=180",
                     "-Duser.language=en",
-                    *(["-Dgtnhmonitor.smoke.steam=true"] if self.steam_fixture else []),
+                    *(f"-Dgtnhmonitor.smoke.{scenario}=true" for scenario in self.scenarios),
                     "@java9args.txt",
                     "-jar",
                     BOOTSTRAP,
@@ -279,9 +283,10 @@ def recorded_recipe(database: Path) -> sqlite3.Row | None:
     return rows[0] if rows else None
 
 
-def build_steam_fixture(fixture: Path, javac: Path, output: Path) -> Path:
-    sources = Path(__file__).resolve().with_name("SteamFixtureMod.java")
-    classes = output / "steam-classes"
+def build_fixture(fixture: Path, javac: Path, output: Path, scenarios: tuple[str, ...]) -> Path:
+    filenames = {"steam": "SteamFixtureMod.java", "multiblock": "ParallelRecipeFixtureMod.java"}
+    sources = [Path(__file__).resolve().with_name(filenames[scenario]) for scenario in scenarios]
+    classes = output / "fixture-classes"
     classes.mkdir()
     libraries = [
         ROOT / "build/rfg/srg_merged_minecraft.jar",
@@ -294,13 +299,13 @@ def build_steam_fixture(fixture: Path, javac: Path, output: Path) -> Path:
         fixture / "mods/modularui2-2.3.97-1.7.10.jar",
     ]
     check(javac.is_file() and all(path.is_file() for path in libraries),
-          "蒸汽探针需要本机 JDK javac 和 Gradle 生成的 RFG 依赖")
+          "测试探针需要本机 JDK javac 和 Gradle 生成的 RFG 依赖")
     subprocess.run(
         [str(javac), "--release", "8", "-Xlint:-options", "-encoding", "UTF-8",
-         "-cp", ":".join(map(str, libraries)), "-d", str(classes), str(sources)],
+         "-cp", ":".join(map(str, libraries)), "-d", str(classes), *map(str, sources)],
         check=True,
     )
-    jar = output / STEAM_FIXTURE_JAR
+    jar = output / FIXTURE_JAR
     with zipfile.ZipFile(jar, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for entry in classes.rglob("*.class"):
             archive.write(entry, entry.relative_to(classes).as_posix())
@@ -361,8 +366,74 @@ def verify_steam_incident(server: LocalServer, database: Path, coordinates: tupl
     )
 
 
+def fixture_viewer(data: Path) -> dict[str, str]:
+    """为隔离实例预置只读会话，取得真实监控详情接口上的暂存产物。"""
+    data.mkdir(mode=0o700)
+    token = secrets.token_urlsafe(32)
+    digest = base64.urlsafe_b64encode(hashlib.sha256(token.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    now = time.time_ns() // 1_000_000
+    session = {"id": str(uuid.uuid4()), "playerId": str(uuid.uuid4()), "playerName": "ParallelFixture",
+               "createdAt": now, "expiresAt": now + 3_600_000}
+    (data / "auth.json").write_text(json.dumps({"admins": [], "sessions": {digest: session}}), encoding="utf-8")
+    return {"Cookie": f"gtmon_session={token}"}
+
+
+def verify_multiblock(server: LocalServer, database: Path, web_port: int, viewer: dict[str, str]) -> str:
+    x, y, z = MULTIBLOCK_COORDINATES
+    owner = uuid.UUID(
+        bytes=hashlib.md5(f"OfflinePlayer:{USERNAME}".encode("utf-8"), usedforsecurity=False).digest(), version=3,
+    )
+    pieces = ((x, y, INDUSTRIAL_MACERATOR), (x - 1, y, 71), (x + 1, y, 81),
+              (x - 1, y + 1, 42), (x + 1, y + 1, 111), (x - 1, y + 5, 91))
+    for px, py, meta in pieces:
+        # 直接从 NBT 放置时，GT 会把未指定等级的控制器按旧版 T2 兼容。
+        tier = ",mTier:1b" if meta == INDUSTRIAL_MACERATOR else ""
+        server.command(
+            f"setblock {px} {py} {z} gregtech:gt.blockmachines 0 replace "
+            f'{{mID:{meta}s,nbtVersion:{GT_NBT_VERSION},mWorks:0b,mOwnerName:"{USERNAME}",mOwnerUuid:"{owner}"{tier}}}'
+        )
+
+    def current_run():
+        rows = sql_rows(database,
+            "SELECT m.machine_id,m.snapshot_json,r.recipe_json FROM machines m"
+            " JOIN recipe_snapshots r ON r.id=m.recipe_id"
+            " WHERE m.x=? AND m.y=? AND m.z=? AND m.dimension=0 AND m.meta_id=? AND m.activity='RUNNING'",
+            (*MULTIBLOCK_COORDINATES, INDUSTRIAL_MACERATOR),
+        )
+        if not rows:
+            return None
+        snapshot = json.loads(rows[0]["snapshot_json"])
+        status, _, body = response(web_port, "GET", f"/api/v1/machines/{rows[0]['machine_id']}", viewer)
+        check(status == 200, f"隔离测试会话查询机器详情失败，HTTP {status}")
+        detail = json.loads(body)
+        if not detail.get("pendingOutputs") or snapshot["progress"] <= 0:
+            return None
+        return snapshot, json.loads(rows[0]["recipe_json"]), detail
+
+    snapshot, recipe, detail = server.wait_for("已成型工业研磨机实际并行加工", current_run, seconds=60)
+    check(snapshot["formed"] and snapshot["parallel"] == 2 and snapshot["runSequence"] > 0
+          and 0 < snapshot["progress"] < snapshot["maxProgress"] and snapshot["energyPerTick"] < 0,
+          f"SQLite 中的多方块结构、并行、推进或耗能不正确：{snapshot}")
+    check(detail["parallel"] == detail["recipe"]["parallel"] == 2 and detail["runSequence"] == snapshot["runSequence"],
+          "网页与 SQLite 的并行数或加工周期不同")
+    check(any(entry["registryId"] == "minecraft:end_stone" and entry["amount"] == "1" for entry in recipe["inputs"]),
+          f"SQLite 中的原始配方不是一份末地石：{recipe}")
+    dust = next((entry for entry in recipe["outputs"] if "endstone" in entry["name"].lower()), None)
+    check(dust is not None and dust["amount"] == "1", f"原始配方的末地石粉产物异常：{recipe}")
+    matching = sum(int(entry["amount"]) for entry in detail["pendingOutputs"]
+                   if (entry["registryId"], entry["metadata"]) == (dust["registryId"], dust["metadata"]))
+    check(matching == 2, f"网页待输出末地石粉数量应为 2：{detail['pendingOutputs']}")
+    server.wait_for("并行配方实际耗电并向 GT 输出总线排料",
+                    lambda: "GTMon Parallel Fixture: output bus received two dusts and drew" in server.tail(),
+                    seconds=45)
+    print(f"工业研磨机结构成型；SQLite 并行 2，进度 {snapshot['progress']}/{snapshot['maxProgress']}，"
+          f"耗电 {-snapshot['energyPerTick']} EU/t，"
+          "配方模板与网页实际待输出正确；GT 已耗电并完成排料", flush=True)
+    return snapshot["machineId"]
+
+
 def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runtime: bool,
-        steam_javac: Path | None) -> None:
+        javac: Path, scenarios: tuple[str, ...]) -> None:
     check(fixture == FIXTURE and fixture == FIXTURE.resolve(), "只允许操作已明确授权的 .local/gtnh-test-server")
     check(all((fixture / name).resolve() == fixture / name for name in ("mods", "config")),
           "隔离实例的 MOD 和配置目录必须在实例内")
@@ -392,12 +463,12 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
         cleanup.enter_context(stage_file(properties, output / "original-server.properties"))
         cleanup.enter_context(stage_file(config, output / "original-gtnhmonitor.json"))
         cleanup.enter_context(stage_file(jar_destination, output / "original-monitor.jar"))
-        fixture_destination = fixture / "mods" / STEAM_FIXTURE_JAR
-        check(not fixture_destination.exists(), "隔离实例已有测试蒸汽探针 JAR，需先确认归属")
-        if steam_javac is not None:
-            steam_jar = build_steam_fixture(fixture, steam_javac, output)
-            cleanup.enter_context(stage_file(fixture_destination, output / "original-smoke-steam.jar"))
-            shutil.copyfile(steam_jar, fixture_destination)
+        fixture_destination = fixture / "mods" / FIXTURE_JAR
+        check(not fixture_destination.exists(), "隔离实例已有测试探针 JAR，需先确认归属")
+        if scenarios:
+            fixture_jar = build_fixture(fixture, javac, output, scenarios)
+            cleanup.enter_context(stage_file(fixture_destination, output / "original-smoke-fixtures.jar"))
+            shutil.copyfile(fixture_jar, fixture_destination)
         original = read_properties(properties)
         original.update({
             "server-ip": HOST,
@@ -426,9 +497,11 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             "storage": {"dataDirectory": str(database.parent)},
             "qq": {"enabled": False},
         }, indent=2) + "\n", encoding="utf-8")
+        viewer = fixture_viewer(database.parent) if "multiblock" in scenarios else None
+        multiblock_id = None
         shutil.copyfile(jar, jar_destination)
         print(f"隔离实例和日志：{output}", flush=True)
-        with LocalServer(java, fixture, output / "start.log", heap, steam_fixture=steam_javac is not None) as first:
+        with LocalServer(java, fixture, output / "start.log", heap, scenarios=scenarios) as first:
             first.ready(timeout)
             verify_http(web_port)
             # 先把生成式状态设置到已加载的主世界出生点，再在该出生点完成 FML 握手。
@@ -477,8 +550,10 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                 f"GT 提交的末地石配方不完整或材料不匹配：{recipe}",
             )
             print("已供电 LV 研磨机实际启动末地石加工，历史保存准确输入与粉末产物", flush=True)
-            if steam_javac is not None:
+            if "steam" in scenarios:
                 verify_steam(first, database)
+            if viewer is not None:
+                multiblock_id = verify_multiblock(first, database, web_port, viewer)
 
         with LocalServer(java, fixture, output / "restart.log", heap) as second:
             second.ready(timeout)
@@ -517,6 +592,18 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             )
             check(replanted["world_id"] == world_id, "同一世界内的设备监控身份错位")
             print("重启保留机器/世界 UUID 与故障；拆除结束故障，同坐标重放生成新 UUID", flush=True)
+            if multiblock_id is not None:
+                second.wait_for(
+                    "重启后工业研磨机成型且保留身份与已加工配方",
+                    lambda: sql_rows(database,
+                        "SELECT 1 FROM machines m WHERE m.machine_id=? AND m.availability='LOADED' AND m.formed=1"
+                        " AND m.run_id=(SELECT max(id) FROM server_runs) AND EXISTS ("
+                        " SELECT 1 FROM machine_state_events e WHERE e.machine_id=m.machine_id"
+                        " AND e.run_id=? AND e.formed=1 AND e.recipe_id IS NOT NULL)",
+                        (multiblock_id, machine["run_id"])),
+                    seconds=45,
+                )
+                print("重启保留工业研磨机身份、成型结构与上轮配方历史", flush=True)
         runs = sql_rows(database, "SELECT id,stopped_at FROM server_runs ORDER BY id")
         check(len(runs) == 2 and all(row["stopped_at"] for row in runs), "数据库未写入两次正常停服时间")
         print("两次本地停服均通过游戏控制台完成", flush=True)
@@ -528,14 +615,17 @@ def main() -> None:
     parser.add_argument("--jar", type=Path, default=ROOT / "build/libs/gtnhmonitor-0.1.0-dev.jar")
     parser.add_argument("--heap", default="4G", help="Java 测试实例堆，默认 4G")
     parser.add_argument("--startup-timeout", type=int, default=240)
-    scenarios = parser.add_mutually_exclusive_group()
-    scenarios.add_argument("--runtime-only", action="store_true", help="仅验证启动、HTTP 和 FML 握手")
-    scenarios.add_argument("--steam", action="store_true", help="另验证 GT 蒸汽控制器真实缺汽分支")
+    parser.add_argument("--runtime-only", action="store_true", help="仅验证启动、HTTP 和 FML 握手")
+    parser.add_argument("--steam", action="store_true", help="另验证 GT 蒸汽控制器真实缺汽分支")
+    parser.add_argument("--multiblock", action="store_true", help="另验证成型工业研磨机的真实并行加工")
     parser.add_argument("--javac", type=Path, default=Path(shutil.which("javac") or Path.home() / "tools/jdk25/bin/javac"),
-                        help="Steam 探针使用的 JDK javac")
+                        help="测试探针使用的 JDK javac")
     args = parser.parse_args()
+    scenarios = tuple(name for name in ("steam", "multiblock") if getattr(args, name))
+    if args.runtime_only and scenarios:
+        parser.error("--runtime-only 不能与 --steam 或 --multiblock 同时使用")
     run(FIXTURE.resolve(), args.java.resolve(), args.jar.resolve(), args.heap, args.startup_timeout, args.runtime_only,
-        args.javac.resolve() if args.steam else None)
+        args.javac.resolve(), scenarios)
     print("隔离实例原配置与 MOD JAR 已恢复。网页完整登录仍需真实正版玩家确认。", flush=True)
 
 
