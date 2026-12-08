@@ -56,7 +56,7 @@ public final class GregTechObservations {
     }
 
     public static void onRecipeCommitted(IMetaTileEntity machine, GTRecipe recipe) {
-        dispatch(tracker -> tracker.committed(machine.getBaseMetaTileEntity(), recipe));
+        dispatch(tracker -> tracker.committed(machine.getBaseMetaTileEntity(), recipe, 1));
     }
 
     public static boolean observeMultiCommit(MTEMultiBlockBase machine, ProcessingLogic logic,
@@ -72,7 +72,10 @@ public final class GregTechObservations {
         } finally {
             candidate = previous;
         }
-        if (committed) onRecipeCommitted(machine, current.recipe);
+        if (committed) {
+            dispatch(currentTracker -> currentTracker.committed(machine.getBaseMetaTileEntity(), current.recipe,
+                current.parallel));
+        }
         return committed;
     }
 
@@ -80,6 +83,7 @@ public final class GregTechObservations {
         MachineTracker tracker = observer;
         if (tracker != null && tracker.onServerThread() && candidate != null && candidate.logic == logic) {
             candidate.recipe = recipe;
+            candidate.parallel = logic.getCurrentParallels();
         }
     }
 
@@ -108,6 +112,7 @@ public final class GregTechObservations {
 
         final ProcessingLogic logic;
         GTRecipe recipe;
+        int parallel;
 
         Candidate(ProcessingLogic logic) {
             this.logic = logic;

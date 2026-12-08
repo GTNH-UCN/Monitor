@@ -7,6 +7,7 @@ GTNH 2.9.2 服务端机器监控。支持已加载区块内的 GT 机器、能�
 ## 构建和验证
 
 使用 JDK 25、Node.js 24 和仓库中的 Gradle Wrapper。
+显示包测试还需要 Python 3.10+ 和 Pillow。安装步骤见[显示资源包生成说明](tools/README.display-assets.md)。
 
 ~~~bash
 ./gradlew test build

@@ -12,6 +12,7 @@ import java.net.URI;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.SQLTimeoutException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -243,6 +244,54 @@ class QqServiceTest {
                     assertEquals("COLLECTING", QqStore.deliveries(c, 2).get(0).status);
                 } finally {
                     response.countDown();
+                }
+            }
+        }
+    }
+
+    @Test
+    void stoppingReleasesACommittedClaimThatNeverReachedTheTransport() throws Exception {
+        AtomicLong now = new AtomicLong(1770000100000L);
+        AtomicBoolean failClaim = new AtomicBoolean(true);
+        CountDownLatch committed = new CountDownLatch(1);
+        CountDownLatch reportTimeout = new CountDownLatch(1);
+        QqConfig config = QqStoreTest.config(QqConfig.Route.PRIVATE_ONLY);
+        UUID player = UUID.randomUUID();
+        LocalTransport transport = new LocalTransport();
+        try (Connection c = new JDBC().connect("jdbc:sqlite:" + directory.resolve("claim.db"), new Properties())) {
+            QqService.Storage serialized = serialized(c);
+            QqService.Storage writer = new QqService.Storage() {
+                @Override
+                public <T> T execute(QqStore.Transaction<T> task) throws Exception {
+                    T result = serialized.execute(task);
+                    if (result instanceof QqStore.Work && failClaim.compareAndSet(true, false)) {
+                        committed.countDown();
+                        if (!reportTimeout.await(8, TimeUnit.SECONDS)) throw new IllegalStateException("未收到停服信号");
+                        throw new SQLTimeoutException("领取结果未及时返回");
+                    }
+                    return result;
+                }
+            };
+            try (QqService service = new QqService(writer, () -> Collections.singleton(player),
+                (db, machine, kind, at) -> false, now::get, ignored -> transport)) {
+                service.fenceConfiguration(config);
+                assertTrue(service.configure(config).get(8, TimeUnit.SECONDS));
+                writer.execute(db -> {
+                    String code = QqStore.newCode(db, config.appId, player, false, now.get());
+                    QqStore.consume(db, config.appId, false, code, "mock_user", now.get());
+                    service.recordFault(db, fault(1, now.get()));
+                    return null;
+                });
+                now.addAndGet(10001);
+                try {
+                    assertTrue(committed.await(8, TimeUnit.SECONDS));
+                    var stopped = service.stop();
+                    reportTimeout.countDown();
+                    stopped.get(8, TimeUnit.SECONDS);
+                    assertTrue(transport.sent.isEmpty());
+                    assertEquals("PENDING", QqStore.deliveries(c, 1).get(0).status);
+                } finally {
+                    reportTimeout.countDown();
                 }
             }
         }

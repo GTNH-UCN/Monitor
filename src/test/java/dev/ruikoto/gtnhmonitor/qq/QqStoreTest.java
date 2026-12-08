@@ -114,6 +114,22 @@ class QqStoreTest {
     }
 
     @Test
+    void aDelayedWriteKeepsTheOriginalAggregationDeadline() throws Exception {
+        try (Connection c = database()) {
+            QqConfig config = new QqConfig(true, "1234", "test_secret", "测试服", QqConfig.Route.GROUP_ONLY, 600,
+                59, true, 20, 10, EnumSet.of(ELECTRIC_POWER_LOSS), 1);
+            registerGroup(c, config.appId);
+            QqStore.recordFault(c, config, new QqFault(1, MACHINE, "研磨机", 0, 0, 64, 0, ELECTRIC_POWER_LOSS,
+                STARTED, START), START + 2000);
+            QqStore.Work work = claim(c, config, Collections.emptySet(), START + 59000);
+            assertNotNull(work);
+            assertEquals(START + 60000, work.expires);
+            QqStore.finish(c, config.appId, work, state(SendResult.State.RETRY), START + 60000);
+            assertEquals("EXPIRED", QqStore.deliveries(c, 1).get(0).status);
+        }
+    }
+
+    @Test
     void restartPointsInterruptedSendToUnknownAndPersistsMachineCooldown() throws Exception {
         QqConfig config = config(QqConfig.Route.GROUP_ONLY);
         try (Connection c = database()) {

@@ -173,12 +173,13 @@ public final class MachineTracker implements AutoCloseable {
         }
     }
 
-    void committed(IGregTechTileEntity base, GTRecipe recipe) {
+    void committed(IGregTechTileEntity base, GTRecipe recipe, int parallel) {
         if (!(base instanceof BaseMetaTileEntity)) return;
         Tracked tracked = findOrAdd((BaseMetaTileEntity) base);
         if (tracked == null) return;
         // 新周期的资源转换有独立失败边界，不能回用前一个周期的配方。
         tracked.recipe = null;
+        tracked.parallel = parallel;
         tracked.pendingOutputs = Collections.emptyList();
         tracked.recipe = recipe == null ? null : recipes.copy(recipe);
         tracked.pendingOutputs = RecipeCapture.copyPendingOutputs(tracked.tile.getMetaTileEntity());
@@ -410,16 +411,20 @@ public final class MachineTracker implements AutoCloseable {
         if (!running && max <= 0) {
             tracked.recipe = null;
             tracked.runSequence = 0;
+            tracked.parallel = 0;
             tracked.pendingOutputs = Collections.emptyList();
             tracked.steamPerTick = null;
         }
+        // 通用 ProcessingLogic 的运行期并行数来自成功配方。lastParallel 可能只保存旧 NBT 值。
+        int parallel = basic ? 1 : 0;
+        if (multi != null) parallel = tracked.parallel > 0 ? tracked.parallel : multi.lastParallel;
         tracked.snapshot = new MachineSnapshot(
             tracked.id, worldId, tile.getWorldObj().provider.dimensionId, tile.xCoord, tile.yCoord, tile.zCoord,
             tile.getMetaTileID(), machine.getLocalName(), machine.getClass().getName(), Availability.LOADED, activity,
             tile.isAllowedToWork(), multi == null ? null : multi.mMachine,
             steam ? EnergyKind.STEAM : processing ? EnergyKind.EU : EnergyKind.UNKNOWN, System.currentTimeMillis(),
             ++sequence, tick, Math.max(0, progress), Math.max(0, max), steam ? tracked.steamPerTick : energy,
-            multi == null ? (basic ? 1 : 0) : multi.lastParallel, tracked.runSequence,
+            parallel, tracked.runSequence,
             running ? tracked.recipe : null, max > 0 ? tracked.pendingOutputs : Collections.emptyList());
         snapshots.accept(tracked.snapshot);
     }
@@ -553,6 +558,7 @@ public final class MachineTracker implements AutoCloseable {
         long lastFaultTick = -1;
         long nextSampleTick;
         int lastProgress;
+        int parallel;
         long runSequence;
         MachineSnapshot snapshot;
         RecipeSnapshot recipe;

@@ -373,7 +373,7 @@ public final class QqStore {
         if (expires <= now) return true;
         long batch = number(connection, "SELECT b.id FROM qq_batches b WHERE app=? AND phase='COLLECTING'"
             + " AND route=? AND send_at>=? AND expires>? AND (SELECT COUNT(*) FROM qq_faults f WHERE f.batch=b.id)<?"
-            + " ORDER BY id DESC LIMIT 1", config.appId, config.route, now, now, MAX_FAULTS_PER_BATCH);
+            + " ORDER BY id DESC LIMIT 1", config.appId, config.route, fault.observedAt, now, MAX_FAULTS_PER_BATCH);
         if (batch == 0) {
             // 存储不可用或 QQ 长时间离线时限制未发送批次，避免故障风暴占满监控数据库。
             if (number(connection, "SELECT COUNT(*) FROM qq_batches WHERE app=? AND phase NOT IN " + TERMINAL_PHASES,
@@ -382,7 +382,7 @@ public final class QqStore {
             }
             batch = number(connection, "INSERT INTO qq_batches(app,phase,route,send_at,expires)"
                 + " VALUES(?,'COLLECTING',?,?,?) RETURNING id", config.appId, config.route,
-                now + config.aggregateWindowSeconds * 1000L, expires);
+                fault.observedAt + config.aggregateWindowSeconds * 1000L, expires);
         }
         execute(connection, "INSERT INTO qq_faults(incident_id,app,batch,machine,name,dimension,x,y,z,kind,started)"
             + " VALUES(?,?,?,?,?,?,?,?,?,?,?)", fault.incidentId, config.appId, batch, fault.machineId,
@@ -618,7 +618,9 @@ public final class QqStore {
             // 平台已明确未送达。释放占用，重试仍沿用同一投递任务并重新核验冷却。
             execute(connection, "UPDATE qq_cooldowns SET reservation=NULL WHERE app=? AND reservation=?", app, work.id);
         }
-        if (result.state == SendResult.State.RETRY && failures < 4 && now < work.expires) {
+        if (result.state == SendResult.State.RETRY && now >= work.expires) {
+            setState(connection, work.id, "EXPIRED", "queue_expired", null, result.traceId);
+        } else if (result.state == SendResult.State.RETRY && failures < 4) {
             long delay = Math.max(result.retryAfterMillis, 1000L << failures);
             if (delay >= work.expires - now) {
                 setState(connection, work.id, "EXPIRED", "queue_expired", null, result.traceId);

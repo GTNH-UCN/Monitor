@@ -398,7 +398,7 @@ public final class QqService implements AutoCloseable {
                 nextMaintenance = now + MAINTENANCE_INTERVAL_MS;
             }
             boolean replied = sendReply(now);
-            if (!replied && faultSendingEnabled && !closing) dispatchFault(now);
+            if (!replied && faultSendingEnabled && !closing) dispatchFault();
             if (now >= nextStatus) {
                 pending = storage.execute(c -> QqStore.pendingCount(c, config.appId));
                 nextStatus = now + 2000;
@@ -425,12 +425,13 @@ public final class QqService implements AutoCloseable {
         return true;
     }
 
-    private void dispatchFault(long now) throws Exception {
+    private void dispatchFault() throws Exception {
         Set<UUID> snapshot = Collections.unmodifiableSet(new HashSet<>(onlinePlayers.get()));
         boolean recoverClaim = claimInterrupted;
         QqStore.Work work;
         try {
             work = write(c -> {
+                long now = time.getAsLong();
                 if (recoverClaim) QqStore.releaseUnsentClaim(c, config.appId, now);
                 if (!faultSendingEnabled || closing) return null;
                 QqStore.prepare(c, config, snapshot, now);
@@ -444,7 +445,10 @@ public final class QqService implements AutoCloseable {
         claimInterrupted = false;
         if (work == null) return;
         resultWork = work;
-        if (closing || !faultSendingEnabled) {
+        long now = time.getAsLong();
+        if (now >= work.expires) {
+            sendResult = new SendResult(SendResult.State.RETRY, null, "queue_expired", null, 0);
+        } else if (closing || !faultSendingEnabled) {
             sendResult = new SendResult(SendResult.State.RETRY, null, "stopping", null, 1000);
         } else {
             // 一旦领取并开始发送，无法确认请求结果时按送达未知记录。
@@ -511,7 +515,15 @@ public final class QqService implements AutoCloseable {
         worker.execute(() -> {
             try {
                 try {
-                    if (resultWork != null) flushResult(time.getAsLong());
+                    if (resultWork != null) {
+                        flushResult(time.getAsLong());
+                    } else if (claimInterrupted) {
+                        write(c -> {
+                            QqStore.releaseUnsentClaim(c, config.appId, time.getAsLong());
+                            return null;
+                        });
+                        claimInterrupted = false;
+                    }
                 } finally {
                     closeGateway();
                 }
