@@ -19,7 +19,8 @@ async function mockMonitor(page: Page, initiallySignedIn = true) {
   let secondAccount = false
   async function json(route: Route, value: unknown, status = 200) { await route.fulfill({ json: value, status }) }
   await page.route('**/api/v1/**', async route => {
-    const endpoint = new URL(route.request().url()).pathname.substring('/api/v1'.length)
+    const url = new URL(route.request().url())
+    const endpoint = url.pathname.substring('/api/v1'.length)
     switch (endpoint) {
       case '/auth/me':
         return signedIn
@@ -37,6 +38,13 @@ async function mockMonitor(page: Page, initiallySignedIn = true) {
       case '/machines/' + machine.machineId + '/history':
         return json(route, { buckets: [{ startedAt: machine.observedAt, observedMs: 1000, runningMs: 250 }] })
       case '/faults': return json(route, { items: [fault] })
+      case '/statistics': {
+        const day = 86400000
+        const from = Math.floor(Number(url.searchParams.get('from')) / day) * day
+        const to = Math.ceil(Number(url.searchParams.get('to')) / day) * day
+        return json(route, { from, to, days: [{ startedAt: from, faultCount: 3 }],
+          machineRanks: [{ machineId: machine.machineId, name: machine.name, faultCount: 3 }] })
+      }
       case '/groups': return json(route, [])
       case '/me/favorites': return secondAccount ? json(route, { message: '收藏暂不可用' }, 503) : json(route, favorite ? [machine.machineId] : [])
       case '/me/favorites/' + machine.machineId:
@@ -85,6 +93,89 @@ test('会话撤销后忽略并发旧响应，换号后不复用上个账号收�
   account.nextLoginAsAnotherAccount()
   await page.getByRole('button', { name: '生成登录码' }).click()
   await expect(page.getByRole('button', { name: '收藏 大型蒸汽研磨机', exact: true })).toBeVisible()
+})
+
+test.describe('历史范围', () => {
+  test.use({ timezoneId: 'Asia/Shanghai' })
+
+  test('自定义范围应用前保留已选区间，统计标明实际 UTC 汇总日期', async ({ page }) => {
+    const now = Date.parse('2026-12-08T10:00:00Z')
+    await page.clock.setFixedTime(now)
+    await page.setViewportSize({ width: 390, height: 870 })
+    await mockMonitor(page)
+    await page.goto('/')
+
+    function requestBounds(path: string) {
+      return page.waitForRequest(request => {
+        const url = new URL(request.url())
+        return url.pathname === '/api/v1' + path && (path !== '/faults' || url.searchParams.get('state') === 'history')
+      }).then(request => {
+        const params = new URL(request.url()).searchParams
+        return [params.get('from'), params.get('to')]
+      })
+    }
+
+    function historyRequests() {
+      return Promise.all([requestBounds('/faults'), requestBounds('/statistics')])
+    }
+
+    const presetBounds = [String(now - 3600000), String(now)]
+    const initial = historyRequests()
+    await page.getByRole('button', { name: '历史与统计' }).click()
+    expect(await initial).toEqual([presetBounds, presetBounds])
+    await expect(page.getByText('按 UTC 日汇总 · 2026-12-08')).toBeVisible()
+
+    await page.getByRole('button', { name: '自定义', exact: true }).click()
+    const picker = page.getByRole('button', { name: '应用', exact: true })
+    const start = page.getByLabel('开始时间')
+    const end = page.getByLabel('结束时间')
+    await expect(picker).toBeDisabled()
+    const pending = historyRequests()
+    await start.fill('2026-12-05T01:30')
+    await end.fill('2026-12-04T09:00')
+    await expect(picker).toBeDisabled()
+    expect(await pending).toEqual([presetBounds, presetBounds])
+
+    await end.fill('2026-12-06T09:00')
+    await expect(picker).toBeEnabled()
+    expect(await historyRequests()).toEqual([presetBounds, presetBounds])
+    await expect(page.getByRole('button', { name: '近 1 小时' })).toHaveAttribute('aria-pressed', 'true')
+
+    const customBounds = ['2026-12-04T17:30:00Z', '2026-12-06T01:00:00Z'].map(date => String(Date.parse(date)))
+    const applied = historyRequests()
+    await picker.click()
+    expect(await applied).toEqual([customBounds, customBounds])
+    await expect(page.getByText('按 UTC 日汇总 · 2026-12-04 至 2026-12-06')).toBeVisible()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+
+    await page.getByRole('navigation').getByRole('button', { name: '机器', exact: true }).click()
+    const machineHistory = requestBounds('/machines/' + machine.machineId + '/history')
+    await page.getByRole('button', { name: /大型蒸汽研磨机.*运行中/ }).click()
+    expect(await machineHistory).toEqual(customBounds)
+  })
+})
+
+test('故障分组从服务端首页筛选，并提示其他筛选只匹配已载入记录', async ({ page }) => {
+  await mockMonitor(page)
+  await page.route('**/api/v1/groups', route => route.fulfill({ json: [{ id: 9, name: '蒸汽车间' }] }))
+  await page.route('**/api/v1/faults?*', route => {
+    const params = new URL(route.request().url()).searchParams
+    if (params.get('groupId') === '9') {
+      expect(params.has('cursor')).toBe(false)
+      return route.fulfill({ json: { items: [{ ...fault, id: 1, groupId: 9, machineName: '车间机器' }] } })
+    }
+    const nextPage = params.has('cursor')
+    return route.fulfill({ json: { items: [{ ...fault, id: nextPage ? 3 : 2 }], nextCursor: nextPage ? null : 'next' } })
+  })
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: /当前故障/ }).click()
+  await page.getByRole('searchbox', { name: '搜索故障' }).fill('车间机器')
+  await expect(page.getByText('筛选仅匹配已载入记录。')).toBeVisible()
+  await page.getByRole('button', { name: '加载更多' }).click()
+  await expect(page.getByText('筛选仅匹配已载入记录。')).toBeHidden()
+  await page.getByLabel('故障分组').selectOption('9')
+  await expect(page.getByRole('button', { name: /车间机器/ })).toBeVisible()
+  await expect(page.getByText('筛选仅匹配已载入记录。')).toBeHidden()
 })
 
 for (const width of [390, 1024, 1440]) {

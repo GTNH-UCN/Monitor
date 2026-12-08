@@ -8,7 +8,7 @@ import { CanvasRenderer } from 'echarts/renderers'
 
 // TooltipComponent 注册坐标指示器，这里只需要网格的坐标功能。
 use([LineChart, DataZoomInsideComponent, DataZoomSliderComponent, GridSimpleComponent, TooltipComponent, CanvasRenderer])
-const props = defineProps<{ points: [number, number | null][]; label: string }>()
+const props = defineProps<{ points: [number, number | null][]; label: string; daily?: boolean }>()
 const element = ref<HTMLDivElement>()
 let chart: EChartsType | undefined
 let resize: ResizeObserver | undefined
@@ -34,13 +34,14 @@ function update() {
   const accent = css.getPropertyValue('--accent').trim()
   const options: ComposeOption<LineSeriesOption | DataZoomComponentOption | GridComponentOption | TooltipComponentOption> = {
     animation: false,
+    useUTC: props.daily,
     textStyle: { color: text },
     grid: { left: 50, right: 16, top: 16, bottom: 42 },
     xAxis: { type: 'time', axisLabel: { color: text, hideOverlap: true } },
     yAxis: { type: 'value', axisLabel: { color: text }, splitLine: { lineStyle: { color: blend(foreground, panel, .16) } } },
     tooltip: { trigger: 'axis', renderMode: 'richText' },
     series: [{ type: 'line', name: props.label, data: props.points, itemStyle: { color: accent }, connectNulls: false,
-      showSymbol: false, step: props.label === '运行率' ? 'end' : undefined }],
+      showSymbol: props.daily, step: props.label === '运行率' ? 'end' : undefined }],
   }
   if (!hadData || lastModel !== props.label) {
     options.dataZoom = [{ type: 'inside', xAxisIndex: 0 }, { type: 'slider', xAxisIndex: 0, height: 15, bottom: 3 }]

@@ -10,8 +10,14 @@ import SettingsPage from './SettingsPage.vue'
 const TrendChart = defineAsyncComponent(() => import('./TrendChart.vue'))
 type Tab = 'machines' | 'faults' | 'history' | 'settings'
 type Theme = 'dark' | 'light' | 'custom'
+type TimeRange = [from: number, to: number]
 type Rank = { machineId: string; name?: string; observedMs?: number; runningMs?: number; faultCount?: number }
-type Statistics = { days?: { startedAt: number; faultCount?: number }[]; machineRanks?: Rank[] }
+type Statistics = { from: number; to: number; days?: { startedAt: number; faultCount?: number }[]; machineRanks?: Rank[] }
+const historyPresets = [
+  { label: '近 1 小时', hours: 1 }, { label: '近 24 小时', hours: 24 },
+  { label: '7 天', hours: 168 }, { label: '30 天', hours: 720 },
+]
+const utcDayMs = 86400000
 const titles: Record<Tab, string> = { machines: '机器', faults: '当前故障', history: '历史与统计', settings: '设置' }
 const tabs: Tab[] = ['machines', 'faults', 'history', 'settings']
 const stateOptions = ['running', 'idle', 'faulted', 'blocked', 'unloaded', 'removed', 'unknown']
@@ -85,7 +91,8 @@ const machineType = ref('')
 const energy = ref('')
 const favoritesOnly = ref(false)
 const order = ref('name')
-const range = ref('1h')
+const appliedRange = ref<number | TimeRange>(1)
+const editingRange = ref(false)
 const customFrom = ref('')
 const customTo = ref('')
 const faultText = ref('')
@@ -94,6 +101,14 @@ const faultDimension = ref('')
 const faultGroup = ref('')
 const faultKind = ref('')
 const faultSilence = ref('')
+watch(faultGroup, () => {
+  resetFaultList(false)
+  resetFaultList(true)
+  selectedFaultId.value = ''
+  faultDetail.value = null
+  mobileDetail.value = false
+  void refresh()
+})
 const now = ref(Date.now())
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let challengeTimer: ReturnType<typeof setTimeout> | undefined
@@ -107,6 +122,9 @@ const browserTypes = computed(() => [...new Set(machines.value.map(machine => ma
 const machineMap = computed(() => new Map(machines.value.map(machine => [machine.machineId, machine])))
 const selected = computed(() => detail.value?.machineId === selectedId.value ? detail.value : machineMap.value.get(selectedId.value))
 const faultList = computed(() => tab.value === 'history' ? pastFaults.value : currentFaults.value)
+const activeFaultCursor = computed(() => tab.value === 'history' ? pastFaultCursor.value : faultCursor.value)
+const hasLocalFaultFilter = computed(() => Boolean(faultText.value.trim() || acknowledged.value || faultKind.value
+  || faultDimension.value || faultSilence.value))
 const selectedFault = computed(() => {
   const active = faultList.value.find(fault => faultId(fault) === selectedFaultId.value)
   if (!active) return undefined
@@ -114,7 +132,8 @@ const selectedFault = computed(() => {
     ? { ...active, deliveries: faultDetail.value.deliveries, notification: faultDetail.value.notification }
     : active
 })
-const faultKinds = computed(() => [...new Set(faultList.value.map(row => row.faultKind ?? row.kind).filter(Boolean) as string[])])
+const faultKinds = computed(() => [...new Set([faultKind.value,
+  ...faultList.value.map(row => row.faultKind ?? row.kind)].filter((kind): kind is string => !!kind))])
 const visibleFaults = computed(() => faultList.value.filter(fault => {
   const machine = machineMap.value.get(fault.machineId)
   const text = [fault.machineName ?? fault.name, faultName(fault), machine ? machineName(machine) : null, fault.gtReason].join(' ')
@@ -122,7 +141,6 @@ const visibleFaults = computed(() => faultList.value.filter(fault => {
     && (!acknowledged.value || (!!fault.acknowledgedAt === (acknowledged.value === 'yes')))
     && (!faultKind.value || (fault.faultKind ?? fault.kind) === faultKind.value)
     && (!faultDimension.value || String(fault.dimension ?? machine?.dimension) === faultDimension.value)
-    && (!faultGroup.value || String(fault.groupId) === faultGroup.value)
     && (!faultSilence.value || !!fault.silenced === (faultSilence.value === 'yes'))
 }))
 const visibleMachines = computed(() => {
@@ -142,18 +160,45 @@ const visibleMachines = computed(() => {
     return machineName(left).localeCompare(machineName(right), 'zh-CN')
   })
 })
-const dayPoints = computed<[number, number | null][]>(() =>
-  statistics.value?.days?.map(point => [point.startedAt, point.faultCount ?? null]) ?? [])
+const dayPoints = computed<[number, number | null][]>(() => {
+  const days = [...(statistics.value?.days ?? [])].sort((left, right) => left.startedAt - right.startedAt)
+  const points: [number, number | null][] = []
+  for (const day of days) {
+    const previous = points.at(-1)?.[0]
+    if (previous != null && day.startedAt - previous > utcDayMs) points.push([previous + utcDayMs, null])
+    points.push([day.startedAt, day.faultCount ?? null])
+  }
+  return points
+})
 const ranking = computed(() => (statistics.value?.machineRanks ?? []).slice(0, 8))
+const statisticsDates = computed(() => {
+  if (!statistics.value) return ''
+  const first = new Date(statistics.value.from).toISOString().slice(0, 10)
+  const last = new Date(statistics.value.to - 1).toISOString().slice(0, 10)
+  return first === last ? first : first + ' 至 ' + last
+})
 const remaining = computed(() => challenge.value ? Math.max(0, Math.ceil((challenge.value.expiresAt - now.value) / 1000)) : 0)
-
-function buildRange() {
-  const to = Date.now()
-  const periods: Record<string, number> = { '1h': 1, '24h': 24, '7d': 168, '30d': 720 }
-  if (range.value !== 'custom') return [to - (periods[range.value] ?? 1) * 3600000, to]
+const draftRange = computed<TimeRange | null>(() => {
   const from = Date.parse(customFrom.value)
-  const end = Date.parse(customTo.value)
-  return Number.isFinite(from) && Number.isFinite(end) && from < end ? [from, end] : null
+  const to = Date.parse(customTo.value)
+  return from >= 0 && to > from && to <= now.value + utcDayMs ? [from, to] : null
+})
+
+function buildRange(): TimeRange {
+  if (typeof appliedRange.value !== 'number') return appliedRange.value
+  const to = Date.now()
+  return [to - appliedRange.value * 3600000, to]
+}
+
+function applyRange(next: number | TimeRange | null) {
+  if (next === null) return
+  appliedRange.value = next
+  if (typeof next === 'number') editingRange.value = false
+  resetFaultList(true)
+  detailEpoch++
+  history.value = null
+  statistics.value = null
+  void refresh()
 }
 
 async function loadSession() {
@@ -210,13 +255,12 @@ async function listMachines() {
   throw new Error('机器列表超过浏览器分页范围')
 }
 
-async function listFaults(past: boolean, append = false, epoch?: number) {
-  const time = buildRange()
-  if (past && !time) return
+async function listFaults(past: boolean, append = false, epoch?: number, time = buildRange()) {
   const index = past ? 1 : 0
   const requestId = ++faultRequests[index]
   const query = new URLSearchParams({ limit: '100', state: past ? 'history' : 'current' })
-  if (past && time) { query.set('from', String(time[0])); query.set('to', String(time[1])) }
+  if (past) { query.set('from', String(time[0])); query.set('to', String(time[1])) }
+  if (faultGroup.value) query.set('groupId', faultGroup.value)
   const cursor = past ? pastFaultCursor : faultCursor
   const target = past ? pastFaults : currentFaults
   if (append && !cursor.value) return
@@ -255,14 +299,15 @@ async function refresh() {
   clearTimeout(pollTimer)
   error.value = ''
   const page = tab.value
+  const time = buildRange()
   const needsMachines = page === 'machines' || machines.value.length === 0 && page !== 'settings'
   const results = await Promise.allSettled([
     page !== 'settings' ? request<Overview>('/overview') : Promise.resolve(null),
     needsMachines ? listMachines() : Promise.resolve(null), request<Group[] | Page<Group>>('/groups'),
     page === 'machines' ? request<string[] | Page<string>>('/me/favorites') : Promise.resolve(null),
     page === 'faults' ? listFaults(false, false, epoch) : Promise.resolve(),
-    page === 'history' ? listFaults(true, false, epoch) : Promise.resolve(),
-    page === 'history' ? request<Statistics>('/statistics' + rangeQuery()) : Promise.resolve(null),
+    page === 'history' ? listFaults(true, false, epoch, time) : Promise.resolve(),
+    page === 'history' ? request<Statistics>('/statistics' + rangeQuery(time)) : Promise.resolve(null),
     request<User>('/auth/me'),
   ] as const)
   if (epoch !== refreshEpoch || !user.value) return
@@ -288,25 +333,24 @@ async function refresh() {
   else if (page === 'history') noteFailure(stats.reason)
   if (identity.status === 'fulfilled' && user.value?.role !== identity.value.role) user.value = identity.value
   else if (identity.status === 'rejected') noteFailure(identity.reason)
-  if (page === 'machines' && selectedId.value) await loadDetail()
+  if (page === 'machines' && selectedId.value) await loadDetail(time)
   if ((page === 'faults' || page === 'history') && selectedFaultId.value) await loadFault(selectedFaultId.value)
   if (user.value && epoch === refreshEpoch) {
     pollTimer = setTimeout(refresh, document.visibilityState === 'hidden' ? 10000 : 2000)
   }
 }
 
-function rangeQuery() {
-  const time = buildRange()
-  return time ? '?from=' + time[0] + '&to=' + time[1] + '&limit=100' : ''
+function rangeQuery([from, to]: TimeRange) {
+  return '?from=' + from + '&to=' + to + '&limit=100'
 }
 
-async function loadDetail() {
+async function loadDetail(time = buildRange()) {
   const id = selectedId.value
   if (!id) return
   const epoch = ++detailEpoch
   const results = await Promise.allSettled([
     request<Machine>('/machines/' + id),
-    buildRange() ? request<History>('/machines/' + id + '/history' + rangeQuery()) : Promise.resolve(null),
+    request<History>('/machines/' + id + '/history' + rangeQuery(time)),
   ] as const)
   if (epoch !== detailEpoch || id !== selectedId.value) return
   const [detailResult, historyResult] = results
@@ -385,14 +429,8 @@ function clearSessionView() {
   detailEpoch++
   faultEpoch++
   machines.value = []
-  currentFaults.value = []
-  pastFaults.value = []
-  faultCursor.value = ''
-  pastFaultCursor.value = ''
-  faultRequests[0]++
-  faultRequests[1]++
-  faultPages[0] = 1
-  faultPages[1] = 1
+  resetFaultList(false)
+  resetFaultList(true)
   overview.value = null
   detail.value = null
   history.value = null
@@ -407,6 +445,16 @@ function clearSessionView() {
   error.value = ''
   hint.value = ''
   tab.value = 'machines'
+}
+
+function resetFaultList(past: boolean) {
+  const index = past ? 1 : 0
+  const cursor = past ? pastFaultCursor : faultCursor
+  const target = past ? pastFaults : currentFaults
+  target.value = []
+  cursor.value = ''
+  faultRequests[index]++
+  faultPages[index] = 1
 }
 
 onMounted(async () => {
@@ -490,12 +538,14 @@ onBeforeUnmount(() => {
       <div v-if="tab === 'machines' || tab === 'history'" class="range-bar">
         <span class="label">历史范围</span>
         <div class="segmented">
-          <button v-for="preset in [['1h', '近 1 小时'], ['24h', '近 24 小时'], ['7d', '7 天'], ['30d', '30 天'], ['custom', '自定义']]" :key="preset[0]"
-            :aria-pressed="range === preset[0]" @click="range = preset[0]; faultPages[1] = 1; refresh()">{{ preset[1] }}</button>
+          <button v-for="preset in historyPresets" :key="preset.hours" :aria-pressed="appliedRange === preset.hours"
+            @click="applyRange(preset.hours)">{{ preset.label }}</button>
+          <button :aria-pressed="typeof appliedRange !== 'number'" :aria-expanded="editingRange"
+            @click="editingRange = !editingRange">自定义</button>
         </div>
-        <template v-if="range === 'custom'">
+        <template v-if="editingRange">
           <input v-model="customFrom" type="datetime-local" aria-label="开始时间"><input v-model="customTo" type="datetime-local" aria-label="结束时间">
-          <button :disabled="!buildRange()" @click="faultPages[1] = 1; refresh()">应用</button>
+          <button :disabled="!draftRange" @click="applyRange(draftRange)">应用</button>
         </template>
       </div>
 
@@ -537,9 +587,9 @@ onBeforeUnmount(() => {
 
       <section v-else-if="tab === 'faults' || tab === 'history'" class="history-view">
         <section v-if="tab === 'history' && (dayPoints.length || ranking.length)" class="analytics panel">
-          <div class="pane-heading"><h2>运行概况</h2></div>
+          <div class="pane-heading"><h2>运行概况</h2><span>按 UTC 日汇总 · {{ statisticsDates }}</span></div>
           <div class="analytics-content">
-            <TrendChart v-if="dayPoints.length" :points="dayPoints" label="每日故障" />
+            <TrendChart v-if="dayPoints.length" :points="dayPoints" label="每日故障" daily />
             <div v-if="ranking.length" class="rank-list">
               <div v-for="row in ranking" :key="row.machineId">
                 <strong>{{ row.name ?? machineMap.get(row.machineId)?.name ?? row.machineId.slice(0, 8) }}</strong>
@@ -567,8 +617,9 @@ onBeforeUnmount(() => {
               <span><strong>{{ faultName(fault) }}</strong><small>{{ fault.machineName ?? fault.name ?? machineMap.get(fault.machineId)?.name ?? '机器 ' + fault.machineId.slice(0, 8) }}</small></span>
               <time>{{ shortTime(fault.startedAt) }}</time>
             </button>
-            <button v-if="(tab === 'history' ? pastFaultCursor : faultCursor) && faultList.length < 2500" class="load-more" @click="listFaults(tab === 'history', true)">加载更多</button>
-            <p v-else-if="faultList.length >= 2500" class="empty">已显示最近 2500 条，请缩小查询时间范围。</p>
+            <p v-if="hasLocalFaultFilter && activeFaultCursor" class="empty">筛选仅匹配已载入记录。</p>
+            <button v-if="activeFaultCursor && faultList.length < 2500" class="load-more" @click="listFaults(tab === 'history', true)">加载更多</button>
+            <p v-else-if="activeFaultCursor" class="empty">已显示最近 2500 条，{{ tab === 'history' ? '请缩小查询时间范围。' : '可按分组缩小查询范围。' }}</p>
           </section>
           <section class="detail-pane panel" aria-label="故障详情">
             <button class="mobile-back quiet" @click="mobileDetail = false">‹ 返回故障列表</button>
