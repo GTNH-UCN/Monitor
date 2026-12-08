@@ -98,6 +98,7 @@ export interface Fault {
   kind?: string
   gtReason?: string
   startedAt: number
+  baseline?: boolean
   endedAt?: number | null
   endChange?: string
   acknowledgedAt?: number | null

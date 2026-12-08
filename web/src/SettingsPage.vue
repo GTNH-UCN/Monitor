@@ -15,6 +15,8 @@ const colors = ref<ThemeColors>({ ...props.palette })
 const feedback = ref('')
 const failure = ref('')
 const qq = ref<QQBinding | null>(null)
+const qqPreferencePending = ref(false)
+let qqPreferenceRevision = 0
 const qqGroups = ref<QQGroup[]>([])
 const sessions = ref<Session[]>([])
 const qqCode = ref<Challenge | null>(null)
@@ -31,8 +33,9 @@ const webEnabled = ref(true)
 watch(() => props.palette, value => { colors.value = { ...value } })
 
 async function load() {
+  const qqRevision = qqPreferencePending.value ? null : qqPreferenceRevision
   const data = await Promise.allSettled([
-    request<QQBinding>('/me/qq'),
+    qqRevision === null ? Promise.resolve(null) : request<QQBinding>('/me/qq'),
     props.user.role === 'admin' ? request<QQGroup[] | Page<QQGroup>>('/admin/qq/groups') : Promise.resolve([]),
     props.user.role === 'admin' ? request<Session[]>('/admin/sessions') : Promise.resolve([]),
     props.user.role === 'admin' ? request<RuntimeConfig>('/admin/config') : Promise.resolve(null),
@@ -40,7 +43,7 @@ async function load() {
     props.user.role === 'admin' ? request<QQBinding[] | Page<QQBinding>>('/admin/qq/bindings') : Promise.resolve([]),
   ] as const)
   const [personal, groups, active, settings, status, known] = data
-  qq.value = personal.status === 'fulfilled' ? personal.value : null
+  if (qqRevision === qqPreferenceRevision) qq.value = personal.status === 'fulfilled' ? personal.value : null
   qqGroups.value = groups.status === 'fulfilled' ? items(groups.value) : []
   sessions.value = active.status === 'fulfilled' ? active.value : []
   config.value = settings.status === 'fulfilled' ? settings.value : null
@@ -66,6 +69,29 @@ async function act<T>(path: string, method: string, data?: unknown, readBack = t
 
 async function getQqCode() {
   qqCode.value = await act<Challenge>('/me/qq/challenges', 'POST', undefined, false)
+}
+async function saveQqPreference(enabled: boolean) {
+  if (!qq.value?.bound || qqPreferencePending.value) return
+  const csrf = props.user.csrfToken
+  qqPreferencePending.value = true
+  qqPreferenceRevision++
+  feedback.value = ''
+  failure.value = ''
+  try {
+    const binding = await request<QQBinding>('/me/qq/preferences', 'PATCH', csrf, { enabled })
+    qq.value = binding
+    if (binding.bound && binding.enabled === enabled) feedback.value = '通知偏好已保存'
+    else failure.value = '通知偏好未保存，请检查当前绑定状态。'
+  } catch (ex) {
+    failure.value = message(ex)
+    try {
+      qq.value = await request<QQBinding>('/me/qq')
+    } catch {
+      failure.value += ' 未能重新读取绑定状态。'
+    }
+  } finally {
+    qqPreferencePending.value = false
+  }
 }
 async function getGroupCode() {
   groupCode.value = await act<Challenge>('/admin/qq/group-challenges', 'POST', { alias: qqGroupName.value }, false)
@@ -110,15 +136,15 @@ onMounted(load)
       <h2>QQ 通知</h2>
       <p>{{ qq?.bound || qq?.maskedOpenId || qq?.nickname ? '已绑定 ' + (qq.nickname ?? qq.maskedOpenId ?? '') : '当前未绑定' }}</p>
       <button :disabled="qq === null" @click="getQqCode">获取绑定码</button>
-      <button v-if="qq?.bound || qq?.maskedOpenId" class="quiet" @click="act('/me/qq', 'DELETE')">解除绑定</button>
+      <button v-if="qq?.bound || qq?.maskedOpenId" class="quiet" :disabled="qqPreferencePending" @click="act('/me/qq', 'DELETE')">解除绑定</button>
       <div v-if="qqCode" class="binding-code">
         <p>在 QQ 私聊机器人发送下列指令。</p>
         <code>/绑定 {{ qqCode.code }}</code>
         <p class="muted">{{ qqCode.expiresAt ? '有效至 ' + shortTime(qqCode.expiresAt) : '绑定码十分钟内有效' }}</p>
         <button class="small" @click="load">刷新绑定状态</button>
       </div>
-      <label v-if="qq" class="checkbox-line"><input type="checkbox" :checked="qq.enabled !== false"
-        @change="act('/me/qq/preferences', 'PATCH', { enabled: ($event.target as HTMLInputElement).checked })">接收私聊告警</label>
+      <label v-if="qq" class="checkbox-line"><input type="checkbox" :checked="qq.enabled === true"
+        :disabled="!qq.bound || qqPreferencePending" @click.prevent="saveQqPreference(qq.enabled !== true)">接收私聊告警</label>
       <p v-else class="muted">通知模块暂不可用。</p>
     </article>
 

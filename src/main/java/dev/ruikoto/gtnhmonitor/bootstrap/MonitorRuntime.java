@@ -178,7 +178,7 @@ final class MonitorRuntime implements AutoCloseable {
 
     private static void foldFault(Map<UUID, Set<Kind>> states, FaultObservation observation) {
         states.compute(observation.machineId, (id, old) -> {
-            if (observation.change == FaultObservation.Change.REMOVED) return null;
+            if (observation.change == FaultObservation.Change.REMOVED || observation.kind == null) return null;
             EnumSet<Kind> next = EnumSet.noneOf(Kind.class);
             if (old != null) next.addAll(old);
             if (observation.change == FaultObservation.Change.STARTED) next.add(observation.kind);
@@ -191,6 +191,7 @@ final class MonitorRuntime implements AutoCloseable {
         ConcurrentHashMap<UUID, Set<Kind>> combined = new ConcurrentHashMap<>(saved);
         synchronized (faultStateLock) {
             // 写线程尚未开始消费队列。用启动期间的观察覆盖磁盘旧状态，再一次性公布。
+            if (retryFault != null) foldFault(combined, retryFault.event);
             for (FaultWrite pending : faults) foldFault(combined, pending.event);
             openFaults = combined;
             faultsRestored = true;
@@ -480,6 +481,10 @@ final class MonitorRuntime implements AutoCloseable {
         MonitorConfig config = activeConfig;
         if (config == null) return;
         long now = System.currentTimeMillis();
+        if (database != null && database.isClosed()) {
+            database = null;
+            retryStorageAt = now;
+        }
         if (database == null) {
             if (now < retryStorageAt) return;
             openStorage(config, now);

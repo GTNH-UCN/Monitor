@@ -106,7 +106,7 @@ class MonitorRuntimeTest {
             next.fault(one, new FaultObservation(one.machineId, 1, 1, now + 1, FaultObservation.Change.STARTED,
                 FaultObservation.Kind.STRUCTURE_INCOMPLETE, "structure_incomplete"));
             next.fault(two, new FaultObservation(two.machineId, 1, 1, now + 1, FaultObservation.Change.RECOVERED,
-                FaultObservation.Kind.ELECTRIC_POWER_LOSS, null));
+                null, null));
             MonitorRuntime.await(next.reload());
             assertEquals(EnumSet.of(FaultObservation.Kind.ELECTRIC_POWER_LOSS, FaultObservation.Kind.STRUCTURE_INCOMPLETE),
                 next.openKinds(one.machineId));

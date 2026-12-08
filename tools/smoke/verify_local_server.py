@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -30,6 +31,7 @@ LOCAL = ROOT / ".local"
 FIXTURE = LOCAL / "gtnh-test-server"
 RUNTIME = LOCAL / "tools/jdk-26.0.2.1+1-jre/bin/java"
 BOOTSTRAP = "lwjgl3ify-forgePatches.jar"
+MAX_PROCESS_ARGUMENT_BYTES = 128 * 1024
 COORDINATES = (0, 64, 0)
 RECIPE_COORDINATES = (1, 64, 0)
 STEAM_COORDINATES = (2, 64, 0)
@@ -67,14 +69,26 @@ def available_ports() -> tuple[int, int]:
         return game.getsockname()[1], http.getsockname()[1]
 
 
-def other_server_running(fixture: Path) -> bool:
-    for folder in Path("/proc").iterdir():
+def other_server_running(fixture: Path, proc: Path = Path("/proc")) -> bool:
+    bootstrap = (fixture / BOOTSTRAP).resolve()
+    for folder in proc.iterdir():
         if not folder.name.isdecimal():
             continue
         try:
-            if (folder / "cwd").resolve(strict=True) == fixture:
-                if BOOTSTRAP.encode() in (folder / "cmdline").read_bytes().split(b"\0"):
-                    return True
+            if (folder / "cwd").resolve(strict=True) != fixture:
+                continue
+            with (folder / "cmdline").open("rb") as stream:
+                raw = stream.read(MAX_PROCESS_ARGUMENT_BYTES + 1)
+            # 参数未能完整读取时，当前目录的进程仍可能持有隔离实例。
+            if len(raw) > MAX_PROCESS_ARGUMENT_BYTES:
+                return True
+            arguments = raw.split(b"\0")
+            for option, operand in zip(arguments, arguments[1:]):
+                if option == b"-jar":
+                    launcher = fixture / os.fsdecode(operand)
+                    if launcher.name == BOOTSTRAP or launcher.resolve() == bootstrap:
+                        return True
+                    break
         except OSError:
             continue
     return False

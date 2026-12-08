@@ -21,6 +21,7 @@ import java.util.UUID;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.SendResult;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.Target;
+import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 
 /** QQ 业务表及事务操作。由监控数据库的单写线程执行。 */
 public final class QqStore {
@@ -171,34 +172,7 @@ public final class QqStore {
     }
 
     static <T> T inTransaction(Connection connection, Transaction<T> operation) throws Exception {
-        if (!connection.getAutoCommit()) return operation.run(connection);
-        connection.setAutoCommit(false);
-        T result;
-        try {
-            result = operation.run(connection);
-            connection.commit();
-        } catch (Exception ex) {
-            try {
-                connection.rollback();
-            } catch (SQLException rollback) {
-                ex.addSuppressed(rollback);
-                // 回滚未完成时不能切回 auto-commit，否则可能提交半成品。
-                try {
-                    connection.close();
-                } catch (SQLException cleanup) {
-                    ex.addSuppressed(cleanup);
-                }
-                throw ex;
-            }
-            try {
-                connection.setAutoCommit(true);
-            } catch (SQLException cleanup) {
-                ex.addSuppressed(cleanup);
-            }
-            throw ex;
-        }
-        connection.setAutoCommit(true);
-        return result;
+        return MonitorDatabase.transact(connection, () -> operation.run(connection));
     }
 
     static String newCode(Connection connection, String app, UUID owner, boolean group, long now) throws SQLException {

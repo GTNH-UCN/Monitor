@@ -252,6 +252,23 @@ class MonitorHistoryTest {
     }
 
     @Test
+    void dailyChartIncludesRetainedDaysBeyondTheIncidentPageLimit() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("monitor.db"), 0)) {
+            db.execute(c -> {
+                try (Statement sql = c.createStatement()) {
+                    sql.executeUpdate("WITH RECURSIVE days(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM days WHERE n<249)"
+                        + " INSERT INTO daily_rollups(machine_id,started_at,fault_count)"
+                        + " SELECT 'test-machine',n*86400000,1 FROM days");
+                }
+                MonitorHistory.Statistics statistics = MonitorHistory.statistics(c, 0, 250 * 86400000L, 5);
+                assertEquals(250, statistics.days.size());
+                assertEquals(250, statistics.machineRanks.get(0).faultCount);
+                return null;
+            });
+        }
+    }
+
+    @Test
     void keepsOnlyOwnBackupsAndReopensAnIndependentCopy() throws Exception {
         Path file = base.resolve("monitor.db");
         Path backups = Files.createDirectories(base.resolve("backups"));

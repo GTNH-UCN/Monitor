@@ -430,12 +430,16 @@ public final class MachineTracker implements AutoCloseable {
     }
 
     private void recover(Tracked tracked) {
-        // 旧故障尚未载入时也保留第一次真实推进，供写线程按观察顺序恢复旧故障。
+        // SQLite 尚未载入旧故障时，一条加工恢复证据覆盖机器的所有停机类型。
         EnumSet<Kind> recovered = EnumSet.copyOf(tracked.active);
         if (tracked.startupRecoveryPending) {
-            recovered.addAll(faultsRestored.getAsBoolean() ? storedFaults.apply(tracked.id) : EnumSet.allOf(Kind.class));
+            tracked.startupRecoveryPending = false;
+            if (!faultsRestored.getAsBoolean()) {
+                changeFault(tracked, Change.RECOVERED, null, null, false);
+                return;
+            }
+            recovered.addAll(storedFaults.apply(tracked.id));
         }
-        tracked.startupRecoveryPending = false;
         for (Kind kind : recovered) changeFault(tracked, Change.RECOVERED, kind, null, false);
     }
 
@@ -443,7 +447,7 @@ public final class MachineTracker implements AutoCloseable {
         if (change == Change.STARTED) {
             tracked.active.add(kind);
             tracked.lastFaultTick = tick;
-        } else if (change == Change.RECOVERED) {
+        } else if (change == Change.RECOVERED && kind != null) {
             tracked.active.remove(kind);
         } else {
             tracked.active.clear();

@@ -178,6 +178,80 @@ test('故障分组从服务端首页筛选，并提示其他筛选只匹配已�
   await expect(page.getByText('筛选仅匹配已载入记录。')).toBeHidden()
 })
 
+test('既有故障区分首次观测与未知的发生时间', async ({ page }) => {
+  await mockMonitor(page)
+  const baseline = { ...fault, baseline: true, availability: 'LOADED' }
+  await page.route('**/api/v1/faults?*', route => route.fulfill({ json: { items: [baseline] } }))
+  await page.route('**/api/v1/faults/2', route => route.fulfill({ json: baseline }))
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: /当前故障/ }).click()
+  const row = page.getByRole('button', { name: /蒸汽不足/ })
+  await expect(row.getByText(/首次观测/)).toBeVisible()
+  await row.click()
+  const detail = page.getByRole('region', { name: '故障详情' })
+  await expect(detail.getByText('首次观测前已发生，具体时间未知')).toBeVisible()
+  await expect(detail.getByText('首次观测', { exact: true })).toBeVisible()
+  await expect(detail.getByText('自首次观测经过')).toBeVisible()
+  await expect(detail.getByText('持续', { exact: true })).toBeHidden()
+})
+
+test('私聊告警只允许绑定玩家修改，并以服务端确认的设置为准', async ({ page }) => {
+  await mockMonitor(page)
+  let binding = { bound: false, enabled: false }
+  let writes = 0
+  let releaseFailure!: () => void
+  const blockedResponse = new Promise<void>(resolve => { releaseFailure = resolve })
+  await page.route('**/api/v1/me/qq', route => route.fulfill({ json: binding }))
+  await page.route('**/api/v1/me/qq/challenges', route => route.fulfill({ json: { code: 'BINDME' }, status: 201 }))
+  await page.route('**/api/v1/me/qq/preferences', async route => {
+    expect(route.request().headers()['x-csrf-token']).toBe('fixture-token')
+    const { enabled } = route.request().postDataJSON()
+    writes++
+    if (writes === 1) {
+      expect(enabled).toBe(false)
+      await blockedResponse
+      binding.enabled = false
+      return route.fulfill({ json: { message: '未收到保存结果' }, status: 503 })
+    }
+    if (writes === 2) binding.enabled = enabled
+    else binding = { bound: false, enabled: false }
+    return route.fulfill({ json: binding })
+  })
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: '设置' }).click()
+  const preference = page.getByRole('checkbox', { name: '接收私聊告警' })
+  await expect(preference).toBeDisabled()
+  await expect(preference).not.toBeChecked()
+  expect(writes).toBe(0)
+  await page.getByRole('button', { name: '获取绑定码' }).click()
+  await expect(page.getByText('/绑定 BINDME')).toBeVisible()
+  binding = { bound: true, enabled: true }
+  await page.getByRole('button', { name: '刷新绑定状态' }).click()
+  await expect(preference).toBeEnabled()
+  await expect(preference).toBeChecked()
+
+  try {
+    await preference.click()
+    await expect(preference).toBeDisabled()
+    await expect(preference).toBeChecked()
+  } finally {
+    releaseFailure()
+  }
+  await expect(page.getByRole('alert')).toHaveText('未收到保存结果')
+  await expect(preference).toBeEnabled()
+  await expect(preference).not.toBeChecked()
+  await expect(page.getByText('通知偏好已保存')).toBeHidden()
+
+  await preference.click()
+  await expect(preference).toBeChecked()
+  await expect(page.getByText('通知偏好已保存')).toBeVisible()
+  await preference.click()
+  await expect(preference).toBeDisabled()
+  await expect(preference).not.toBeChecked()
+  await expect(page.getByRole('alert')).toHaveText('通知偏好未保存，请检查当前绑定状态。')
+  await expect(page.getByText('通知偏好已保存')).toBeHidden()
+})
+
 for (const width of [390, 1024, 1440]) {
   test(`${width}px 深浅界面无横向溢出，故障可打开`, async ({ page }) => {
     await mockMonitor(page)

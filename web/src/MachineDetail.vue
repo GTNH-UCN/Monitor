@@ -138,6 +138,7 @@ async function copy() {
       <p v-if="history?.coverage?.actualFrom != null" class="muted">已覆盖 {{ shortTime(history.coverage.actualFrom) }} 至 {{ shortTime(history.coverage.actualTo) }}</p>
       <p v-if="history?.gaps?.length" class="inline-warning">这一时段有{{ history.coverage?.gapsTruncated ? '至少' : '' }} {{ history.gaps.length }} 段观测缺口。</p>
       <p v-if="history?.coverage?.bucketsTruncated" class="inline-warning">历史数据按当前显示上限截取，请缩短时间范围。</p>
+      <p v-if="(history?.events?.length ?? 0) > 12 || history?.nextCursor" class="muted">显示最近 12 条状态记录。缩短时间范围可查看其他时段。</p>
       <ul v-if="history?.events?.length" class="history-list">
         <li v-for="(event, i) in history.events.slice(0, 12)" :key="i">
           <time>{{ shortTime(event.observedAt ?? event.at) }}</time>

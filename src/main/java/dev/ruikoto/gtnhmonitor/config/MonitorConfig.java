@@ -26,6 +26,8 @@ import dev.ruikoto.gtnhmonitor.qq.QqConfig;
 /** 配置文件中的相对路径以 MC 服务器目录为基准。QQ 密钥只从独立文件读取。 */
 public final class MonitorConfig {
 
+    public static final int MAX_DAILY_RETENTION_DAYS = 730;
+
     private static final Gson GSON = new GsonBuilder().setStrictness(Strictness.STRICT).create();
     private static final long CONFIG_BYTES_LIMIT = 64 * 1024;
     public final boolean webEnabled;
@@ -189,7 +191,8 @@ public final class MonitorConfig {
             throw new IOException("storage.dataDirectory 必须位于 MC 服务器目录外");
         }
         int detailedDays = integer(history, "eventRetentionDays", 30, 1, 365, "history.eventRetentionDays");
-        int totalDays = integer(history, "dailyRetentionDays", 180, 1, 730, "history.dailyRetentionDays");
+        int totalDays = integer(history, "dailyRetentionDays", 180, 1, MAX_DAILY_RETENTION_DAYS,
+            "history.dailyRetentionDays");
         if (totalDays < detailedDays) throw new IOException("每日汇总保留时间不能短于详细历史");
         return new MonitorConfig(
             bool(web, "enabled", true, "web.enabled"),

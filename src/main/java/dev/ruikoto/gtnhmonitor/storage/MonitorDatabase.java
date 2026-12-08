@@ -12,7 +12,9 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
@@ -23,6 +25,7 @@ import org.sqlite.ProgressHandler;
 import org.sqlite.SQLiteConfig;
 
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
+import dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 
 /** 监控数据库写入入口，由单一存储线程持有。 */
@@ -236,7 +239,14 @@ public final class MonitorDatabase implements AutoCloseable {
                     handler.accept(connection, incidentId, observation);
                 }
             } else {
-                for (long incidentId : closeIncidents(observation)) handler.accept(connection, incidentId, observation);
+                for (Map.Entry<Long, Kind> closed : closeIncidents(observation).entrySet()) {
+                    FaultObservation event = observation;
+                    if (event.change == FaultObservation.Change.RECOVERED && event.kind == null) {
+                        event = new FaultObservation(event.machineId, event.sequence, event.gameTick, event.observedAt,
+                            event.change, closed.getValue(), event.gtReason, event.baseline);
+                    }
+                    handler.accept(connection, closed.getKey(), event);
+                }
             }
         });
     }
@@ -297,19 +307,21 @@ public final class MonitorDatabase implements AutoCloseable {
         }
     }
 
-    private List<Long> closeIncidents(FaultObservation observation) throws SQLException {
-        boolean removed = observation.change == FaultObservation.Change.REMOVED;
-        String kindFilter = removed ? "" : " AND kind=?";
+    private Map<Long, Kind> closeIncidents(FaultObservation observation) throws SQLException {
+        boolean oneKind = observation.change != FaultObservation.Change.REMOVED && observation.kind != null;
+        String kindFilter = oneKind ? " AND kind=?" : "";
         try (PreparedStatement update = connection.prepareStatement(
             "UPDATE fault_incidents SET ended_at=max(started_at, ?), end_change=?"
-                + " WHERE machine_id=? AND ended_at IS NULL" + kindFilter + " RETURNING id")) {
+                + " WHERE machine_id=? AND ended_at IS NULL" + kindFilter + " RETURNING id,kind")) {
             update.setLong(1, observation.observedAt);
             update.setString(2, observation.change.name());
             update.setString(3, observation.machineId.toString());
-            if (!removed) update.setString(4, observation.kind.name());
-            List<Long> closed = new ArrayList<>();
+            if (oneKind) update.setString(4, observation.kind.name());
+            Map<Long, Kind> closed = new LinkedHashMap<>();
             try (ResultSet rows = update.executeQuery()) {
-                while (rows.next()) closed.add(rows.getLong(1));
+                while (rows.next()) {
+                    closed.put(rows.getLong(1), Kind.valueOf(rows.getString(2)));
+                }
             }
             return closed;
         }
@@ -351,29 +363,69 @@ public final class MonitorDatabase implements AutoCloseable {
     }
 
     static void transaction(Connection connection, SqlAction action) throws SQLException {
-        if (!connection.getAutoCommit()) {
+        transact(connection, () -> {
             action.run();
-            return;
-        }
-        connection.setAutoCommit(false);
+            return null;
+        });
+    }
+
+    /** 在单写连接上执行事务，已有外层事务时沿用其边界。 */
+    public static <T, E extends Exception> T transact(Connection connection, SqlTransaction<T, E> action)
+        throws SQLException, E {
+        if (!connection.getAutoCommit()) return action.run();
+        T result;
         try {
-            action.run();
+            connection.setAutoCommit(false);
+            result = action.run();
             connection.commit();
-        } catch (SQLException | RuntimeException ex) {
+        } catch (Exception | Error ex) {
+            restoreTransactionState(connection, ex);
+            throw ex;
+        }
+        try {
+            connection.setAutoCommit(true);
+        } catch (SQLException ex) {
+            closeFailedConnection(connection, ex);
+            throw ex;
+        }
+        return result;
+    }
+
+    private static void restoreTransactionState(Connection connection, Throwable failure) {
+        try {
             try {
                 connection.rollback();
             } catch (SQLException rollback) {
-                ex.addSuppressed(rollback);
-                throw ex;
+                failure.addSuppressed(rollback);
+                // SQLITE_FULL 等可自动撤销原生事务，但 JDBC 仍以为有事务。只有能开启空事务才恢复自动提交。
+                try (Statement probe = connection.createStatement()) {
+                    probe.execute("BEGIN");
+                }
             }
-            try {
-                connection.setAutoCommit(true);
-            } catch (SQLException cleanup) {
-                ex.addSuppressed(cleanup);
-            }
-            throw ex;
+            connection.setAutoCommit(true);
+        } catch (SQLException cleanup) {
+            failure.addSuppressed(cleanup);
+            closeFailedConnection(connection, failure);
         }
-        connection.setAutoCommit(true);
+    }
+
+    private static void closeFailedConnection(Connection connection, Throwable failure) {
+        try {
+            connection.close();
+        } catch (SQLException close) {
+            failure.addSuppressed(close);
+        }
+    }
+
+    /** 回滚或连接恢复失败后，写线程可识别失效的数据库连接。 */
+    public boolean isClosed() {
+        return ((SQLiteConnection) connection).isClosed();
+    }
+
+    @FunctionalInterface
+    public interface SqlTransaction<T, E extends Exception> {
+
+        T run() throws E;
     }
 
     interface SqlAction {

@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
+import dev.ruikoto.gtnhmonitor.config.MonitorConfig;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.model.RecipeSnapshot;
@@ -271,7 +272,7 @@ public final class MonitorHistory {
                 + " GROUP BY started_at ORDER BY started_at DESC LIMIT ?")) {
             sql.setLong(1, start);
             sql.setLong(2, end);
-            sql.setInt(3, MAX_ROWS);
+            sql.setInt(3, MonitorConfig.MAX_DAILY_RETENTION_DAYS + 1);
             try (ResultSet rows = sql.executeQuery()) {
                 while (rows.next()) days.add(new Day(rows));
             }

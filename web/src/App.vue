@@ -615,7 +615,7 @@ onBeforeUnmount(() => {
               @click="chooseFault(faultId(fault))">
               <span class="fault-symbol" aria-hidden="true">!</span>
               <span><strong>{{ faultName(fault) }}</strong><small>{{ fault.machineName ?? fault.name ?? machineMap.get(fault.machineId)?.name ?? '机器 ' + fault.machineId.slice(0, 8) }}</small></span>
-              <time>{{ shortTime(fault.startedAt) }}</time>
+              <time>{{ fault.baseline ? '首次观测 ' : '' }}{{ shortTime(fault.startedAt) }}</time>
             </button>
             <p v-if="hasLocalFaultFilter && activeFaultCursor" class="empty">筛选仅匹配已载入记录。</p>
             <button v-if="activeFaultCursor && faultList.length < 2500" class="load-more" @click="listFaults(tab === 'history', true)">加载更多</button>
@@ -628,8 +628,9 @@ onBeforeUnmount(() => {
               <dl class="fault-attributes">
                 <div><dt>机器</dt><dd>{{ selectedFault.machineName ?? selectedFault.name ?? machineMap.get(selectedFault.machineId)?.name ?? selectedFault.machineId }}</dd></div>
                 <div v-if="selectedFault.dimension != null"><dt>坐标</dt><dd>{{ dimensionName(selectedFault.dimension) }} · {{ selectedFault.x }}, {{ selectedFault.y }}, {{ selectedFault.z }}</dd></div>
-                <div><dt>发生时间</dt><dd>{{ shortTime(selectedFault.startedAt) }}</dd></div>
-                <div><dt>{{ !selectedFault.endedAt && lower(selectedFault.availability) !== 'loaded' ? '距首次观测' : '持续' }}</dt><dd>{{ duration((selectedFault.endedAt ?? now) - selectedFault.startedAt) }}</dd></div>
+                <div><dt>发生时间</dt><dd>{{ selectedFault.baseline ? '首次观测前已发生，具体时间未知' : shortTime(selectedFault.startedAt) }}</dd></div>
+                <div v-if="selectedFault.baseline"><dt>首次观测</dt><dd>{{ shortTime(selectedFault.startedAt) }}</dd></div>
+                <div><dt>{{ selectedFault.baseline || !selectedFault.endedAt && lower(selectedFault.availability) !== 'loaded' ? '自首次观测经过' : '持续' }}</dt><dd>{{ duration((selectedFault.endedAt ?? now) - selectedFault.startedAt) }}</dd></div>
                 <div><dt>状态</dt><dd>{{ selectedFault.endedAt ? (lower(selectedFault.endChange) === 'removed' ? '机器已移除' : '已恢复') : lower(selectedFault.availability) === 'unloaded' ? '等待重新观测' : '未恢复' }}</dd></div>
                 <div><dt>原始原因</dt><dd><code>{{ selectedFault.gtReason ?? '—' }}</code></dd></div>
                 <div><dt>确认</dt><dd>{{ shortTime(selectedFault.acknowledgedAt) }}</dd></div>

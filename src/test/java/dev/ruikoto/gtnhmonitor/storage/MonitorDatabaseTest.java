@@ -12,9 +12,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
+import java.util.EnumSet;
 import java.util.Properties;
 import java.util.UUID;
 
@@ -68,5 +70,49 @@ class MonitorDatabaseTest {
         }
         SQLException error = assertThrows(SQLException.class, () -> MonitorDatabase.open(file, 0));
         assertTrue(error.getMessage().contains("99"));
+    }
+
+    @Test
+    void startupProgressClosesEveryPersistedKindWithItsOwnCallback() throws Exception {
+        Path file = base.resolve("monitor.db");
+        UUID machine = UUID.randomUUID();
+        try (MonitorDatabase db = MonitorDatabase.open(file, 1000)) {
+            db.record(new FaultObservation(machine, 1, 50, 1100, STARTED, ELECTRIC_POWER_LOSS, "power_loss"));
+            db.record(new FaultObservation(machine, 2, 51, 1200, STARTED, STRUCTURE_INCOMPLETE, "structure_incomplete"));
+        }
+        try (MonitorDatabase db = MonitorDatabase.open(file, 2000)) {
+            EnumSet<FaultObservation.Kind> closed = EnumSet.noneOf(FaultObservation.Kind.class);
+            db.record(new FaultObservation(machine, 1, 1, 2100, RECOVERED, null, null), (c, id, event) -> {
+                assertTrue(id > 0);
+                closed.add(event.kind);
+            });
+            assertEquals(EnumSet.of(ELECTRIC_POWER_LOSS, STRUCTURE_INCOMPLETE), closed);
+            assertTrue(db.recentFaults(machine, 10).stream().allMatch(row -> row.endChange == RECOVERED));
+        }
+    }
+
+    @Test
+    void sqliteAutoRollbackOnFullKeepsTheNextTransactionAtomic() throws Exception {
+        try (Connection c = new JDBC().connect("jdbc:sqlite::memory:", new Properties());
+            Statement sql = c.createStatement()) {
+            sql.execute("CREATE TABLE writes(value BLOB)");
+            sql.execute("PRAGMA max_page_count=2");
+            SQLException full = assertThrows(SQLException.class, () -> MonitorDatabase.transaction(c, () -> {
+                sql.executeUpdate("INSERT INTO writes VALUES (1)");
+                sql.executeUpdate("INSERT INTO writes VALUES (zeroblob(32768))");
+            }));
+            assertTrue(full.getMessage().contains("SQLITE_FULL"));
+            assertTrue(c.getAutoCommit());
+            assertThrows(SQLException.class, () -> MonitorDatabase.transaction(c, () -> {
+                sql.executeUpdate("INSERT INTO writes VALUES (2)");
+                throw new SQLException("模拟 outbox 失败");
+            }));
+            MonitorDatabase.transaction(c, () -> sql.executeUpdate("INSERT INTO writes VALUES (3)"));
+            try (ResultSet rows = sql.executeQuery("SELECT sum(value),count(*) FROM writes")) {
+                assertTrue(rows.next());
+                assertEquals(3, rows.getInt(1));
+                assertEquals(1, rows.getInt(2));
+            }
+        }
     }
 }

@@ -34,7 +34,7 @@ public final class FaultObservation {
     public final boolean baseline;
 
     /**
-     * 创建一条故障观察。机器拆除适用于全部故障，其他变化必须指定故障类别。
+     * 创建一条故障观察。机器拆除及类别为空的加工恢复适用于全部当前故障。
      * sequence 为当前服务器运行批次中此机器的观察序号，从 1 开始。
      */
     public FaultObservation(UUID machineId, long sequence, long gameTick, long observedAt, Change change, Kind kind,
@@ -49,7 +49,7 @@ public final class FaultObservation {
         if (sequence < 1 || gameTick < 0 || observedAt < 0) {
             throw new IllegalArgumentException("无效的观察序号或时间");
         }
-        if (change != Change.REMOVED && kind == null) {
+        if (change == Change.STARTED && kind == null) {
             throw new IllegalArgumentException("故障变化缺少故障类别");
         }
         if (change == Change.STARTED && (gtReason == null || gtReason.isEmpty())) {
