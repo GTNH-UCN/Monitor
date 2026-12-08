@@ -418,8 +418,8 @@ public final class MonitorDatabase implements AutoCloseable {
     }
 
     /** 回滚或连接恢复失败后，写线程可识别失效的数据库连接。 */
-    public boolean isClosed() {
-        return ((SQLiteConnection) connection).isClosed();
+    public boolean isClosed() throws SQLException {
+        return connection.isClosed();
     }
 
     @FunctionalInterface

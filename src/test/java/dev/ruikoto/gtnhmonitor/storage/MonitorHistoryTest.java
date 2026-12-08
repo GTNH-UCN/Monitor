@@ -17,6 +17,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Collections;
@@ -255,10 +256,12 @@ class MonitorHistoryTest {
     void dailyChartIncludesRetainedDaysBeyondTheIncidentPageLimit() throws Exception {
         try (MonitorDatabase db = MonitorDatabase.open(base.resolve("monitor.db"), 0)) {
             db.execute(c -> {
-                try (Statement sql = c.createStatement()) {
-                    sql.executeUpdate("WITH RECURSIVE days(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM days WHERE n<249)"
+                try (PreparedStatement sql = c.prepareStatement(
+                    "WITH RECURSIVE days(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM days WHERE n<249)"
                         + " INSERT INTO daily_rollups(machine_id,started_at,fault_count)"
-                        + " SELECT 'test-machine',n*86400000,1 FROM days");
+                        + " SELECT ?,n*86400000,1 FROM days")) {
+                    sql.setString(1, machine.toString());
+                    sql.executeUpdate();
                 }
                 MonitorHistory.Statistics statistics = MonitorHistory.statistics(c, 0, 250 * 86400000L, 5);
                 assertEquals(250, statistics.days.size());

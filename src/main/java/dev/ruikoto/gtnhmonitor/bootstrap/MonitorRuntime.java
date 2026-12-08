@@ -481,18 +481,18 @@ final class MonitorRuntime implements AutoCloseable {
         MonitorConfig config = activeConfig;
         if (config == null) return;
         long now = System.currentTimeMillis();
-        if (database != null && database.isClosed()) {
-            database = null;
-            retryStorageAt = now;
-        }
-        if (database == null) {
-            if (now < retryStorageAt) return;
-            openStorage(config, now);
-        }
-        MonitorDatabase current = database;
-        if (current == null) return;
-        reconcileQq(config, now);
         try {
+            if (database != null && database.isClosed()) {
+                database = null;
+                retryStorageAt = now;
+            }
+            if (database == null) {
+                if (now < retryStorageAt) return;
+                openStorage(config, now);
+            }
+            MonitorDatabase current = database;
+            if (current == null) return;
+            reconcileQq(config, now);
             flush(current, config, now);
             storageError = null;
             if (now >= maintenanceAt) {
