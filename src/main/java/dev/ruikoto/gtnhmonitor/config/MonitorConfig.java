@@ -219,10 +219,14 @@ public final class MonitorConfig {
             URI uri = URI.create(text);
             if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getRawUserInfo() != null
                 || uri.getRawQuery() != null || uri.getRawFragment() != null
-                || (!uri.getRawPath().isEmpty() && !"/".equals(uri.getRawPath())) || uri.getPort() > 65535) {
+                || (!uri.getRawPath().isEmpty() && !"/".equals(uri.getRawPath()))
+                || uri.getPort() == 0 || uri.getPort() > 65535) {
                 throw new IllegalArgumentException("invalid origin");
             }
-            return URI.create(uri.getScheme() + "://" + uri.getRawAuthority());
+            // 浏览器的 Host 和 Origin 都会省略 HTTPS 默认端口。
+            int port = uri.getPort();
+            return URI.create("https://" + uri.getHost().toLowerCase(Locale.ROOT)
+                + (port > 0 && port != 443 ? ":" + port : ""));
         } catch (IllegalArgumentException ex) {
             throw new IOException("web.publicBaseUrl 必须是无路径的 HTTPS 站点地址");
         }

@@ -3,6 +3,7 @@ package dev.ruikoto.gtnhmonitor.qq;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -75,6 +76,18 @@ class QqApiClientTest {
         fixture.add(200, "{\"url\":\"wss://elsewhere.example/socket\",\"shards\":1,"
             + "\"session_start_limit\":{\"remaining\":8,\"reset_after\":1000}}");
         assertThrows(IOException.class, () -> fixture.client.gateway(START));
+    }
+
+    @Test
+    void respectsRetryAfterBeyondAMinuteAndInHttpDateForm() {
+        Fixture fixture = new Fixture();
+        fixture.add(200, "{\"access_token\":\"test_token\",\"expires_in\":7200}");
+        fixture.add(429, "{}").retryAfter = "180";
+        fixture.add(429, "{}").retryAfter = java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC).plusMinutes(3)
+            .format(java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME);
+        Target target = new Target(Target.Kind.GROUP, "group");
+        assertEquals(180_000, fixture.client.send(target, "测试", null, START).retryAfterMillis);
+        assertTrue(fixture.client.send(target, "测试", null, START).retryAfterMillis > 120_000);
     }
 
     private static final class Fixture {

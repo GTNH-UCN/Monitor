@@ -418,6 +418,14 @@ public final class QqStore {
             + " WHERE app=? AND state='SENDING'", app);
     }
 
+    /** 领取提交后调用方没有取得任务时，平台请求尚未开始，可以释放占位后重新领取。 */
+    static void releaseUnsentClaim(Connection connection, String app, long now) throws SQLException {
+        execute(connection, "UPDATE qq_cooldowns SET reservation=NULL WHERE app=? AND reservation IN"
+            + " (SELECT id FROM qq_delivery WHERE app=? AND state='SENDING')", app, app);
+        execute(connection, "UPDATE qq_delivery SET state='PENDING',attempts=max(0,attempts-1),attempted_at=NULL,"
+            + " next_at=?,platform_code='claim_interrupted' WHERE app=? AND state='SENDING'", now, app);
+    }
+
     static void maintain(Connection connection, String app, long now) throws SQLException {
         execute(connection, "DELETE FROM qq_dispatch WHERE attempted_at<=?", now - 60000);
         execute(connection, "DELETE FROM qq_receipts WHERE seen_at<?", now - 86400000L);
@@ -427,11 +435,12 @@ public final class QqStore {
         // 顺序保留最长冷却和最近的通知诊断，长期故障仍由主故障表掌握。
         long limit = now - 30L * 86400000;
         execute(connection, "DELETE FROM qq_delivery WHERE batch IN"
-            + " (SELECT id FROM qq_batches WHERE phase='DONE' AND expires<?) AND state<>'SENDING'"
+            + " (SELECT id FROM qq_batches WHERE phase='DONE' AND expires<?)"
+            + " AND state NOT IN ('PENDING','STANDBY','SENDING') AND expires<?"
             + " AND NOT (app=? AND state='SENT' AND operation='FAULT' AND EXISTS"
             + " (SELECT 1 FROM qq_delivery_faults df JOIN qq_faults f ON f.app=qq_delivery.app"
             + " AND f.incident_id=df.incident_id WHERE df.delivery=qq_delivery.id AND df.state='INCLUDED'"
-            + " AND f.removed=0 AND f.recovered IS NULL))", limit, app);
+            + " AND f.removed=0 AND (f.recovered IS NULL OR f.recovered>?)))", limit, limit, app, now - 7_200_000L);
         execute(connection, "DELETE FROM qq_faults WHERE batch IN (SELECT id FROM qq_batches"
             + " WHERE phase='DONE' AND expires<?) AND NOT EXISTS(SELECT 1 FROM qq_delivery d WHERE d.batch=qq_faults.batch)",
             limit);
@@ -597,7 +606,7 @@ public final class QqStore {
         }
         if (result.state == SendResult.State.RETRY && failures < 4 && now < work.expires) {
             long delay = Math.max(result.retryAfterMillis, 1000L << failures);
-            if (now + delay >= work.expires) {
+            if (delay >= work.expires - now) {
                 setState(connection, work.id, "EXPIRED", "queue_expired", null, result.traceId);
             } else {
                 execute(connection, "UPDATE qq_delivery SET state='PENDING',next_at=?,platform_code=?,trace_id=?"

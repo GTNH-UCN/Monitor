@@ -69,14 +69,14 @@ public final class BackendLoadFixture {
             try {
                 output("READY " + port);
                 String line;
-                while ((line = commands.readLine()) != null && !"QUIT".equals(line)) fixture.command(line);
+                while ((line = commands.readLine()) != null && !"QUIT".equals(line)) fixture.command(line, port);
             } finally {
                 fixture.stopSampling();
             }
         }
     }
 
-    private void command(String line) throws Exception {
+    private void command(String line, int port) throws Exception {
         String[] args = line.split(" ");
         switch (args[0]) {
             case "BASELINE":
@@ -89,7 +89,7 @@ public final class BackendLoadFixture {
                 output(accepted ? "CONFIRMED" : "ERROR challenge rejected");
                 break;
             case "SEED":
-                seed();
+                seed(port);
                 output("SEEDED");
                 break;
             case "START":
@@ -112,7 +112,7 @@ public final class BackendLoadFixture {
         }
     }
 
-    private void seed() throws Exception {
+    private void seed(int port) throws Exception {
         for (int index = 0; index < RECIPES; index++) {
             List<Resource> inputs = new ArrayList<>();
             for (int i = 0; i < 6; i++) {
@@ -136,9 +136,14 @@ public final class BackendLoadFixture {
             }
         }
         runtime.start();
+        String listener = "HTTP 监听 /127.0.0.1:" + port + "，";
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-        while (!runtime.storageReady() && System.nanoTime() < deadline) Thread.sleep(50);
-        if (!runtime.storageReady()) throw new IllegalStateException("监控服务启动失败：" + runtime.status());
+        while ((!runtime.storageReady() || !runtime.status().startsWith(listener)) && System.nanoTime() < deadline) {
+            Thread.sleep(50);
+        }
+        if (!runtime.storageReady() || !runtime.status().startsWith(listener)) {
+            throw new IllegalStateException("本地压测实例未能打开指定监听器：" + runtime.status());
+        }
         if (displayPack && runtime.assets() == null) throw new IllegalStateException("指定的显示资源包未加载");
         for (int i = 0; i < 12; i++) {
             MachineSnapshot machine = snapshot(i, System.currentTimeMillis(), frame);

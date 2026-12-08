@@ -252,7 +252,7 @@ def mib(byte_count):
     return round(byte_count / (1024 * 1024), 2)
 
 
-def sqlite_measurement(data_dir):
+def sqlite_measurement(data_dir, start_epoch_ms, end_epoch_ms):
     report = {
         "sqlite_main_and_wal_mib": mib(sum(
             path.stat().st_size for path in (data_dir / "monitor.db", data_dir / "monitor.db-wal") if path.is_file()
@@ -262,6 +262,10 @@ def sqlite_measurement(data_dir):
     with closing(sqlite3.connect(uri, uri=True)) as db:
         rows = db.execute("SELECT count(*) FROM metric_buckets").fetchone()[0]
         report["metric_rows"] = rows
+        report["observation_queue_gaps"] = db.execute(
+            "SELECT count(*) FROM data_gaps WHERE reason='observation_queue' AND from_at<? AND to_at>?",
+            (end_epoch_ms, start_epoch_ms),
+        ).fetchone()[0]
         if not db.execute("SELECT sqlite_compileoption_used('ENABLE_DBSTAT_VTAB')").fetchone()[0]:
             return report
         bytes_used = db.execute(
@@ -281,14 +285,15 @@ def run(args):
         scratch = Path(work)
         classes = scratch / "classes"
         subprocess.run(
-            [str(args.javac), "--release", "8", "-Xlint:-options", "-encoding", "UTF-8", "-cp", classpath,
+            [str(args.javac.resolve()), "--release", "8", "-Xlint:-options", "-encoding", "UTF-8", "-cp", classpath,
              "-d", str(classes), str(Path(__file__).with_name("BackendLoadFixture.java"))],
             cwd=ROOT, check=True,
         )
         recording = scratch / "backend.jfr"
         jvm_profile = f"-XX:StartFlightRecording=filename={recording},settings=profile,dumponexit=true"
         fixture = Fixture(
-            [str(args.java), "-Xms128m", "-Xmx384m", "-XX:ActiveProcessorCount=4", "--enable-native-access=ALL-UNNAMED"]
+            [str(args.java.resolve()), "-Xms128m", "-Xmx384m", "-XX:ActiveProcessorCount=4",
+             "--enable-native-access=ALL-UNNAMED"]
             + ([jvm_profile] if args.jfr else [])
             + ["-Dfile.encoding=UTF-8", "-cp", str(classes) + os.pathsep + classpath,
              "dev.ruikoto.gtnhmonitor.bootstrap.BackendLoadFixture", str(scratch)]
@@ -335,7 +340,7 @@ def run(args):
             extra_heap = max(0, retained["heap_bytes"] - idle_first["heap_bytes"])
             report = {
                 "artifact": str(artifact),
-                "java": subprocess.check_output([str(args.java), "--version"], text=True).splitlines()[0],
+                "java": subprocess.check_output([str(args.java.resolve()), "--version"], text=True).splitlines()[0],
                 "machines": MACHINE_COUNT, "authenticated_clients": CLIENTS,
                 "heap_limit_mib": 384, "visible_cpus": 4,
                 "warmup_seconds": args.warmup, "duration_seconds": args.seconds,
@@ -354,13 +359,14 @@ def run(args):
                 "measured_observations": final["observations"] - first["observations"],
                 "dropped_machines": retained["dropped_machines"], "dropped_faults": retained["dropped_faults"],
             }
-            report.update(sqlite_measurement(scratch / "game-monitor-data"))
+            report.update(sqlite_measurement(scratch / "game-monitor-data", start_epoch_ms, end_epoch_ms))
             report["passed"] = (
                 not collector.errors and collector.polls >= CLIENTS and bool(collector.freshness)
                 and report["freshness_p95_ms"] <= 3000 and extra_heap <= MAX_MIB * 1024 * 1024
                 and report["measured_observations"] >= MACHINE_COUNT * (args.seconds - 2)
                 and persisted == MACHINE_COUNT and retained["machines"] == MACHINE_COUNT
                 and retained["storage_ready"] and not retained["dropped_machines"] and not retained["dropped_faults"]
+                and report["observation_queue_gaps"] == 0
                 and (not args.display_pack or collector.icons > 0)
             )
             return report

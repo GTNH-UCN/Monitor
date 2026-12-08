@@ -189,6 +189,12 @@ public final class MachineTracker implements AutoCloseable {
         }
     }
 
+    void multiProgress(IGregTechTileEntity tile) {
+        if (!(tile instanceof BaseMetaTileEntity)) return;
+        Tracked tracked = byTile.get(tile);
+        if (tracked != null && !tracked.active.isEmpty()) recover(tracked);
+    }
+
     void basicEnergy(MTEBasicMachine machine, boolean success) {
         if (!(machine.getBaseMetaTileEntity() instanceof BaseMetaTileEntity)) return;
         BaseMetaTileEntity tile = (BaseMetaTileEntity) machine.getBaseMetaTileEntity();
@@ -373,8 +379,8 @@ public final class MachineTracker implements AutoCloseable {
         else if (multi != null) energy = (long) multi.mEUt;
         if (observeRecovery && multi != null && max > 0 && progress > 0 && progress != tracked.lastProgress
             && tile.isActive() && tracked.lastFaultTick != tick && !tracked.active.isEmpty()) {
-            // 看到加工推进即可确认先前的停机条件已经解除。
-            for (Kind kind : EnumSet.copyOf(tracked.active)) changeFault(tracked, Change.RECOVERED, kind, null, false);
+            // 自定义 runMachine 没有经过通用推进钩子时，实际进度仍可提供恢复证据。
+            recover(tracked);
         }
         tracked.lastProgress = progress;
         boolean processing = basic || multi != null;
@@ -400,6 +406,10 @@ public final class MachineTracker implements AutoCloseable {
             multi == null ? (basic ? 1 : 0) : multi.lastParallel, tracked.runSequence,
             running ? tracked.recipe : null, max > 0 ? tracked.pendingOutputs : Collections.emptyList());
         snapshots.accept(tracked.snapshot);
+    }
+
+    private void recover(Tracked tracked) {
+        for (Kind kind : EnumSet.copyOf(tracked.active)) changeFault(tracked, Change.RECOVERED, kind, null, false);
     }
 
     private void changeFault(Tracked tracked, Change change, Kind kind, String reason, boolean baseline) {
@@ -468,7 +478,7 @@ public final class MachineTracker implements AutoCloseable {
         if (machine instanceof MTEMultiBlockBase) {
             try {
                 boolean standard = machine.getClass().getMethod("checkProcessing").getDeclaringClass()
-                    == MTEMultiBlockBase.class;
+                    == MTEMultiBlockBase.class && ((MultiBlockRecipeAccess) machine).gtnhmonitor$usesProcessingLogic();
                 return standard ? "standard_when_committed" : "custom_partial";
             } catch (NoSuchMethodException ex) {
                 throw new IllegalStateException("GT 多方块配方方法不匹配", ex);

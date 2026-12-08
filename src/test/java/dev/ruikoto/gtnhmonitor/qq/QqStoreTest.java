@@ -149,6 +149,43 @@ class QqStoreTest {
     }
 
     @Test
+    void maintenanceRetainsFreshRecoveryForALongRunningFault() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            record(c, config, 1, MACHINE, START, STARTED);
+            QqStore.Work original = claim(c, config, Collections.emptySet(), START + 10000);
+            assertNotNull(original);
+            QqStore.finish(c, config.appId, original, state(SendResult.State.SENT), START + 10001);
+            long recovered = START + 31L * 86_400_000;
+            record(c, config, 1, MACHINE, recovered, RECOVERED);
+            QqStore.maintain(c, config.appId, recovered);
+            QqStore.prepare(c, config, Collections.emptySet(), recovered);
+            QqStore.maintain(c, config.appId, recovered + 1);
+            QqStore.Work recovery = QqStore.claim(c, config, Collections.emptySet(), UNMUTED, recovered + 1);
+            assertNotNull(recovery);
+            assertEquals("RECOVERY", recovery.operation);
+            assertEquals(original.target.openId, recovery.target.openId);
+        }
+    }
+
+    @Test
+    void aCommittedClaimWithoutAnySendCanBeSafelyReclaimed() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            record(c, config, 1, MACHINE, START, STARTED);
+            QqStore.Work unreturned = claim(c, config, Collections.emptySet(), START + 10000);
+            assertNotNull(unreturned);
+            QqStore.releaseUnsentClaim(c, config.appId, START + 10001);
+            QqStore.Work next = claim(c, config, Collections.emptySet(), START + 10001);
+            assertNotNull(next);
+            assertEquals(unreturned.id, next.id);
+            assertEquals(unreturned.attempts, next.attempts);
+        }
+    }
+
+    @Test
     void disablingWithoutCredentialsPreventsOldNotificationsWhenEnabledAgain() throws Exception {
         QqConfig config = config(QqConfig.Route.GROUP_ONLY);
         try (Connection c = database()) {

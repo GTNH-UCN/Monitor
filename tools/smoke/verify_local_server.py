@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import time
 import uuid
+import zipfile
 
 from fml_client import HOST, USERNAME, probe_without_monitor
 
@@ -28,9 +29,12 @@ RUNTIME = LOCAL / "tools/jdk-26.0.2.1+1-jre/bin/java"
 BOOTSTRAP = "lwjgl3ify-forgePatches.jar"
 COORDINATES = (0, 64, 0)
 RECIPE_COORDINATES = (1, 64, 0)
+STEAM_COORDINATES = (2, 64, 0)
 MACERATOR_LV = 301
 END_STONE = 121
 GT_NBT_VERSION = 509054277
+STEAM_MACERATOR = 31041
+STEAM_FIXTURE_JAR = "gtmon-smoke-steam-fixture.jar"
 
 
 def check(condition: bool, message: str) -> None:
@@ -99,11 +103,12 @@ def stage_file(target: Path, original: Path):
 
 
 class LocalServer:
-    def __init__(self, java: Path, fixture: Path, log: Path, heap: str):
+    def __init__(self, java: Path, fixture: Path, log: Path, heap: str, *, steam_fixture: bool = False):
         self.java = java
         self.fixture = fixture
         self.log = log
         self.heap = heap
+        self.steam_fixture = steam_fixture
         self.output = None
         self.process = None
 
@@ -118,6 +123,7 @@ class LocalServer:
                     "-XX:ActiveProcessorCount=4",
                     "-Dfml.readTimeout=180",
                     "-Duser.language=en",
+                    *(["-Dgtnhmonitor.smoke.steam=true"] if self.steam_fixture else []),
                     "@java9args.txt",
                     "-jar",
                     BOOTSTRAP,
@@ -268,7 +274,66 @@ def recorded_recipe(database: Path) -> sqlite3.Row | None:
     return rows[0] if rows else None
 
 
-def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runtime: bool) -> None:
+def build_steam_fixture(fixture: Path, javac: Path, output: Path) -> Path:
+    sources = Path(__file__).resolve().with_name("SteamFixtureMod.java")
+    classes = output / "steam-classes"
+    classes.mkdir()
+    libraries = [
+        ROOT / "build/rfg/srg_merged_minecraft.jar",
+        ROOT / "build/rfg/recompiled_minecraft-1.7.10.jar",
+        fixture / "mods/gregtech-5.09.54.277.jar",
+        fixture / "mods/appliedenergistics2-rv3-beta-1104-GTNH.jar",
+        fixture / "mods/structurelib-1.4.47.jar",
+        fixture / "mods/gtnhlib-0.11.58.jar",
+        fixture / "mods/modularui-1.3.4.jar",
+        fixture / "mods/modularui2-2.3.97-1.7.10.jar",
+    ]
+    check(javac.is_file() and all(path.is_file() for path in libraries),
+          "蒸汽探针需要本机 JDK javac 和 Gradle 生成的 RFG 依赖")
+    subprocess.run(
+        [str(javac), "--release", "8", "-Xlint:-options", "-encoding", "UTF-8",
+         "-cp", ":".join(map(str, libraries)), "-d", str(classes), str(sources)],
+        check=True,
+    )
+    jar = output / STEAM_FIXTURE_JAR
+    with zipfile.ZipFile(jar, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for entry in classes.rglob("*.class"):
+            archive.write(entry, entry.relative_to(classes).as_posix())
+    return jar
+
+
+def verify_steam(server: LocalServer, database: Path) -> None:
+    position = " ".join(map(str, STEAM_COORDINATES))
+    server.command(f"setblock {position} gregtech:gt.blockmachines 0 replace {{mID:{STEAM_MACERATOR}s,mWorks:0b}}")
+    server.wait_for(
+        "空蒸汽供应触发 GT 自身 POWER_LOSS",
+        lambda: "GTMon Steam Fixture: GT running tick recorded POWER_LOSS" in server.tail(),
+        seconds=45,
+    )
+    records = server.wait_for(
+        "Monitor 记录蒸汽供能故障",
+        lambda: sql_rows(
+            database,
+            "SELECT m.energy_kind,f.kind,f.gt_reason,f.baseline FROM machines m JOIN fault_incidents f USING(machine_id)"
+            " WHERE m.dimension=0 AND m.x=? AND m.y=? AND m.z=? AND m.meta_id=? AND f.kind='STEAM_SUPPLY_LOSS'",
+            (*STEAM_COORDINATES, STEAM_MACERATOR),
+        ),
+        seconds=35,
+    )
+    electricity = sql_rows(
+        database,
+        "SELECT f.id FROM machines m JOIN fault_incidents f USING(machine_id)"
+        " WHERE m.dimension=0 AND m.x=? AND m.y=? AND m.z=? AND m.meta_id=? AND f.kind='ELECTRIC_POWER_LOSS'",
+        (*STEAM_COORDINATES, STEAM_MACERATOR),
+    )
+    check(len(records) == 1 and records[0]["energy_kind"] == "STEAM" and records[0]["baseline"] == 0
+          and records[0]["gt_reason"] == "power_loss"
+          and not electricity, "GT 蒸汽不足发生误分类或重复告警")
+    print("空蒸汽供应触发真实 GT POWER_LOSS，监控记录蒸汽不足，无电力不足误报", flush=True)
+
+
+def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runtime: bool,
+        steam_javac: Path | None) -> None:
     check(fixture == FIXTURE and fixture == FIXTURE.resolve(), "只允许操作已明确授权的 .local/gtnh-test-server")
     check(all((fixture / name).resolve() == fixture / name for name in ("mods", "config")),
           "隔离实例的 MOD 和配置目录必须在实例内")
@@ -298,6 +363,12 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
         cleanup.enter_context(stage_file(properties, output / "original-server.properties"))
         cleanup.enter_context(stage_file(config, output / "original-gtnhmonitor.json"))
         cleanup.enter_context(stage_file(jar_destination, output / "original-monitor.jar"))
+        fixture_destination = fixture / "mods" / STEAM_FIXTURE_JAR
+        check(not fixture_destination.exists(), "隔离实例已有测试蒸汽探针 JAR，需先确认归属")
+        if steam_javac is not None:
+            steam_jar = build_steam_fixture(fixture, steam_javac, output)
+            cleanup.enter_context(stage_file(fixture_destination, output / "original-smoke-steam.jar"))
+            shutil.copyfile(steam_jar, fixture_destination)
         original = read_properties(properties)
         original.update({
             "server-ip": HOST,
@@ -328,7 +399,7 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
         }, indent=2) + "\n", encoding="utf-8")
         shutil.copyfile(jar, jar_destination)
         print(f"隔离实例和日志：{output}", flush=True)
-        with LocalServer(java, fixture, output / "start.log", heap) as first:
+        with LocalServer(java, fixture, output / "start.log", heap, steam_fixture=steam_javac is not None) as first:
             first.ready(timeout)
             verify_http(web_port)
             # 先把生成式状态设置到已加载的主世界出生点，再在该出生点完成 FML 握手。
@@ -377,6 +448,8 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                 f"GT 提交的末地石配方不完整或材料不匹配：{recipe}",
             )
             print("已供电 LV 研磨机实际启动末地石加工，历史保存准确输入与粉末产物", flush=True)
+            if steam_javac is not None:
+                verify_steam(first, database)
 
         with LocalServer(java, fixture, output / "restart.log", heap) as second:
             second.ready(timeout)
@@ -426,9 +499,14 @@ def main() -> None:
     parser.add_argument("--jar", type=Path, default=ROOT / "build/libs/gtnhmonitor-0.1.0-dev.jar")
     parser.add_argument("--heap", default="4G", help="Java 测试实例堆，默认 4G")
     parser.add_argument("--startup-timeout", type=int, default=240)
-    parser.add_argument("--runtime-only", action="store_true", help="仅验证启动、HTTP 和 FML 握手")
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--runtime-only", action="store_true", help="仅验证启动、HTTP 和 FML 握手")
+    scenarios.add_argument("--steam", action="store_true", help="另验证 GT 蒸汽控制器真实缺汽分支")
+    parser.add_argument("--javac", type=Path, default=Path(shutil.which("javac") or Path.home() / "tools/jdk25/bin/javac"),
+                        help="Steam 探针使用的 JDK javac")
     args = parser.parse_args()
-    run(FIXTURE.resolve(), args.java.resolve(), args.jar.resolve(), args.heap, args.startup_timeout, args.runtime_only)
+    run(FIXTURE.resolve(), args.java.resolve(), args.jar.resolve(), args.heap, args.startup_timeout, args.runtime_only,
+        args.javac.resolve() if args.steam else None)
     print("隔离实例原配置与 MOD JAR 已恢复。网页完整登录仍需真实正版玩家确认。", flush=True)
 
 

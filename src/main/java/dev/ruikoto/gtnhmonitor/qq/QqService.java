@@ -82,7 +82,9 @@ public final class QqService implements AutoCloseable {
     private final ArrayBlockingQueue<Command<?>> commands = new ArrayBlockingQueue<>(64);
     private final ArrayDeque<Reply> replies = new ArrayDeque<>();
     private final AtomicLong droppedFaults = new AtomicLong();
+    private final AtomicLong configRequests = new AtomicLong();
     private volatile QqConfig config = QqConfig.disabled();
+    private volatile boolean faultSendingEnabled;
     private volatile Health health = new Health(false, false, 0, 0, 0, "QQ 已停用");
     private volatile boolean closing;
     private QqTransport transport;
@@ -93,6 +95,7 @@ public final class QqService implements AutoCloseable {
     private long nextStatus;
     private long pending;
     private long unknown;
+    private boolean claimInterrupted;
 
     public QqService(Storage storage, Supplier<Set<UUID>> onlinePlayers) {
         this(storage, onlinePlayers, (connection, machine, kind, now) -> false);
@@ -121,6 +124,8 @@ public final class QqService implements AutoCloseable {
     /** 加载账号与投递策略。账号替换后，旧账号的待发任务不会迁移。 */
     public CompletableFuture<Void> configure(QqConfig candidate) {
         Objects.requireNonNull(candidate);
+        long revision = configRequests.incrementAndGet();
+        if (!candidate.notificationsEnabled() || !config.sameCredentials(candidate)) faultSendingEnabled = false;
         return submit(() -> {
             QqConfig previous = config;
             boolean credentialsChanged = !previous.sameCredentials(candidate);
@@ -128,6 +133,9 @@ public final class QqService implements AutoCloseable {
             storage.execute(connection -> {
                 QqStore.inTransaction(connection, tx -> {
                     QqStore.initialize(tx);
+                    if (claimInterrupted && previous.appId != null) {
+                        QqStore.releaseUnsentClaim(tx, previous.appId, time.getAsLong());
+                    }
                     if ((previous.notificationsEnabled() && !candidate.notificationsEnabled())
                         || !Objects.equals(previous.appId, candidate.appId)) {
                         if (previous.appId != null) QqStore.recoverInterrupted(tx, previous.appId);
@@ -144,6 +152,7 @@ public final class QqService implements AutoCloseable {
                 config = candidate;
                 return null;
             });
+            claimInterrupted = false;
             if (credentialsChanged || (candidate.enabled && (gateway == null || gateway.failedPermanently()))) {
                 closeGateway();
                 replies.clear();
@@ -154,6 +163,7 @@ public final class QqService implements AutoCloseable {
             }
             pending = 0;
             nextStatus = 0;
+            if (revision == configRequests.get()) faultSendingEnabled = candidate.notificationsEnabled();
             publish(null);
             return null;
         });
@@ -161,7 +171,7 @@ public final class QqService implements AutoCloseable {
 
     /** 使用现有故障写入事务同步登记通知。此方法不会等待网络或 QQ 线程。 */
     public void recordFault(Connection connection, QqFault fault) throws SQLException {
-        if (closing) return;
+        if (closing || !faultSendingEnabled) return;
         if (!QqStore.recordFault(connection, config, fault, time.getAsLong())) droppedFaults.incrementAndGet();
     }
 
@@ -315,7 +325,7 @@ public final class QqService implements AutoCloseable {
                 nextMaintenance = now + MAINTENANCE_INTERVAL_MS;
             }
             boolean replied = sendReply(now);
-            if (!replied && config.notificationsEnabled() && !closing) dispatchFault(now);
+            if (!replied && faultSendingEnabled && !closing) dispatchFault(now);
             if (now >= nextStatus) {
                 pending = storage.execute(c -> QqStore.pendingCount(c, config.appId));
                 nextStatus = now + 2000;
@@ -343,13 +353,23 @@ public final class QqService implements AutoCloseable {
 
     private void dispatchFault(long now) throws Exception {
         Set<UUID> snapshot = Collections.unmodifiableSet(new HashSet<>(onlinePlayers.get()));
-        QqStore.Work work = write(c -> {
-            QqStore.prepare(c, config, snapshot, now);
-            return QqStore.claim(c, config, snapshot, mute, now);
-        });
+        boolean recoverClaim = claimInterrupted;
+        QqStore.Work work;
+        try {
+            work = write(c -> {
+                if (recoverClaim) QqStore.releaseUnsentClaim(c, config.appId, now);
+                QqStore.prepare(c, config, snapshot, now);
+                return QqStore.claim(c, config, snapshot, mute, now);
+            });
+        } catch (Exception ex) {
+            // 写线程可能已经提交领取。还没有 Work，就绝不会发出这次网络请求。
+            claimInterrupted = true;
+            throw ex;
+        }
+        claimInterrupted = false;
         if (work == null) return;
         resultWork = work;
-        if (closing) {
+        if (closing || !faultSendingEnabled) {
             sendResult = new SendResult(SendResult.State.RETRY, null, "stopping", null, 1000);
         } else {
             // 一旦领取并开始发送，无法确认请求结果时按送达未知记录。

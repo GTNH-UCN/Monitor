@@ -7,6 +7,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import gregtech.api.interfaces.metatileentity.IMetaTileEntity;
+import gregtech.api.interfaces.tileentity.IGregTechTileEntity;
 import gregtech.api.logic.ProcessingLogic;
 import gregtech.api.metatileentity.BaseMetaTileEntity;
 import gregtech.api.metatileentity.implementations.MTEBasicMachine;
@@ -44,6 +45,10 @@ public final class GregTechObservations {
 
     public static void onSteamUsage(MTEMultiBlockBase machine, int amount) {
         dispatch(tracker -> tracker.steamUsage(machine, amount));
+    }
+
+    public static void onMultiProgress(IGregTechTileEntity tile) {
+        dispatch(tracker -> tracker.multiProgress(tile));
     }
 
     public static void onShutdown(MTEMultiBlockBase machine, ShutDownReason reason) {

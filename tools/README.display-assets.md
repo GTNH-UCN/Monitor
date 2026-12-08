@@ -2,6 +2,8 @@
 
 准备 GTNH 2.9.2 的中文 Oracle v1 导出和同一次导出的渲染图标目录。该目录包含 `icon-map.json`、`fluid-icon-map.json` 和 PNG。生成器需要 Python 3.10+ 和 Pillow 12.2.0。
 
+在独立 Python 环境中执行 `python3 -m pip install -r tools/requirements-display.txt` 安装指定依赖。生成器和测试使用同一个环境。
+
 ~~~bash
 python3 tools/build_display_assets.py \
   --oracle /path/to/gtnh-oracle.json \

@@ -39,6 +39,7 @@ class MonitorConfigTest {
             "{\"storage\":{\"dataDirectory\":\"../alias/world\"}}",
             "{\"web\":{\"bindAddress\":\"0.0.0.0\"}}",
             "{\"web\":{\"port\":18080.5}}",
+            "{\"web\":{\"publicBaseUrl\":\"https://monitor.example:0\"}}",
             "{\"web\":{\"enabled\":\"true\"}}",
             "{\"web\":{\"porrt\":18080}}",
             "{\"web\":{\"port\":18080,}}" };
@@ -46,5 +47,14 @@ class MonitorConfigTest {
             Files.write(config, json.getBytes(StandardCharsets.UTF_8));
             assertThrows(IOException.class, () -> MonitorConfig.load(config, server), json);
         }
+    }
+
+    @Test
+    void normalizesTheBrowserHttpsOriginWithoutTheDefaultPort() throws IOException {
+        Path server = Files.createDirectory(base.resolve("server"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"publicBaseUrl\":\"https://MONITOR.example:443/\"}}"
+            .getBytes(StandardCharsets.UTF_8));
+        assertEquals("https://monitor.example", MonitorConfig.load(config, server).publicOrigin.toString());
     }
 }

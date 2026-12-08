@@ -11,20 +11,39 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 
 import dev.ruikoto.gtnhmonitor.gt.GregTechObservations;
+import dev.ruikoto.gtnhmonitor.gt.MultiBlockRecipeAccess;
+import gregtech.api.interfaces.tileentity.IGregTechTileEntity;
 import gregtech.api.logic.ProcessingLogic;
 import gregtech.api.metatileentity.implementations.MTEMultiBlockBase;
 import gregtech.api.util.shutdown.ShutDownReason;
 
 @Mixin(value = MTEMultiBlockBase.class, remap = false)
-public abstract class MultiBlockShutdownMixin {
+public abstract class MultiBlockShutdownMixin implements MultiBlockRecipeAccess {
 
     @Shadow @Final
     protected ProcessingLogic processingLogic;
+
+    @Override
+    public boolean gtnhmonitor$usesProcessingLogic() {
+        return processingLogic != null;
+    }
 
     @WrapMethod(method = "checkRecipe()Z", require = 1, allow = 1)
     private boolean gtnhmonitor$trackRecipeCommit(Operation<Boolean> original) {
         return GregTechObservations.observeMultiCommit(
             (MTEMultiBlockBase) (Object) this, processingLogic, original::call);
+    }
+
+    @Inject(
+        method = "runMachine",
+        at = @At(
+            value = "INVOKE",
+            target = "Lgregtech/api/metatileentity/implementations/MTEMultiBlockBase;incrementProgressTime()V",
+            shift = At.Shift.AFTER),
+        require = 1,
+        allow = 1)
+    private void gtnhmonitor$observeProgress(IGregTechTileEntity tile, long tick, CallbackInfo callback) {
+        GregTechObservations.onMultiProgress(tile);
     }
 
     @Inject(

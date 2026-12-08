@@ -307,8 +307,16 @@ final class QqApiClient implements QqTransport {
     }
 
     private static long retryAfter(String value) {
-        if (value == null || !value.matches("[0-9]{1,8}")) return 5000;
-        return Math.min(60000, Math.max(1000, Long.parseLong(value) * 1000));
+        if (value == null || value.length() > 80) return 5000;
+        String header = value.trim();
+        if (header.matches("[0-9]{1,16}")) return Math.max(1000, Long.parseLong(header) * 1000);
+        try {
+            long deadline = java.time.ZonedDateTime.parse(header, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+                .toInstant().toEpochMilli();
+            return Math.max(1000, deadline - System.currentTimeMillis());
+        } catch (java.time.DateTimeException | ArithmeticException ex) {
+            return 5000;
+        }
     }
 
     private static SendResult result(SendResult.State state, String id, String code, String traceId, long retryMillis) {
