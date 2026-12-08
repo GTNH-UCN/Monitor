@@ -133,7 +133,7 @@ const selectedFault = computed(() => {
   const active = faultList.value.find(fault => faultId(fault) === selectedFaultId.value)
   if (!active) return undefined
   return faultDetail.value && faultId(faultDetail.value) === selectedFaultId.value
-    ? { ...active, deliveries: faultDetail.value.deliveries, notification: faultDetail.value.notification }
+    ? faultDetail.value
     : active
 })
 const faultKinds = computed(() => [...new Set([faultKind.value,

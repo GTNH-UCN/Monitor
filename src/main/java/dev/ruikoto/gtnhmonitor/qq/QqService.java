@@ -225,6 +225,9 @@ public final class QqService implements AutoCloseable {
         return health;
     }
 
+    /** 存储维护保留此账号的恢复关联，直至后台应用新的账号。 */
+    public String appliedAccount() { return config.appId; }
+
     /** 返回绑定状态，不暴露完整 OpenID。 */
     public CompletableFuture<QqStore.Binding> binding(UUID player) {
         return submit(() -> storage.execute(c -> QqStore.binding(c, config.appId, player)));

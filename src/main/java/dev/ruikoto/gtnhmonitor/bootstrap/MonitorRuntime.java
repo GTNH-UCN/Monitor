@@ -503,7 +503,7 @@ final class MonitorRuntime implements AutoCloseable {
             if (now >= maintenanceAt) {
                 maintenanceAt = now + TimeUnit.MINUTES.toMillis(10);
                 current.execute(connection -> MonitorDatabase.transact(connection, () -> {
-                    QqStore.maintain(connection, config.qq.appId, now);
+                    QqStore.maintain(connection, qq.appliedAccount(), config.qq.appId, now);
                     return null;
                 }));
                 storageUsage = current.maintenance(now, config.historyDays, config.dailyDays,

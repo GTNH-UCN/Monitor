@@ -280,6 +280,9 @@ public final class QqStore {
                 existing = alias == null ? "QQ群 " + id.substring(0, 8) : alias;
                 execute(connection, "INSERT INTO qq_groups(app,id,openid,alias) VALUES(?,?,?,?)", app, id, openId,
                     existing);
+            } else {
+                // 在目标群成功登记可重新确认机器人可以访问该群，保留管理员的启用设置。
+                setAvailability(connection, app, new Target(Target.Kind.GROUP, openId), true);
             }
             execute(connection, "DELETE FROM qq_challenges WHERE app=? AND scope=? AND digest=?", app, scope, hash);
             return "群通知目标已登记：" + existing + "。请在 QQ 中允许机器人主动发送消息";
@@ -417,7 +420,8 @@ public final class QqStore {
     }
 
     /** 在单写线程的维护事务内清理 QQ 历史，包括停用期间。 */
-    public static void maintain(Connection connection, String app, long now) throws SQLException {
+    public static void maintain(Connection connection, String appliedAccount, String desiredAccount, long now)
+        throws SQLException {
         execute(connection, "DELETE FROM qq_dispatch WHERE attempted_at<=?", now - 60000);
         execute(connection, "DELETE FROM qq_receipts WHERE seen_at<?", now - 86400000L);
         execute(connection, "DELETE FROM qq_challenges WHERE expires<=?", now);
@@ -428,10 +432,11 @@ public final class QqStore {
         execute(connection, "DELETE FROM qq_delivery WHERE batch IN"
             + " (SELECT id FROM qq_batches WHERE phase IN " + TERMINAL_PHASES + " AND expires<?)"
             + " AND state NOT IN ('PENDING','STANDBY','SENDING') AND expires<?"
-            + " AND NOT (app IS ? AND state='SENT' AND operation='FAULT' AND EXISTS"
+            + " AND NOT ((app IS ? OR app IS ?) AND state='SENT' AND operation='FAULT' AND EXISTS"
             + " (SELECT 1 FROM qq_delivery_faults df JOIN qq_faults f ON f.app=qq_delivery.app"
             + " AND f.incident_id=df.incident_id WHERE df.delivery=qq_delivery.id AND df.state='INCLUDED'"
-            + " AND f.removed=0 AND (f.recovered IS NULL OR f.recovered>?)))", limit, limit, app, now - 7_200_000L);
+            + " AND f.removed=0 AND (f.recovered IS NULL OR f.recovered>?)))", limit, limit, appliedAccount,
+            desiredAccount, now - 7_200_000L);
         execute(connection, "DELETE FROM qq_faults WHERE batch IN (SELECT id FROM qq_batches"
             + " WHERE phase IN " + TERMINAL_PHASES + " AND expires<?)"
             + " AND NOT EXISTS(SELECT 1 FROM qq_delivery d WHERE d.batch=qq_faults.batch)",

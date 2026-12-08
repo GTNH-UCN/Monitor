@@ -125,9 +125,25 @@ class QqStoreTest {
             assertNotNull(attempted);
             QqStore.finish(c, config.appId, attempted, state(SendResult.State.SENT), START + 10001);
             assertNull(claim(c, config, Collections.emptySet(), START + 10002));
-            QqStore.maintain(c, null, START + 31L * 86_400_000);
+            QqStore.maintain(c, null, null, START + 31L * 86_400_000);
             assertTrue(QqStore.deliveries(c, 1).isEmpty());
             assertEquals(1, QqStore.groups(c, config.appId).size());
+        }
+    }
+
+    @Test
+    void registeringAnExistingGroupRestoresAvailabilityAndPreservesItsSettings() throws Exception {
+        try (Connection c = database()) {
+            QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+            QqStore.Group original = registerGroup(c, config.appId);
+            QqStore.groupEnabled(c, config.appId, original.id, false);
+            QqStore.setAvailability(c, config.appId, new Target(Target.Kind.GROUP, "group_abcdef"), false);
+            assertFalse(QqStore.groups(c, config.appId).get(0).available);
+            QqStore.Group registered = registerGroup(c, config.appId);
+            assertEquals(original.id, registered.id);
+            assertEquals(original.alias, registered.alias);
+            assertFalse(registered.enabled);
+            assertTrue(registered.available);
         }
     }
 
@@ -225,9 +241,9 @@ class QqStoreTest {
             QqStore.finish(c, config.appId, original, state(SendResult.State.SENT), START + 10001);
             long recovered = START + 31L * 86_400_000;
             record(c, config, 1, MACHINE, recovered, RECOVERED);
-            QqStore.maintain(c, config.appId, recovered);
+            QqStore.maintain(c, config.appId, "5678", recovered);
             QqStore.prepare(c, config, Collections.emptySet(), recovered);
-            QqStore.maintain(c, config.appId, recovered + 1);
+            QqStore.maintain(c, config.appId, config.appId, recovered + 1);
             QqStore.Work recovery = QqStore.claim(c, config, Collections.emptySet(), UNMUTED, recovered + 1);
             assertNotNull(recovery);
             assertEquals("RECOVERY", recovery.operation);
@@ -246,7 +262,7 @@ class QqStoreTest {
             QqStore.finish(c, config.appId, original, state(SendResult.State.SENT), START + 10001);
             record(c, QqConfig.disabled(), 1, MACHINE, START + 11000, RECOVERED);
             assertNull(claim(c, config, Collections.emptySet(), START + 12000));
-            QqStore.maintain(c, config.appId, START + 31L * 86_400_000);
+            QqStore.maintain(c, config.appId, config.appId, START + 31L * 86_400_000);
             assertTrue(QqStore.deliveries(c, 1).isEmpty());
         }
     }

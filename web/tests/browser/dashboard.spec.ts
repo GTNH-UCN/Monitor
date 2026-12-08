@@ -237,6 +237,28 @@ test('故障详情失败保留列表，隐藏旧投递结果，并可重试恢�
   await expect(detail.getByText('排队中', { exact: true })).toBeVisible()
 })
 
+test('故障详情成功时使用最新恢复状态，即使列表刷新失败', async ({ page }) => {
+  await mockMonitor(page)
+  let recovered = false
+  await page.route('**/api/v1/faults?*', route => recovered
+    ? route.fulfill({ json: { message: '列表暂不可用' }, status: 503 })
+    : route.fulfill({ json: { items: [fault] } }))
+  await page.route('**/api/v1/faults/2', route => route.fulfill({ json: recovered
+    ? { ...fault, endedAt: fault.startedAt + 3000, endChange: 'RECOVERED', deliveries: [
+      { id: 8, target: '测试群', kind: 'RECOVERY', status: 'SENT' },
+    ] } : fault }))
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: /当前故障/ }).click()
+  await page.getByRole('button', { name: /蒸汽不足/ }).click()
+  const detail = page.getByRole('region', { name: '故障详情' })
+  await expect(detail.getByText('未恢复', { exact: true })).toBeVisible()
+  recovered = true
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(detail.getByText('已恢复', { exact: true })).toBeVisible()
+  await expect(detail.getByText('已送达', { exact: true })).toBeVisible()
+  await expect(detail.getByText('未恢复', { exact: true })).toBeHidden()
+})
+
 test('私聊告警只允许绑定玩家修改，并以服务端确认的设置为准', async ({ page }) => {
   await mockMonitor(page)
   let binding = { bound: false, enabled: false }
