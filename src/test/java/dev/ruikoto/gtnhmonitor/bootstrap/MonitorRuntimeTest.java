@@ -110,7 +110,14 @@ class MonitorRuntimeTest {
             MonitorRuntime.await(next.reload());
             assertEquals(EnumSet.of(FaultObservation.Kind.ELECTRIC_POWER_LOSS, FaultObservation.Kind.STRUCTURE_INCOMPLETE),
                 next.openKinds(one.machineId));
+            assertEquals(EnumSet.of(FaultObservation.Kind.ELECTRIC_POWER_LOSS, FaultObservation.Kind.STRUCTURE_INCOMPLETE),
+                next.openNativeKinds(one.machineId));
             assertTrue(next.openKinds(two.machineId).isEmpty());
+            // 自定义报警与 GT 原生故障隔离：openNativeKinds 不含自定义报警类别
+            next.fault(one, new FaultObservation(one.machineId, 2, 2, now + 2, FaultObservation.Change.STARTED,
+                FaultObservation.Kind.STOPPED_RUNNING, "规则：油泵停机"));
+            assertTrue(next.openKinds(one.machineId).contains(FaultObservation.Kind.STOPPED_RUNNING));
+            assertFalse(next.openNativeKinds(one.machineId).contains(FaultObservation.Kind.STOPPED_RUNNING));
         }
     }
 

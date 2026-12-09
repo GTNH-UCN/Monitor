@@ -17,6 +17,7 @@ defineProps<{
   isHistory: boolean
   mobileDetail: boolean
   split: number
+  dragging?: boolean
   now: number
   user: User | null
   hasMachine: (machineId: string) => boolean
@@ -73,7 +74,10 @@ function deliveryClass(status: string) {
           </span>
           <span class="fault-row-info">
             <strong>{{ faultName(fault) }}</strong>
-            <small>{{ machineLabel(fault.machineId, fault.machineName ?? fault.name) }}</small>
+            <small>
+              {{ machineLabel(fault.machineId, fault.machineName ?? fault.name) }}
+              <template v-if="fault.dimension != null"> · {{ dimensionName(fault.dimension) }} ({{ fault.x }}, {{ fault.y }}, {{ fault.z }})</template>
+            </small>
             <span v-if="fault.acknowledgedAt || fault.silenced" class="fault-row-tags">
               <span v-if="fault.acknowledgedAt" class="tag-chip good">已确认</span>
               <span v-if="fault.silenced" class="tag-chip accent">已静音</span>
@@ -95,7 +99,7 @@ function deliveryClass(status: string) {
       </p>
     </section>
 
-    <div class="split-handle" role="separator" aria-orientation="vertical" aria-label="调整列表与详情宽度" @pointerdown="$emit('startResize', $event)" />
+    <div class="split-handle" :class="{ dragging }" role="separator" aria-orientation="vertical" aria-label="调整列表与详情宽度" @pointerdown="$emit('startResize', $event)" />
 
     <section class="detail-pane panel" aria-label="故障详情">
       <button type="button" class="mobile-back quiet small" @click="$emit('closeMobile')">‹ 返回故障列表</button>
@@ -187,6 +191,7 @@ function deliveryClass(status: string) {
             <UiIcon name="cpu" :size="14" />
             查看机器
           </button>
+          <span v-else class="tag-chip" title="该机器已移除超过 24 小时并被清理">机器已移除并清理</span>
           <button
             v-if="!selectedFault.acknowledgedAt"
             type="button"

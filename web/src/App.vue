@@ -5,8 +5,10 @@ import {
   type History, type IconPack, type Machine, type Overview, type Page, type User,
 } from './api'
 import {
-  dimensionName, faultId, faultName, lightSurface, lower, machineModelKey, machineName,
-  machineState, matchesMachine, resourceIcon, shortTime, stateName, validTheme, type ThemeColors,
+  coordinates, dimensionName, faultId, faultName, isAccountBound, lightSurface, lower,
+  machineHasFault, machineModelKey, machineName, machineOptionLabel, machineState,
+  matchesMachine, missingBindingsText, resourceIcon, shortTime, stateName, validTheme,
+  type ThemeColors,
 } from './display'
 import AssetIcon from './components/AssetIcon.vue'
 import FaultWorkspace from './components/FaultWorkspace.vue'
@@ -34,9 +36,16 @@ const titles: Record<Tab, string> = {
 const tabIcons: Record<Tab, IconName> = {
   machines: 'cpu', faults: 'alert', alerts: 'bell', history: 'chart', silences: 'bell-off', audit: 'audit', settings: 'settings',
 }
-const tabs = computed<Tab[]>(() => user.value
-  ? ['machines', 'faults', 'alerts', 'history', 'silences', 'audit', 'settings']
-  : ['machines', 'faults', 'history', 'silences', 'settings'])
+const accountBound = computed(() => isAccountBound(user.value))
+const tabs = computed<Tab[]>(() => {
+  if (!user.value) return ['machines', 'faults', 'history', 'silences', 'settings']
+  const list: Tab[] = ['machines', 'faults']
+  if (accountBound.value) list.push('alerts')
+  list.push('history', 'silences')
+  if (accountBound.value || user.value.role === 'admin') list.push('audit')
+  list.push('settings')
+  return list
+})
 const stateOptions = ['running', 'idle', 'faulted', 'blocked', 'unloaded', 'removed', 'unknown']
 const defaultPalette: ThemeColors = { background: '#0d0f12', panel: '#13161b', text: '#eef1f5', accent: '#e5a93c' }
 
@@ -75,6 +84,14 @@ watch(groupByModel, value => save('groupByModel', value ? '1' : '0'))
 watch(iconPack, value => save('iconPack', value))
 watch(split, value => save('split', String(value)))
 
+function syncBodyBackground() {
+  if (typeof document === 'undefined') return
+  if (theme.value === 'light') document.body.style.background = '#f1f3f6'
+  else if (theme.value === 'custom') document.body.style.background = palette.value.background
+  else document.body.style.background = '#0d0f12'
+}
+watch([theme, palette], syncBodyBackground, { immediate: true, deep: true })
+
 function applyTheme(value: Theme, custom?: ThemeColors) {
   if (custom) {
     if (!validTheme(custom)) return
@@ -94,7 +111,9 @@ const showHidden = ref(false)
 const alertRules = ref<AlertRule[]>([])
 const alertRulePending = ref(false)
 const alertDraftSeed = ref<AlertDraftSeed | null>(null)
+const alertResetToken = ref(0)
 const refreshing = ref(false)
+const mastheadEl = ref<HTMLElement>()
 const audit = ref<InstanceType<typeof AuditPage>>()
 const machineSearchInput = ref<HTMLInputElement>()
 const faultSearchInput = ref<HTMLInputElement>()
@@ -156,9 +175,21 @@ watch(faultGroup, () => {
 const now = ref(Date.now())
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
+let hintTimer: ReturnType<typeof setTimeout> | undefined
+let mastheadObserver: ResizeObserver | null = null
 let refreshEpoch = 0
 let detailEpoch = 0
 let faultEpoch = 0
+
+function flashHint(text: string) {
+  hint.value = text
+  clearTimeout(hintTimer)
+  if (text) {
+    hintTimer = setTimeout(() => {
+      if (hint.value === text) hint.value = ''
+    }, 2800)
+  }
+}
 
 const groupMap = computed(() => new Map(groups.value.map(g => [String(g.id), g.name])))
 const globalHiddenSet = computed(() => new Set(hiddenConfig.value.globalModels.map(m => m.modelKey)))
@@ -188,6 +219,13 @@ function hiddenReason(machine: Machine) {
 }
 
 const hiddenCount = computed(() => machines.value.filter(m => hiddenReason(m) !== '').length)
+const hiddenNonRemovedCount = computed(() =>
+  machines.value.filter(m => lower(m.availability) !== 'removed' && hiddenReason(m) !== '').length,
+)
+const unloadedCount = computed(() => {
+  if (!overview.value) return null
+  return Math.max(0, overview.value.discovered - overview.value.loaded)
+})
 const browserDimensions = computed(() => [...new Set(machines.value.map(machine => machine.dimension))].sort((a, b) => a - b))
 const browserTypes = computed(() => [...new Set(machines.value.map(machine => machine.machineClass).filter(Boolean) as string[])].sort())
 const machineMap = computed(() => new Map(machines.value.map(machine => [machine.machineId, machine])))
@@ -237,9 +275,10 @@ const visibleFaults = computed(() => faultList.value.filter(fault => {
 }))
 
 const visibleMachines = computed(() => {
-  const rows = machines.value.filter(machine => (showHidden.value || !hiddenReason(machine))
+  const rows = machines.value.filter(machine =>
+    (showHidden.value || status.value === 'removed' || !hiddenReason(machine))
     && matchesMachine(machine, search.value)
-    && (!status.value || machineState(machine) === status.value)
+    && (!status.value || (status.value === 'faulted' ? machineHasFault(machine) : machineState(machine) === status.value))
     && (!dimension.value || String(machine.dimension) === dimension.value)
     && (!group.value || String(machine.groupId) === group.value)
     && (!machineType.value || machine.machineClass === machineType.value)
@@ -263,26 +302,39 @@ interface ModelBucket {
   running: number
   faulted: number
   idle: number
+  unloaded: number
+  hidden: number
+}
+
+function modelBucketKey(machine: Machine) {
+  const label = machine.display?.name || machine.name || '未知机器'
+  return machineModelKey(machine) || `name:${label}`
 }
 
 const groupedMachines = computed<ModelBucket[]>(() => {
   const map = new Map<string, ModelBucket>()
   for (const machine of visibleMachines.value) {
     const label = machine.display?.name || machine.name || '未知机器'
-    const key = machine.metaId != null ? `gt:${machine.metaId}` : `name:${label}`
+    const key = modelBucketKey(machine)
     let bucket = map.get(key)
     if (!bucket) {
-      bucket = { key, label, icon: resourceIcon(machine, iconPack.value), items: [], running: 0, faulted: 0, idle: 0 }
+      bucket = { key, label, icon: resourceIcon(machine, iconPack.value), items: [], running: 0, faulted: 0, idle: 0, unloaded: 0, hidden: 0 }
       map.set(key, bucket)
     }
     bucket.items.push(machine)
     const st = machineState(machine)
-    if (st === 'running') bucket.running++
-    else if (st === 'faulted' || st === 'blocked') bucket.faulted++
+    if (hiddenReason(machine)) bucket.hidden++
+    if (machineHasFault(machine) || st === 'blocked') bucket.faulted++
+    else if (st === 'running') bucket.running++
     else if (st === 'idle') bucket.idle++
+    else if (st === 'unloaded') bucket.unloaded++
   }
   return [...map.values()].sort((a, b) => b.items.length - a.items.length || a.label.localeCompare(b.label, 'zh-CN'))
 })
+
+function isModelGroupExpanded(key: string) {
+  return Boolean(search.value.trim()) || expandedModels.value.has(key)
+}
 
 function toggleModelGroup(key: string) {
   const next = new Set(expandedModels.value)
@@ -333,16 +385,20 @@ function applyRange(next: number | TimeRange | null) {
   void refresh()
 }
 
-function clickKpi(kind: 'all' | 'loaded' | 'running' | 'faulted') {
+function clickKpi(kind: 'all' | 'unloaded' | 'running' | 'faulted') {
   if (tab.value !== 'machines') {
-    if (kind === 'faulted') go('faults')
-    else go('machines')
+    if (kind === 'faulted') {
+      go('faults')
+      return
+    }
+    status.value = kind === 'all' ? '' : kind
+    go('machines')
     return
   }
   if (kind === 'all') status.value = ''
   else if (kind === 'running') status.value = status.value === 'running' ? '' : 'running'
   else if (kind === 'faulted') status.value = status.value === 'faulted' ? '' : 'faulted'
-  else if (kind === 'loaded') status.value = status.value === 'unloaded' ? '' : 'unloaded'
+  else if (kind === 'unloaded') status.value = status.value === 'unloaded' ? '' : 'unloaded'
 }
 
 function startSplitResize(event: PointerEvent) {
@@ -358,9 +414,11 @@ function startSplitResize(event: PointerEvent) {
     draggingSplit.value = false
     window.removeEventListener('pointermove', onMove)
     window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onUp)
   }
   window.addEventListener('pointermove', onMove)
   window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
 }
 
 async function listMachines() {
@@ -415,13 +473,20 @@ function unauthorized(ex: unknown) {
 function updateUser(next: User | null) {
   const previous = user.value
   const changedAccount = previous?.csrfToken !== next?.csrfToken || previous?.accountId !== next?.accountId
+  const changedBinding = isAccountBound(previous) !== isAccountBound(next)
   if (changedAccount) {
     favorites.value = new Set()
     favoritesOnly.value = false
-    hiddenConfig.value = { globalModels: hiddenConfig.value.globalModels, personal: [] }
+    if (!next || previous != null) {
+      hiddenConfig.value = { globalModels: hiddenConfig.value.globalModels, personal: [] }
+    }
     alertRules.value = []
-    hint.value = ''
-    if (!next && (tab.value === 'audit' || tab.value === 'alerts')) tab.value = lastMonitorTab
+    alertDraftSeed.value = null
+    flashHint('')
+  }
+  if (!isAccountBound(next)) {
+    if (tab.value === 'alerts') tab.value = lastMonitorTab
+    if (tab.value === 'audit' && next?.role !== 'admin') tab.value = lastMonitorTab
   }
   if (changedAccount || previous?.role !== next?.role) {
     faultEpoch++
@@ -429,7 +494,7 @@ function updateUser(next: User | null) {
     if (faultDetail.value) faultDetail.value = { ...faultDetail.value, deliveries: undefined, notification: undefined }
   }
   user.value = next
-  return changedAccount
+  return changedAccount || changedBinding
 }
 
 function signedIn(next: User) {
@@ -458,7 +523,8 @@ async function refresh() {
   const startingUser = user.value
   const time = buildRange()
   const monitorPage = page !== 'settings' && page !== 'audit' && page !== 'alerts'
-  const needsMachines = page === 'machines' || ((monitorPage || page === 'alerts' || page === 'settings') && !machines.value.length)
+  const needsMachines = page !== 'audit' || !machines.value.length
+  const startingBound = isAccountBound(startingUser)
   const monitoring = Promise.allSettled([
     monitorPage ? request<Overview>('/overview') : Promise.resolve(null),
     needsMachines ? listMachines() : Promise.resolve(null),
@@ -489,8 +555,8 @@ async function refresh() {
   })
   const identityCheck = Promise.allSettled([
     startingUser || !sessionChecked ? request<User>('/auth/me') : Promise.resolve(null),
-    page === 'machines' && startingUser ? request<string[] | Page<string>>('/me/favorites') : Promise.resolve(null),
-    page === 'alerts' && startingUser ? request<AlertRule[] | Page<AlertRule>>('/alert-rules') : Promise.resolve(null),
+    page === 'machines' && startingBound ? request<string[] | Page<string>>('/me/favorites') : Promise.resolve(null),
+    page === 'alerts' && startingBound ? request<AlertRule[] | Page<AlertRule>>('/alert-rules') : Promise.resolve(null),
   ] as const).then(([identity, favoriteResult, alertRuleResult]) => {
     if (epoch !== refreshEpoch) return false
     let nextUser = startingUser
@@ -508,15 +574,21 @@ async function refresh() {
     const changedAccount = updateUser(nextUser)
     if (!changedAccount) {
       if (favoriteResult.status === 'fulfilled' && favoriteResult.value) favorites.value = new Set(items(favoriteResult.value))
-      if (favoriteResult.status === 'rejected' && !unauthorized(favoriteResult.reason)) noteFailure(favoriteResult.reason)
+      if (favoriteResult.status === 'rejected' && !unauthorized(favoriteResult.reason)
+        && !(favoriteResult.reason instanceof ApiError && favoriteResult.reason.code === 'account_binding_required')) {
+        noteFailure(favoriteResult.reason)
+      }
       if (alertRuleResult.status === 'fulfilled' && alertRuleResult.value) alertRules.value = items(alertRuleResult.value)
-      if (alertRuleResult.status === 'rejected' && !unauthorized(alertRuleResult.reason)) noteFailure(alertRuleResult.reason)
+      if (alertRuleResult.status === 'rejected' && !unauthorized(alertRuleResult.reason)
+        && !(alertRuleResult.reason instanceof ApiError && alertRuleResult.reason.code === 'account_binding_required')) {
+        noteFailure(alertRuleResult.reason)
+      }
     }
     return changedAccount
   })
   const [, changedAccount] = await Promise.all([monitoring, identityCheck])
   if (epoch !== refreshEpoch) return
-  if (tab.value !== page || changedAccount && user.value && (page === 'machines' || page === 'alerts')) {
+  if (tab.value !== page || changedAccount && user.value && (page === 'machines' || page === 'alerts' || page === 'settings')) {
     void refresh()
     return
   }
@@ -552,7 +624,15 @@ async function loadDetail(time = buildRange()) {
   if (epoch !== detailEpoch || id !== selectedId.value) return
   const [detailResult, historyResult] = results
   if (detailResult.status === 'fulfilled') detail.value = detailResult.value
-  else noteFailure(detailResult.reason)
+  else if (detailResult.reason instanceof ApiError && detailResult.reason.status === 404) {
+    selectedId.value = ''
+    detail.value = null
+    history.value = null
+    detailError.value = ''
+    mobileDetail.value = false
+    error.value = '该机器已被移除并永久清理。'
+    return
+  } else noteFailure(detailResult.reason)
   detailError.value = historyResult.status === 'rejected' ? message(historyResult.reason) : ''
   if (historyResult.status === 'fulfilled') history.value = historyResult.value
 }
@@ -564,26 +644,29 @@ function choose(id: string) {
   void loadDetail()
 }
 
-/** 从故障或统计列表原子跳转到目标机器，自动解除冲突筛选与隐藏并滚动定位。 */
-function openMachine(machineId: string) {
-  const target = machineMap.value.get(machineId)
-  if (target) {
-    if (hiddenReason(target)) showHidden.value = true
-    if (search.value && !matchesMachine(target, search.value)) search.value = ''
-    if (status.value && machineState(target) !== status.value) status.value = ''
-    if (dimension.value && String(target.dimension) !== dimension.value) dimension.value = ''
-    if (group.value && String(target.groupId) !== group.value) group.value = ''
-    if (machineType.value && target.machineClass !== machineType.value) machineType.value = ''
-    if (energy.value && lower(target.energyKind) !== energy.value) energy.value = ''
-    if (favoritesOnly.value && !favorites.value.has(machineId)) favoritesOnly.value = false
-    if (groupByModel.value) {
-      const label = target.display?.name || target.name || '未知机器'
-      const bucketKey = target.metaId != null ? `gt:${target.metaId}` : `name:${label}`
-      const nextExpanded = new Set(expandedModels.value)
-      nextExpanded.add(bucketKey)
-      expandedModels.value = nextExpanded
-    }
+function revealMachine(target: Machine) {
+  if (hiddenReason(target)) showHidden.value = true
+  if (search.value && !matchesMachine(target, search.value)) search.value = ''
+  if (status.value) {
+    const matchesStatus = status.value === 'faulted' ? machineHasFault(target) : machineState(target) === status.value
+    if (!matchesStatus) status.value = ''
   }
+  if (dimension.value && String(target.dimension) !== dimension.value) dimension.value = ''
+  if (group.value && String(target.groupId) !== group.value) group.value = ''
+  if (machineType.value && target.machineClass !== machineType.value) machineType.value = ''
+  if (energy.value && lower(target.energyKind) !== energy.value) energy.value = ''
+  if (favoritesOnly.value && !favorites.value.has(target.machineId)) favoritesOnly.value = false
+  if (groupByModel.value) {
+    const nextExpanded = new Set(expandedModels.value)
+    nextExpanded.add(modelBucketKey(target))
+    expandedModels.value = nextExpanded
+  }
+}
+
+/** 从故障或统计列表原子跳转到目标机器，自动解除冲突筛选与隐藏并滚动定位。 */
+async function openMachine(machineId: string) {
+  const target = machineMap.value.get(machineId)
+  if (target) revealMachine(target)
   if (selectedId.value !== machineId) {
     detail.value = null
     history.value = null
@@ -594,13 +677,29 @@ function openMachine(machineId: string) {
   tab.value = 'machines'
   mobileDetail.value = true
   ++faultEpoch
-  void refresh()
+  await refresh()
+  const resolved = machineMap.value.get(machineId)
+  if (resolved) revealMachine(resolved)
   void nextTick(() => {
     document.querySelector(`[data-machine-id="${machineId}"]`)?.scrollIntoView({ block: 'nearest' })
   })
 }
 
+function ensureBoundAccount() {
+  if (!user.value) {
+    loginOpen.value = true
+    return false
+  }
+  if (!accountBound.value) {
+    error.value = `请先在设置中绑定 ${missingBindingsText(user.value)} 后再使用此功能。`
+    go('settings')
+    return false
+  }
+  return true
+}
+
 async function togglePersonalHide(machine: Machine) {
+  if (!ensureBoundAccount()) return
   const existingId = personalHiddenMachineMap.value.get(machine.machineId)
   if (existingId != null) {
     await mutation('/me/hidden/' + existingId, 'DELETE')
@@ -608,12 +707,13 @@ async function togglePersonalHide(machine: Machine) {
     await mutation('/me/hidden', 'POST', {
       scope: 'MACHINE',
       targetKey: machine.machineId,
-      label: `${machineName(machine)} · ${dimensionName(machine.dimension)}`,
+      label: machineOptionLabel(machine),
     })
   }
 }
 
 function createAlertForMachine(machine: Machine) {
+  if (!ensureBoundAccount()) return
   alertDraftSeed.value = {
     scope: 'MACHINE',
     targetKey: machine.machineId,
@@ -622,11 +722,12 @@ function createAlertForMachine(machine: Machine) {
   go('alerts')
 }
 
-async function changeAlertRule(path: string, method: string, data?: unknown) {
+async function changeAlertRule(path: string, method: string, data?: unknown, resetOnSuccess = false) {
   if (alertRulePending.value) return
   alertRulePending.value = true
   try {
-    await mutation(path, method, data)
+    const ok = await mutation(path, method, data)
+    if (ok && resetOnSuccess) alertResetToken.value++
   } finally { alertRulePending.value = false }
 }
 
@@ -665,19 +766,22 @@ function go(next: Tab) {
 }
 
 async function mutation(path: string, method: string, data?: unknown) {
+  if (!ensureBoundAccount()) return false
   const token = user.value?.csrfToken
-  if (!token) { loginOpen.value = true; return }
-  hint.value = ''
+  if (!token) { loginOpen.value = true; return false }
+  flashHint('')
   try {
     await request(path, method, token, data)
-    if (user.value?.csrfToken !== token) return
-    hint.value = '已保存'
+    if (user.value?.csrfToken !== token) return false
+    flashHint('已保存')
     await refresh()
+    return true
   } catch (ex) {
     if (user.value?.csrfToken === token) {
       if (unauthorized(ex)) signedOut()
       else noteFailure(ex)
     }
+    return false
   }
 }
 
@@ -732,15 +836,34 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') void refresh()
+}
+
+function updateHeaderHeight() {
+  if (!mastheadEl.value || typeof document === 'undefined') return
+  const h = Math.round(mastheadEl.value.getBoundingClientRect().height)
+  if (h > 0) document.documentElement.style.setProperty('--header-h', h + 'px')
+}
+
 onMounted(() => {
   clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
   window.addEventListener('keydown', onKeydown)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  if (mastheadEl.value && typeof ResizeObserver !== 'undefined') {
+    mastheadObserver = new ResizeObserver(updateHeaderHeight)
+    mastheadObserver.observe(mastheadEl.value)
+    updateHeaderHeight()
+  }
   void refresh()
 })
 onBeforeUnmount(() => {
   clearTimeout(pollTimer)
+  clearTimeout(hintTimer)
   clearInterval(clockTimer)
+  mastheadObserver?.disconnect()
   window.removeEventListener('keydown', onKeydown)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   refreshEpoch++
   detailEpoch++
   faultEpoch++
@@ -749,7 +872,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app" :data-theme="theme" :style="themeStyle">
-    <header class="masthead">
+    <header ref="mastheadEl" class="masthead">
       <div class="masthead-inner">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">
@@ -821,7 +944,9 @@ onBeforeUnmount(() => {
           <div>
             <div class="kpi-label">已发现机器</div>
             <div class="kpi-value">{{ overview?.discovered ?? '—' }}</div>
-            <div class="kpi-meta">全部已注册台数</div>
+            <div class="kpi-meta">
+              {{ hiddenNonRemovedCount > 0 ? `含 ${hiddenNonRemovedCount} 台已隐藏` : '全部存活台数' }}
+            </div>
           </div>
           <span class="kpi-icon"><UiIcon name="cpu" :size="18" /></span>
         </button>
@@ -830,13 +955,13 @@ onBeforeUnmount(() => {
           type="button"
           class="kpi-tile clickable"
           :class="{ 'active-filter': tab === 'machines' && status === 'unloaded' }"
-          @click="clickKpi('loaded')"
+          @click="clickKpi('unloaded')"
         >
           <div>
-            <div class="kpi-label">区块已加载</div>
-            <div class="kpi-value">{{ overview?.loaded ?? '—' }}</div>
+            <div class="kpi-label">区块未加载</div>
+            <div class="kpi-value">{{ unloadedCount ?? '—' }}</div>
             <div class="kpi-meta">
-              {{ overview?.discovered ? Math.round((overview.loaded / overview.discovered) * 100) + '% 在线区块' : '等待同步' }}
+              {{ overview?.discovered ? `已加载 ${overview.loaded} / ${overview.discovered} 台` : '等待同步' }}
             </div>
           </div>
           <span class="kpi-icon"><UiIcon name="layers" :size="18" /></span>
@@ -873,6 +998,12 @@ onBeforeUnmount(() => {
         </button>
       </section>
 
+      <div v-if="user && !accountBound" class="warning binding-banner" role="status">
+        <span>
+          已登录账号「{{ user.username }}」，请先绑定 <strong>{{ missingBindingsText(user) }}</strong> 后再使用收藏、隐藏、自定义报警规则、静音、故障确认与传送等登录功能。
+        </span>
+        <button v-if="tab !== 'settings'" type="button" class="small primary" @click="go('settings')">前往完成绑定</button>
+      </div>
       <p v-if="error" class="warning" role="alert">{{ error }}</p>
       <p v-if="hint" class="save-hint" role="status">{{ hint }}</p>
 
@@ -906,7 +1037,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="small"
                 :aria-pressed="favoritesOnly"
-                @click="user ? favoritesOnly = !favoritesOnly : loginOpen = true"
+                @click="ensureBoundAccount() && (favoritesOnly = !favoritesOnly)"
               >
                 <UiIcon :name="favoritesOnly ? 'star-fill' : 'star'" :size="13" />
                 收藏
@@ -996,7 +1127,12 @@ onBeforeUnmount(() => {
             <div v-if="!visibleMachines.length" class="empty">
               <UiIcon name="cpu" :size="26" />
               <p>当前没有符合条件的机器。</p>
-              <button v-if="activeMachineFilters" type="button" class="small subtle-btn" @click="resetMachineFilters">重置筛选条件</button>
+              <div class="action-row" style="justify-content: center">
+                <button v-if="activeMachineFilters" type="button" class="small subtle-btn" @click="resetMachineFilters">重置筛选条件</button>
+                <button v-if="!showHidden && hiddenCount > 0" type="button" class="small subtle-btn" @click="showHidden = true">
+                  显示已隐藏的 {{ hiddenCount }} 台机器
+                </button>
+              </div>
             </div>
 
             <!-- 按型号聚合模式：多台同类折叠成型号组卡，单台直接展示避免双重嵌套 -->
@@ -1006,7 +1142,7 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     class="model-group-header"
-                    :aria-expanded="expandedModels.has(bucket.key)"
+                    :aria-expanded="isModelGroupExpanded(bucket.key)"
                     @click="toggleModelGroup(bucket.key)"
                   >
                     <span class="model-group-left">
@@ -1018,15 +1154,17 @@ onBeforeUnmount(() => {
                           <span v-if="bucket.running" class="tag-chip good">{{ bucket.running }} 运行</span>
                           <span v-if="bucket.faulted" class="tag-chip fault">{{ bucket.faulted }} 故障</span>
                           <span v-if="bucket.idle" class="tag-chip">{{ bucket.idle }} 待机</span>
+                          <span v-if="bucket.unloaded" class="tag-chip">{{ bucket.unloaded }} 未加载</span>
+                          <span v-if="bucket.hidden" class="tag-chip accent">{{ bucket.hidden }} 隐藏</span>
                         </span>
                       </span>
                     </span>
                     <UiIcon
-                      :name="expandedModels.has(bucket.key) ? 'chevron-down' : 'chevron-right'"
+                      :name="isModelGroupExpanded(bucket.key) ? 'chevron-down' : 'chevron-right'"
                       :size="16"
                     />
                   </button>
-                  <div v-if="expandedModels.has(bucket.key)" class="model-group-body">
+                  <div v-if="isModelGroupExpanded(bucket.key)" class="model-group-body">
                     <div class="machine-collection" :data-layout="density">
                       <MachineCard
                         v-for="machine in bucket.items"
@@ -1168,7 +1306,13 @@ onBeforeUnmount(() => {
                 @click="openMachine(row.machineId)"
               >
                 <span class="rank-item-top">
-                  <strong>{{ knownMachineName(row.machineId, row.name) }}</strong>
+                  <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                    <strong>{{ knownMachineName(row.machineId, row.name) }}</strong>
+                    <small v-if="machineMap.has(row.machineId)" class="subtle" style="margin-left: 6px; font-weight: 400">
+                      {{ dimensionName(machineMap.get(row.machineId)!.dimension) }} ({{ coordinates(machineMap.get(row.machineId)!) }})
+                    </small>
+                    <small v-else class="subtle" style="margin-left: 6px; font-weight: 400">已移除清理</small>
+                  </span>
                   <span class="rank-item-meta">
                     <span class="number">{{ row.observedMs ? Math.round((row.runningMs ?? 0) * 100 / row.observedMs) + '%' : '—' }} 运行</span>
                     <span class="tag-chip" :class="(row.faultCount ?? 0) > 0 ? 'fault' : ''">{{ row.faultCount ?? 0 }} 次故障</span>
@@ -1239,6 +1383,7 @@ onBeforeUnmount(() => {
           :is-history="tab === 'history'"
           :mobile-detail="mobileDetail"
           :split="split"
+          :dragging="draggingSplit"
           :now="now"
           :user="user"
           :has-machine="id => machineMap.has(id)"
@@ -1255,13 +1400,14 @@ onBeforeUnmount(() => {
       </section>
 
       <AlertsPage
-        v-else-if="tab === 'alerts' && user"
+        v-else-if="tab === 'alerts' && accountBound"
         :rules="alertRules"
         :machines="machines"
         :pending="alertRulePending"
         :seed="alertDraftSeed"
-        @create="data => changeAlertRule('/alert-rules', 'POST', data)"
-        @update="(id, data) => changeAlertRule('/alert-rules/' + id, 'PATCH', data)"
+        :reset-token="alertResetToken"
+        @create="data => changeAlertRule('/alert-rules', 'POST', data, true)"
+        @update="(id, data, fromForm) => changeAlertRule('/alert-rules/' + id, 'PATCH', data, fromForm)"
         @remove="id => changeAlertRule('/alert-rules/' + id, 'DELETE')"
         @consume-seed="alertDraftSeed = null"
       />
@@ -1270,14 +1416,16 @@ onBeforeUnmount(() => {
         :silences="silences"
         :machines="machines"
         :signed-in="!!user"
+        :can-write="accountBound"
         :now="now"
         :pending="silencePending"
         @create="data => changeSilence('/silences', 'POST', data)"
         @remove="id => changeSilence('/silences/' + id, 'DELETE')"
         @login="loginOpen = true"
+        @bind="go('settings')"
       />
       <AuditPage
-        v-else-if="tab === 'audit' && user"
+        v-else-if="tab === 'audit' && user && (accountBound || user.role === 'admin')"
         ref="audit"
         :key="user.csrfToken + ':' + user.role"
         :admin="user.role === 'admin'"

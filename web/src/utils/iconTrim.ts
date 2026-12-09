@@ -97,7 +97,9 @@ export function measureIconTrim(image: HTMLImageElement, src: string): TrimTrans
     remember(src, result)
     return result
   } catch {
-    // 跨域或受限 Canvas 上下文下安全退回原图比例
+    // 跨域或受限 Canvas 上下文下重置共享画布，防止单次污染拖累后续同源图标
+    scratchCanvas = null
+    scratchCtx = null
     remember(src, IDENTITY)
     return IDENTITY
   }

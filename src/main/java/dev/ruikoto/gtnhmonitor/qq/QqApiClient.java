@@ -5,13 +5,18 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Proxy;
+import java.net.ProxySelector;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 
 import javax.net.ssl.SSLParameters;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.java_websocket.client.WebSocketClient;
 import org.java_websocket.drafts.Draft_6455;
 import org.java_websocket.handshake.ServerHandshake;
@@ -24,6 +29,7 @@ import com.google.gson.JsonParser;
 /** 通过官方 API 获取 token、发现网关和发送文本消息。由 QQ 后台线程使用。 */
 final class QqApiClient implements QqTransport {
 
+    private static final Logger LOG = LogManager.getLogger("GTNH Monitor QQ");
     private static final URI API = URI.create("https://api.bot.qq.com");
     private static final int MAX_RESPONSE_BYTES = 65536;
     private static final int TIMEOUT_MS = 5000;
@@ -209,9 +215,13 @@ final class QqApiClient implements QqTransport {
 
             @Override
             public void onError(Exception exception) {
-                // onClose 会报告连接状态，不记录库产生的含请求上下文的异常。
+                LOG.warn("QQ 网关连接异常：{}", exception == null ? "unknown" : exception.getClass().getSimpleName());
             }
         };
+        Proxy proxy = selectProxy(address);
+        if (proxy != null && proxy != Proxy.NO_PROXY) {
+            client.setProxy(proxy);
+        }
         client.setConnectionLostTimeout(0);
         client.connect();
         return new Socket() {
@@ -261,10 +271,31 @@ final class QqApiClient implements QqTransport {
                 safeDiagnostic(connection.getHeaderField("X-Tps-Trace-Id")),
                 retryAfter(connection.getHeaderField("Retry-After")));
         } catch (IOException ex) {
+            LOG.warn("QQ 接口请求失败：{} {}（{}）", method, path, ex.getClass().getSimpleName());
             throw new RequestFailure(bodyMayBeSent);
         } finally {
             connection.disconnect();
         }
+    }
+
+    /** 与 HttpURLConnection 保持一致，遵循 JVM 默认 ProxySelector（支持 https/socks 代理）。 */
+    private static Proxy selectProxy(URI wsAddress) {
+        ProxySelector selector = ProxySelector.getDefault();
+        if (selector == null) return Proxy.NO_PROXY;
+        try {
+            int port = wsAddress.getPort() == -1 ? 443 : wsAddress.getPort();
+            URI probe = URI.create("https://" + wsAddress.getHost() + ":" + port);
+            List<Proxy> proxies = selector.select(probe);
+            if (proxies == null || proxies.isEmpty()) proxies = selector.select(wsAddress);
+            if (proxies != null) {
+                for (Proxy candidate : proxies) {
+                    if (candidate != null && candidate.type() != Proxy.Type.DIRECT) return candidate;
+                }
+            }
+        } catch (RuntimeException ex) {
+            LOG.warn("解析 QQ 网关 JVM 代理失败：{}", ex.getClass().getSimpleName());
+        }
+        return Proxy.NO_PROXY;
     }
 
     private static JsonObject readResponse(InputStream stream) throws IOException {
@@ -314,7 +345,10 @@ final class QqApiClient implements QqTransport {
     private static long retryAfter(String value) {
         if (value == null || value.length() > 80) return 5000;
         String header = value.trim();
-        if (header.matches("[0-9]{1,16}")) return Math.max(1000, Long.parseLong(header) * 1000);
+        if (header.matches("[0-9]{1,16}")) {
+            long seconds = Math.min(86400L, Long.parseLong(header));
+            return Math.max(1000L, seconds * 1000L);
+        }
         try {
             long deadline = java.time.ZonedDateTime.parse(header, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
                 .toInstant().toEpochMilli();

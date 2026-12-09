@@ -207,6 +207,15 @@ public final class QqStore {
         return code;
     }
 
+    /** 判断指定玩家在当前机器人账号下是否已完成 QQ 绑定（供只读查询连接直接检查）。 */
+    public static boolean isBound(Connection connection, String app, UUID player) throws SQLException {
+        if (app == null || app.isEmpty() || player == null) return false;
+        try (PreparedStatement query = query(connection, "SELECT 1 FROM qq_bindings WHERE app=? AND player=? LIMIT 1",
+            app, player); ResultSet row = query.executeQuery()) {
+            return row.next();
+        }
+    }
+
     static Binding binding(Connection connection, String app, UUID player) throws SQLException {
         try (PreparedStatement query = query(connection, "SELECT openid,enabled,available FROM qq_bindings"
             + " WHERE app=? AND player=?", app, player); ResultSet row = query.executeQuery()) {
@@ -528,12 +537,11 @@ public final class QqStore {
     }
 
     private static void progressBatches(Connection connection, String app) throws SQLException {
-        // 仅当存在待发、已确认送达或冷却抑制的私聊时免去群聊回退；私聊失败或结果未知（DELIVERY_UNKNOWN）时回退发群，避免漏报。
+        // 仅当存在待发、已确认送达或整批被冷却抑制的私聊时免去群聊回退；私聊失败或结果未知（DELIVERY_UNKNOWN）时回退发群，避免漏报。
         execute(connection, "UPDATE qq_delivery SET state='PENDING' WHERE app=? AND state='STANDBY' AND batch IN"
             + " (SELECT b.id FROM qq_batches b WHERE b.app=? AND b.phase='PRIVATE' AND NOT EXISTS"
             + " (SELECT 1 FROM qq_delivery d WHERE d.batch=b.id AND d.target_kind='PRIVATE' AND d.operation='FAULT'"
-            + " AND (d.state IN ('PENDING','SENDING','SENT','SUPPRESSED') OR EXISTS"
-            + " (SELECT 1 FROM qq_delivery_faults f WHERE f.delivery=d.id AND f.state='SUPPRESSED'))))", app, app);
+            + " AND d.state IN ('PENDING','SENDING','SENT','SUPPRESSED')))", app, app);
         execute(connection, "UPDATE qq_batches SET phase='GROUP' WHERE app=? AND phase='PRIVATE' AND EXISTS"
             + " (SELECT 1 FROM qq_delivery d WHERE d.batch=qq_batches.id AND d.target_kind='GROUP' AND d.state='PENDING')",
             app);
@@ -764,7 +772,10 @@ public final class QqStore {
 
     private static String content(String server, List<Incident> incidents, boolean recovery) {
         long recovered = incidents.stream().filter(i -> i.recovered != null).count();
-        String title = recovery ? "供能已恢复" : recovered == incidents.size() ? "短时故障已恢复" : "机器故障";
+        boolean energyOnly = !incidents.isEmpty() && incidents.stream().allMatch(i ->
+            i.kind == FaultObservation.Kind.ELECTRIC_POWER_LOSS || i.kind == FaultObservation.Kind.STEAM_SUPPLY_LOSS);
+        String title = recovery ? (energyOnly ? "供能已恢复" : "故障已恢复")
+            : recovered == incidents.size() ? "短时故障已恢复" : "机器故障";
         StringBuilder text = new StringBuilder("【").append(cleanText(server, 40)).append("】").append(title);
         if (incidents.size() > 1) text.append("（").append(incidents.size()).append(" 条）");
         for (int index = 0; index < Math.min(8, incidents.size()); index++) {

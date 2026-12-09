@@ -52,6 +52,7 @@ function onError() {
   <span class="asset-icon" :class="'size-' + size" aria-hidden="true">
     <img
       v-if="src && !failed"
+      :key="src"
       :src="src"
       alt=""
       :loading="eager ? 'eager' : 'lazy'"

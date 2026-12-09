@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { IconPack, Machine } from '../api'
 import {
-  dimensionName, lower, machineName, machineState,
+  dimensionName, faultKindName, lower, machineHasFault, machineName, machineState,
   progressPercent, quantity, resourceIcon, stateName,
 } from '../display'
 import AssetIcon from './AssetIcon.vue'
@@ -24,6 +24,11 @@ defineEmits<{
 }>()
 
 const state = computed(() => machineState(props.machine))
+const hasFault = computed(() => machineHasFault(props.machine))
+const alertBadge = computed(() => {
+  if (!hasFault.value || state.value === 'faulted' || !props.machine.faultKind) return ''
+  return faultKindName(props.machine.faultKind)
+})
 const title = computed(() => machineName(props.machine))
 const icon = computed(() => resourceIcon(props.machine, props.iconPack))
 const progress = computed(() => lower(props.machine.availability) === 'loaded' ? progressPercent(props.machine) : null)
@@ -42,7 +47,7 @@ const energyText = computed(() => {
     <button
       type="button"
       class="machine-card"
-      :class="{ 'is-hidden-machine': !!hiddenReason }"
+      :class="{ 'is-hidden-machine': !!hiddenReason, 'has-alert': hasFault && state !== 'faulted' }"
       :data-state="state"
       :aria-pressed="selected"
       @click="$emit('select', machine.machineId)"
@@ -56,6 +61,7 @@ const energyText = computed(() => {
               <span class="card-dim">{{ dimensionName(machine.dimension) }}</span>
               <span v-if="groupName" class="tag-chip">{{ groupName }}</span>
               <span v-if="hiddenReason" class="tag-chip accent">{{ hiddenReason }}</span>
+              <span v-if="alertBadge" class="tag-chip fault">{{ alertBadge }}</span>
             </span>
             <span v-if="machine.recipeSummary || machine.hasRecipe" class="card-sub">
               <span class="card-recipe-pill" :title="machine.recipeSummary ?? '已捕获配方'">
@@ -86,6 +92,7 @@ const energyText = computed(() => {
             <span class="card-dim">{{ dimensionName(machine.dimension) }}</span>
             <span v-if="groupName" class="tag-chip">{{ groupName }}</span>
             <span v-if="hiddenReason" class="tag-chip accent">{{ hiddenReason }}</span>
+            <span v-if="alertBadge" class="tag-chip fault">{{ alertBadge }}</span>
           </span>
         </div>
         <div class="list-col-recipe">

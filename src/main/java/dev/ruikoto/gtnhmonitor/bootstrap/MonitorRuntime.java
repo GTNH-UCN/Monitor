@@ -84,10 +84,9 @@ final class MonitorRuntime implements AutoCloseable {
     private volatile List<Map<String, Object>> coverage = Collections.emptyList();
     private volatile Map<Integer, String> machineLocalNameKeys = Collections.emptyMap();
     private volatile Map<UUID, MonitorHistory.Labels> labels = Collections.emptyMap();
-    private volatile List<MonitorHistory.GlobalHiddenModel> globalHiddenModels = Collections.emptyList();
     private volatile List<MonitorHistory.AlertRule> alertRules = Collections.emptyList();
     private final CustomAlertEvaluator alertEvaluator = new CustomAlertEvaluator();
-    private long nextAlertEvalAt;
+    private volatile long nextAlertEvalAt;
     private MonitorHttpServer web;
     private FaultWrite retryFault;
     private long maintenanceAt;
@@ -214,7 +213,15 @@ final class MonitorRuntime implements AutoCloseable {
 
     private static void foldFault(Map<UUID, Set<Kind>> states, FaultObservation observation) {
         states.compute(observation.machineId, (id, old) -> {
-            if (observation.change == FaultObservation.Change.REMOVED || observation.kind == null) return null;
+            if (observation.kind == null) {
+                if (observation.change == FaultObservation.Change.REMOVED) return null;
+                if (old == null) return null;
+                EnumSet<Kind> remaining = EnumSet.noneOf(Kind.class);
+                for (Kind kind : old) {
+                    if (kind.isCustomAlert()) remaining.add(kind);
+                }
+                return remaining.isEmpty() ? null : Collections.unmodifiableSet(remaining);
+            }
             EnumSet<Kind> next = EnumSet.noneOf(Kind.class);
             if (old != null) next.addAll(old);
             if (observation.change == FaultObservation.Change.STARTED) next.add(observation.kind);
@@ -238,13 +245,23 @@ final class MonitorRuntime implements AutoCloseable {
         return openFaults.getOrDefault(id, Collections.emptySet());
     }
 
+    /** 仅返回 GT 原生停机故障，避免自定义报警类别进入 MachineTracker.tracked.active 造成状态污染。 */
+    Set<Kind> openNativeKinds(UUID id) {
+        Set<Kind> all = openFaults.get(id);
+        if (all == null || all.isEmpty()) return Collections.emptySet();
+        EnumSet<Kind> nativeOnly = EnumSet.noneOf(Kind.class);
+        for (Kind kind : all) {
+            if (!kind.isCustomAlert()) nativeOnly.add(kind);
+        }
+        return nativeOnly.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(nativeOnly);
+    }
+
     boolean faultsRestored() { return faultsRestored; }
 
     Map<UUID, MachineSnapshot> live() { return live; }
     MachineTeleport teleports() { return teleports; }
     void setTeleports(MachineTeleport teleports) { this.teleports = teleports; }
     Map<UUID, MonitorHistory.Labels> labels() { return labels; }
-    List<MonitorHistory.GlobalHiddenModel> globalHiddenModels() { return globalHiddenModels; }
     List<MonitorHistory.AlertRule> alertRules() { return alertRules; }
     List<Map<String, Object>> coverage() { return coverage; }
     String status() { return status; }
@@ -512,7 +529,6 @@ final class MonitorRuntime implements AutoCloseable {
             opened.execute(connection -> {
                 QqStore.initialize(connection);
                 labels = MonitorHistory.labels(connection);
-                globalHiddenModels = MonitorHistory.globalHiddenModels(connection);
                 alertRules = MonitorHistory.alertRules(connection);
                 for (MachineSnapshot snapshot : MonitorHistory.lastMachines(connection, worldId, now - TimeUnit.HOURS.toMillis(24))) {
                     synchronized (liveLock) {
@@ -524,6 +540,13 @@ final class MonitorRuntime implements AutoCloseable {
                 restoreFaults(MonitorHistory.activeKinds(connection));
                 auth.initialize(connection, candidate.databasePath.resolveSibling("auth.json"));
                 return null;
+            });
+            MonitorDatabase ready = opened;
+            alertEvaluator.restoreState(openFaults, alertRules, live, now, (machine, rule, observation) -> {
+                ready.recordCustomAlert(observation, (connection, incident, event) -> qq.removeFault(connection, incident));
+                synchronized (faultStateLock) {
+                    foldFault(openFaults, observation);
+                }
             });
             database = opened;
             maintenanceAt = now + 60_000;
@@ -553,47 +576,69 @@ final class MonitorRuntime implements AutoCloseable {
         generation.incrementAndGet();
     }
 
-    void refreshGlobalHidden() throws Exception {
-        globalHiddenModels = requireDatabase().execute(MonitorHistory::globalHiddenModels);
-        generation.incrementAndGet();
-    }
-
+    /** 必须在单写线程（writer）内部调用，避免跨线程并发操作 SQLite 写连接。 */
     void refreshAlertRules() throws Exception {
         alertRules = requireDatabase().execute(MonitorHistory::alertRules);
         nextAlertEvalAt = 0;
     }
 
-    private void evictPurgedMachines(List<UUID> purged) {
+    private void evictPurgedMachines(MonitorDatabase currentDb, StorageMaintenance.Result result) {
+        if (result == null) return;
+        if (result.closedIncidents != null && !result.closedIncidents.isEmpty()) {
+            try {
+                currentDb.execute(connection -> MonitorDatabase.transact(connection, () -> {
+                    for (Long incidentId : result.closedIncidents) {
+                        qq.removeFault(connection, incidentId);
+                    }
+                    return null;
+                }));
+            } catch (Exception ex) {
+                LOG.warn("清理已移除机器关联的 QQ 故障记录失败", ex);
+            }
+        }
+        List<UUID> purged = result.purgedMachines;
         if (purged == null || purged.isEmpty()) return;
+        List<UUID> evicted = new ArrayList<>();
         synchronized (liveLock) {
             for (UUID id : purged) {
-                live.remove(id);
-                inactiveMachines.remove(id);
-                dirty.remove(id);
-                alertEvaluator.forgetMachine(id);
+                MachineSnapshot current = live.get(id);
+                if (current == null || current.availability == MachineSnapshot.Availability.REMOVED) {
+                    live.remove(id);
+                    inactiveMachines.remove(id);
+                    dirty.remove(id);
+                    alertEvaluator.forgetMachine(id);
+                    evicted.add(id);
+                }
             }
             generation.incrementAndGet();
         }
+        if (!evicted.isEmpty()) {
+            synchronized (faultStateLock) {
+                for (UUID id : evicted) openFaults.remove(id);
+            }
+        }
         try {
-            labels = requireDatabase().execute(MonitorHistory::labels);
+            labels = currentDb.execute(MonitorHistory::labels);
+            alertRules = currentDb.execute(MonitorHistory::alertRules);
         } catch (Exception ex) {
-            LOG.warn("清理已移除机器后刷新标签缓存失败", ex);
+            LOG.warn("清理已移除机器后刷新标签与规则缓存失败", ex);
         }
     }
 
     String resolveMachineName(MachineSnapshot machine) {
         MonitorHistory.Labels label = labels.get(machine.machineId);
-        if (label != null && label.alias != null) return label.alias;
+        if (label != null && label.alias != null && !label.alias.trim().isEmpty()) return label.alias.trim();
         DisplayAssets catalog = assets;
         if (catalog != null) {
             try {
                 String localized = catalog.machine(machine.metaId, machineLocalNameKey(machine.metaId)).name;
-                if (localized != null && !localized.isEmpty()) return localized;
+                if (localized != null && !localized.trim().isEmpty()) return localized.trim();
             } catch (IOException ex) {
                 LOG.warn("查询机器中文名失败，回退至服务端名称", ex);
             }
         }
-        return machine.name;
+        if (machine.name != null && !machine.name.trim().isEmpty()) return machine.name.trim();
+        return "meta:" + machine.metaId;
     }
 
     private void enqueueTick() {
@@ -642,7 +687,7 @@ final class MonitorRuntime implements AutoCloseable {
                 }));
                 storageUsage = current.maintenance(now, config.historyDays, config.dailyDays,
                     config.databaseMiB * 1024L * 1024L);
-                evictPurgedMachines(storageUsage.purgedMachines);
+                evictPurgedMachines(current, storageUsage);
                 updateBackupUsage(current, config.databasePath.resolveSibling("backups"));
             }
             if (now >= backupAt) performBackup(current, config, now);
@@ -739,19 +784,21 @@ final class MonitorRuntime implements AutoCloseable {
         List<MonitorHistory.AlertRule> rules = alertRules;
         if (rules.isEmpty() && live.isEmpty()) return;
         alertEvaluator.evaluate(rules, live, now, (machine, rule, observation) -> {
-            synchronized (faultStateLock) {
-                foldFault(openFaults, observation);
-            }
             db.recordCustomAlert(observation, (connection, incident, event) -> {
-                if (event.change == FaultObservation.Change.REMOVED) {
+                if (event.change == FaultObservation.Change.REMOVED || machine == null) {
                     qq.removeFault(connection, incident);
                     return;
                 }
-                if (!rule.notifyQq) return;
+                // 仅在 STARTED 时按规则决定是否推送 QQ；RECOVERED 始终通知 QqStore，确保已登记故障能正确恢复并清理。
+                if (event.change == FaultObservation.Change.STARTED && (rule == null || !rule.notifyQq)) return;
                 qq.recordFault(connection, new QqFault(incident, event.machineId,
                     resolveMachineName(machine), machine.dimension,
                     machine.x, machine.y, machine.z, event.kind, event.change, event.observedAt, true));
             });
+            synchronized (faultStateLock) {
+                foldFault(openFaults, observation);
+            }
+            generation.incrementAndGet();
         });
     }
 

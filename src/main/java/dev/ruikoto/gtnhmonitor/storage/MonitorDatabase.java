@@ -238,6 +238,8 @@ public final class MonitorDatabase implements AutoCloseable {
         recordInternal(observation, handler, false);
     }
 
+    private static final String CUSTOM_KINDS_SQL = "('STOPPED_RUNNING','CHUNK_UNLOADED','PROLONGED_IDLE','LOW_ENERGY_DRAW','MACHINE_REMOVED')";
+
     private void recordInternal(FaultObservation observation, FaultTransitionHandler handler, boolean checkSequence)
         throws SQLException {
         transaction(connection, () -> {
@@ -247,9 +249,13 @@ public final class MonitorDatabase implements AutoCloseable {
                 if (incidentId != null) {
                     if (!observation.baseline) countFault(observation);
                     handler.accept(connection, incidentId, observation);
+                } else if (!checkSequence) {
+                    // 同机器同类型已被其他规则打开时，允许后续开启 QQ 推送的规则补登记通知（不重复计入日汇总）。
+                    Long existing = findOpenIncident(observation.machineId, observation.kind);
+                    if (existing != null) handler.accept(connection, existing, observation);
                 }
             } else {
-                for (Map.Entry<Long, Kind> closed : closeIncidents(observation).entrySet()) {
+                for (Map.Entry<Long, Kind> closed : closeIncidents(observation, checkSequence).entrySet()) {
                     FaultObservation event = observation;
                     if (event.change == FaultObservation.Change.RECOVERED && event.kind == null) {
                         event = new FaultObservation(event.machineId, event.sequence, event.gameTick, event.observedAt,
@@ -317,9 +323,22 @@ public final class MonitorDatabase implements AutoCloseable {
         }
     }
 
-    private Map<Long, Kind> closeIncidents(FaultObservation observation) throws SQLException {
-        boolean oneKind = observation.change != FaultObservation.Change.REMOVED && observation.kind != null;
-        String kindFilter = oneKind ? " AND kind=?" : "";
+    private Long findOpenIncident(UUID machineId, Kind kind) throws SQLException {
+        try (PreparedStatement query = connection.prepareStatement(
+            "SELECT id FROM fault_incidents WHERE machine_id=? AND kind=? AND ended_at IS NULL LIMIT 1")) {
+            query.setString(1, machineId.toString());
+            query.setString(2, kind.name());
+            try (ResultSet rows = query.executeQuery()) {
+                return rows.next() ? rows.getLong(1) : null;
+            }
+        }
+    }
+
+    private Map<Long, Kind> closeIncidents(FaultObservation observation, boolean nativeOnlyWhenWildcard)
+        throws SQLException {
+        boolean oneKind = observation.kind != null;
+        String kindFilter = oneKind ? " AND kind=?"
+            : nativeOnlyWhenWildcard ? " AND kind NOT IN " + CUSTOM_KINDS_SQL : "";
         try (PreparedStatement update = connection.prepareStatement(
             "UPDATE fault_incidents SET ended_at=max(started_at, ?), end_change=?"
                 + " WHERE machine_id=? AND ended_at IS NULL" + kindFilter + " RETURNING id,kind")) {

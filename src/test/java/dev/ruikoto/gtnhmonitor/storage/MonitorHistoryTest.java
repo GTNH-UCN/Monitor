@@ -9,6 +9,7 @@ import static dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Availability.LOADED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -330,13 +331,17 @@ class MonitorHistoryTest {
             StorageMaintenance.Result before24h = db.maintenance(2_000 + day - 3_600_000L, 30, 180, 512 * 1024 * 1024L);
             assertTrue(before24h.purgedMachines.isEmpty());
             assertEquals(1, db.read(c -> MonitorHistory.lastMachines(c, world, 2_000 - 1)).size());
-            // 满 24 小时后彻底清理机器与外键关联表，同时保留历史故障记录
+            // 满 24 小时后彻底清理机器与外键关联表，自动关闭未结故障并保留历史故障记录
             StorageMaintenance.Result after24h = db.maintenance(2_000 + day + 1_000L, 30, 180, 512 * 1024 * 1024L);
             assertEquals(Collections.singletonList(machine), after24h.purgedMachines);
+            assertEquals(1, after24h.closedIncidents.size());
             assertTrue(db.read(c -> MonitorHistory.lastMachines(c, world, 0)).isEmpty());
             assertTrue(db.read(MonitorHistory::alertRules).isEmpty());
             assertTrue(db.read(c -> MonitorHistory.userHiddenMachines(c, player)).isEmpty());
-            assertEquals(1, db.recentFaults(machine, 10).size());
+            assertTrue(db.read(MonitorHistory::activeKinds).isEmpty());
+            java.util.List<MonitorDatabase.Incident> history = db.recentFaults(machine, 10);
+            assertEquals(1, history.size());
+            assertNotNull(history.get(0).endedAt);
         }
     }
 

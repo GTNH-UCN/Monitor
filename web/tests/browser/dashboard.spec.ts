@@ -18,6 +18,7 @@ async function mockMonitor(page: Page, initiallySignedIn = true, role: 'viewer' 
   let mixedRevocation = false
   let secondAccount = false
   let linked = initiallySignedIn
+  let qqBound = initiallySignedIn
   let confirmed = false
   async function json(route: Route, value: unknown, status = 200) { await route.fulfill({ json: value, status }) }
   await page.route('**/api/v1/**', async route => {
@@ -26,15 +27,23 @@ async function mockMonitor(page: Page, initiallySignedIn = true, role: 'viewer' 
     switch (endpoint) {
       case '/auth/me':
         return signedIn
-          ? json(route, secondAccount ? { accountId: 'ccb0a2f5-3e4d-4f86-9c31-f4f62a3960c6', username: 'Beth', role, csrfToken: 'second-token' }
+          ? json(route, secondAccount ? { accountId: 'ccb0a2f5-3e4d-4f86-9c31-f4f62a3960c6', username: 'Beth', role,
+              csrfToken: 'second-token', playerId: 'ccb0a2f5-3e4d-4f86-9c31-f4f62a3960c7', playerName: 'BethMC', qqBound: true }
             : { accountId: 'feb9f13d-434a-487f-b81d-d3e231d88d02', username: 'Alisa', role, csrfToken: 'fixture-token',
-              playerId: linked ? machine.machineId : null, playerName: linked ? 'AlisaMC' : null })
+              playerId: linked ? machine.machineId : null, playerName: linked ? 'AlisaMC' : null, qqBound })
           : json(route, { message: '请登录' }, 401)
       case '/auth/login':
+        expect(route.request().method()).toBe('POST')
+        expect(route.request().postDataJSON()).toEqual({ username: secondAccount ? 'Beth' : 'Alisa', password: 'test-password' })
+        signedIn = true
+        if (!secondAccount) { linked = true; qqBound = true }
+        return route.fulfill({ status: 204 })
       case '/auth/register':
         expect(route.request().method()).toBe('POST')
         expect(route.request().postDataJSON()).toEqual({ username: secondAccount ? 'Beth' : 'Alisa', password: 'test-password' })
         signedIn = true
+        linked = false
+        qqBound = false
         return route.fulfill({ status: 204 })
       case '/auth/logout':
         signedIn = false
@@ -77,6 +86,7 @@ async function mockMonitor(page: Page, initiallySignedIn = true, role: 'viewer' 
   })
   return {
     confirmGameAccount() { confirmed = true },
+    confirmQqAccount() { qqBound = true },
     revokeWhileProfileResponds() { mixedRevocation = true },
     nextLoginAsAnotherAccount() { mixedRevocation = false; signedIn = false; secondAccount = true },
   }
@@ -554,7 +564,10 @@ test('管理员日志可筛选个人操作，撤销角色后清除所见管理�
   await mockMonitor(page, true, 'admin')
   let admin = true
   await page.route('**/api/v1/auth/me', route => route.fulfill({
-    json: { accountId: 'a', username: 'Alisa', role: admin ? 'admin' : 'viewer', csrfToken: 'fixture-token' },
+    json: {
+      accountId: 'a', username: 'Alisa', role: admin ? 'admin' : 'viewer', csrfToken: 'fixture-token',
+      playerId: machine.machineId, playerName: 'AlisaMC', qqBound: true,
+    },
   }))
   await page.route('**/api/v1/audit?*', route => route.fulfill({ json: { items: [] } }))
   await page.route('**/api/v1/admin/audit?*', route => {
@@ -716,9 +729,70 @@ test('普通用户可管理自定义报警规则，且从当前和历史故障�
 
   // 普通用户可在「报警规则」创建、停用并删除规则
   await page.getByRole('navigation').getByRole('button', { name: '报警规则' }).click()
-  await page.getByLabel('目标机器').selectOption(machineB.machineId)
+  await page.getByLabel(/目标机器/).selectOption(machineB.machineId)
   await page.getByRole('button', { name: '添加报警规则' }).click()
   await expect(page.getByText('大型蒸汽研磨机 停止运行报警')).toBeVisible()
+  page.once('dialog', dialog => dialog.accept())
   await page.getByRole('button', { name: '删除', exact: true }).click()
   await expect(page.getByText('大型蒸汽研磨机 停止运行报警')).toBeHidden()
+})
+
+test('未同时绑定游戏账号和 QQ 的登录用户无法使用登录后功能，完成双重绑定后解锁', async ({ page }) => {
+  const account = await mockMonitor(page, false)
+  await page.goto('/')
+  await page.getByRole('button', { name: '登录', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: '注册' }).click()
+  await dialog.getByLabel('用户名').fill('Alisa')
+  await dialog.getByLabel('密码', { exact: true }).fill('test-password')
+  await dialog.getByRole('button', { name: '注册' }).click()
+  await expect(dialog).toBeHidden()
+
+  // 未绑定游戏和 QQ 时：顶部显示绑定提示，导航无「报警规则」，点收藏引导去设置
+  await expect(page.getByText(/请先绑定.*Minecraft 游戏账号 和 QQ 账号/)).toBeVisible()
+  await expect(page.getByRole('navigation').getByRole('button', { name: '报警规则' })).toBeHidden()
+  await page.getByRole('button', { name: '收藏 大型蒸汽研磨机', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible()
+
+  // 仅绑定游戏账号后，仍提示绑定 QQ
+  await page.getByRole('button', { name: '绑定游戏 ID' }).click()
+  account.confirmGameAccount()
+  await expect(page.getByText('游戏 ID：AlisaMC')).toBeVisible()
+  await expect(page.getByText(/请先绑定.*QQ 账号/)).toBeVisible()
+  await expect(page.getByRole('navigation').getByRole('button', { name: '报警规则' })).toBeHidden()
+
+  // 完成 QQ 绑定后立即解锁「报警规则」
+  account.confirmQqAccount()
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(page.getByRole('navigation').getByRole('button', { name: '报警规则' })).toBeVisible()
+})
+
+test('KPI 区块未加载与自定义故障筛选准确，报警规则编辑切换范围清空目标', async ({ page }) => {
+  await mockMonitor(page)
+  const alertMachine = {
+    ...machine, machineId: 'cccccccc-cccc-4ccc-8ccc-000000000001', metaId: 1140,
+    name: '油泵一号', activity: 'IDLE', faultKind: 'STOPPED_RUNNING',
+  }
+  const unloadedMachine = {
+    ...machine, machineId: 'cccccccc-cccc-4ccc-8ccc-000000000002', metaId: 1141,
+    name: '远端采矿机', availability: 'UNLOADED', activity: 'RUNNING',
+  }
+  await page.route('**/api/v1/overview', route => route.fulfill({
+    json: { discovered: 2, loaded: 1, running: 0, faulted: 1, updatedAt: machine.observedAt },
+  }))
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({
+    json: { items: [alertMachine, unloadedMachine] },
+  }))
+
+  await page.goto('/')
+  const listRegion = page.getByRole('region', { name: '机器列表' })
+  // 点击「区块未加载」筛选出未加载机器
+  await page.getByRole('button', { name: /区块未加载.*1/ }).click()
+  await expect(listRegion.getByRole('button', { name: /远端采矿机.*区块未加载/ })).toBeVisible()
+  await expect(listRegion.getByRole('button', { name: /油泵一号.*停止运行/ })).toBeHidden()
+
+  // 点击「有故障」可筛选出仅带自定义 faultKind 的油泵
+  await page.getByRole('button', { name: /有故障.*1/ }).click()
+  await expect(listRegion.getByRole('button', { name: /油泵一号.*停止运行/ })).toBeVisible()
+  await expect(listRegion.getByRole('button', { name: /远端采矿机.*区块未加载/ })).toBeHidden()
 })

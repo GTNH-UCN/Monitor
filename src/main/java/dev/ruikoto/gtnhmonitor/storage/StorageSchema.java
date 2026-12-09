@@ -48,7 +48,6 @@ final class StorageSchema {
             + " account_id TEXT NOT NULL REFERENCES web_accounts(id) ON DELETE CASCADE,"
             + " scope TEXT NOT NULL CHECK(scope IN ('MACHINE','MODEL')), target_key TEXT NOT NULL,"
             + " label TEXT, created_at INTEGER NOT NULL, UNIQUE(account_id, scope, target_key))");
-        sql.execute("CREATE INDEX user_hidden_account ON user_hidden_machines(account_id)");
         sql.execute("CREATE TABLE alert_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,"
             + " scope TEXT NOT NULL CHECK(scope IN ('MACHINE','MODEL')), target_key TEXT NOT NULL,"
             + " target_label TEXT, rule_type TEXT NOT NULL, grace_seconds INTEGER NOT NULL DEFAULT 15,"

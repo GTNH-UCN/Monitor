@@ -31,6 +31,16 @@ public interface DashboardBackend {
         return null;
     }
 
+    /** 指定游戏玩家是否已完成 QQ 绑定。 */
+    default boolean isQqBound(UUID playerId) throws IOException {
+        return false;
+    }
+
+    /** QQ 机器人是否已配置启用。 */
+    default boolean isQqEnabled() {
+        return false;
+    }
+
     /** 可选后端接口。未实现的路径返回 null。 */
     default Response handle(Request request) throws IOException {
         return null;

@@ -35,6 +35,7 @@ class CustomAlertEvaluatorTest {
         UUID actor = UUID.randomUUID();
         MonitorHistory.AlertRule rule;
         try (MonitorDatabase db = MonitorDatabase.open(base.resolve("alerts.db"), 1_000)) {
+            db.recordSnapshot(snap(pump, world, 1140, Availability.LOADED, Activity.IDLE, 16L, 1_000));
             rule = db.execute(c -> MonitorHistory.createAlertRule(c, "油泵停机", "MACHINE", pump.toString(), "油泵",
                 "STOPPED_RUNNING", 15, null, true, true, actor, 1_000));
         }
@@ -104,11 +105,61 @@ class CustomAlertEvaluatorTest {
         assertEquals(m1, events.get(0).machineId);
         assertEquals(Kind.CHUNK_UNLOADED, events.get(0).kind);
 
-        // 移除规则时自动关闭对应告警
+        // 移除规则时静默关闭对应告警（使用 REMOVED，不向 QQ 误发“已恢复”通知）
         evaluator.evaluate(Collections.emptyList(), live, 15_000, (m, r, e) -> events.add(e));
         assertEquals(2, events.size());
-        assertEquals(Change.RECOVERED, events.get(1).change);
+        assertEquals(Change.REMOVED, events.get(1).change);
         assertEquals(m1, events.get(1).machineId);
+    }
+
+    @Test
+    void lowEnergyDrawUsesMagnitudeForNegativeMultiblockPowerAndRestoresOpenAlerts() throws Exception {
+        UUID world = UUID.randomUUID();
+        UUID ebf = UUID.randomUUID();
+        UUID orphan = UUID.randomUUID();
+        UUID actor = UUID.randomUUID();
+        MonitorHistory.AlertRule lowPower;
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("low-energy.db"), 1_000)) {
+            db.recordSnapshot(snap(ebf, world, 1000, Availability.LOADED, Activity.RUNNING, -1920L, 1_000));
+            lowPower = db.execute(c -> MonitorHistory.createAlertRule(c, "高炉掉并行", "MACHINE", ebf.toString(), "电高炉",
+                "LOW_ENERGY_DRAW", 10, 1000L, true, true, actor, 1_000));
+        }
+
+        CustomAlertEvaluator evaluator = new CustomAlertEvaluator();
+        List<FaultObservation> events = new ArrayList<>();
+        Map<UUID, MachineSnapshot> live = new LinkedHashMap<>();
+
+        // GT5u 耗电多方块正常运行为负值 -1920 EU/t，按幅值 1920 >= 1000 不应误报
+        live.put(ebf, snap(ebf, world, 1000, Availability.LOADED, Activity.RUNNING, -1920L, 1_000));
+        evaluator.evaluate(Collections.singletonList(lowPower), live, 1_000, (m, r, e) -> events.add(e));
+        evaluator.evaluate(Collections.singletonList(lowPower), live, 20_000, (m, r, e) -> events.add(e));
+        assertTrue(events.isEmpty());
+
+        // 掉并行至 -480 EU/t（幅值 480 < 1000）持续 10 秒 -> 触发 LOW_ENERGY_DRAW
+        live.put(ebf, snap(ebf, world, 1000, Availability.LOADED, Activity.RUNNING, -480L, 21_000));
+        evaluator.evaluate(Collections.singletonList(lowPower), live, 21_000, (m, r, e) -> events.add(e));
+        evaluator.evaluate(Collections.singletonList(lowPower), live, 31_000, (m, r, e) -> events.add(e));
+        assertEquals(1, events.size());
+        assertEquals(Kind.LOW_ENERGY_DRAW, events.get(0).kind);
+        assertEquals(Change.STARTED, events.get(0).change);
+
+        // 模拟服务端重启：恢复绑定后，功率回到 -1920 EU/t 应正常发出 RECOVERED，孤儿告警静默 REMOVED
+        CustomAlertEvaluator restarted = new CustomAlertEvaluator();
+        List<FaultObservation> restoredEvents = new ArrayList<>();
+        Map<UUID, java.util.Set<Kind>> openFaults = new LinkedHashMap<>();
+        openFaults.put(ebf, Collections.singleton(Kind.LOW_ENERGY_DRAW));
+        openFaults.put(orphan, Collections.singleton(Kind.STOPPED_RUNNING));
+        restarted.restoreState(openFaults, Collections.singletonList(lowPower), live, 40_000,
+            (m, r, e) -> restoredEvents.add(e));
+        assertEquals(1, restoredEvents.size());
+        assertEquals(orphan, restoredEvents.get(0).machineId);
+        assertEquals(Change.REMOVED, restoredEvents.get(0).change);
+
+        live.put(ebf, snap(ebf, world, 1000, Availability.LOADED, Activity.RUNNING, -1920L, 45_000));
+        restarted.evaluate(Collections.singletonList(lowPower), live, 45_000, (m, r, e) -> restoredEvents.add(e));
+        assertEquals(2, restoredEvents.size());
+        assertEquals(ebf, restoredEvents.get(1).machineId);
+        assertEquals(Change.RECOVERED, restoredEvents.get(1).change);
     }
 
     private static MachineSnapshot snap(UUID id, UUID world, int metaId, Availability avail, Activity act, Long eut, long at) {

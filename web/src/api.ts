@@ -9,6 +9,8 @@ export interface User {
   username: string
   playerId?: string | null
   playerName?: string | null
+  qqBound?: boolean
+  qqBotEnabled?: boolean
   role: 'viewer' | 'admin'
   csrfToken: string
 }

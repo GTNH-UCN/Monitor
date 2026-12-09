@@ -95,14 +95,15 @@ public final class MachineSnapshot {
         this.parallel = parallel;
         this.runSequence = runSequence;
         this.recipe = recipe;
-        this.pendingOutputs = pendingOutputs.isEmpty() ? Collections.emptyList()
+        this.pendingOutputs = pendingOutputs == null || pendingOutputs.isEmpty() ? Collections.emptyList()
             : Collections.unmodifiableList(new ArrayList<>(pendingOutputs));
         this.removedAt = removedAt;
     }
 
     public MachineSnapshot withAvailability(Availability next, long time, long nextSequence, long tick) {
         Long nextRemovedAt = next == Availability.REMOVED ? (removedAt != null ? removedAt : time) : null;
-        return new MachineSnapshot(machineId, worldId, dimension, x, y, z, metaId, name, machineClass, next, activity,
+        Activity nextActivity = next == Availability.REMOVED ? Activity.NOT_APPLICABLE : activity;
+        return new MachineSnapshot(machineId, worldId, dimension, x, y, z, metaId, name, machineClass, next, nextActivity,
             enabled, formed, energyKind, time, nextSequence, tick, progress, maxProgress, energyPerTick, parallel,
             runSequence, recipe, pendingOutputs == null ? Collections.emptyList() : pendingOutputs, nextRemovedAt);
     }

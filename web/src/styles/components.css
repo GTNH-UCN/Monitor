@@ -522,7 +522,6 @@ input[type=color] {
   object-fit: contain;
   image-rendering: pixelated;
   transform-origin: center center;
-  will-change: transform;
 }
 
 /* 精致线性进度条 */

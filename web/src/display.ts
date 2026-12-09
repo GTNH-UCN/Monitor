@@ -1,5 +1,5 @@
 import { pinyin } from 'pinyin-pro'
-import type { Fault, IconPack, Machine, Resource } from './api'
+import type { Fault, IconPack, Machine, Resource, User } from './api'
 
 const stateLabels: Record<string, string> = {
   loaded: '已加载', unloaded: '区块未加载', removed: '已移除', running: '运行中',
@@ -69,6 +69,7 @@ export function machineModelKey(machine: Machine) {
 export const faultName = (fault?: Fault) => fault
   ? faultLabels[lower(fault.faultKind ?? fault.kind)] ?? fault.faultKind ?? fault.kind ?? '未知原因'
   : '未知原因'
+export const faultKindName = (kind?: string | null) => kind ? faultLabels[lower(kind)] ?? kind : ''
 export const faultId = (fault: Fault) => String(fault.incidentId ?? fault.id ?? '')
 export const stateName = (value?: string | null) => stateLabels[lower(value)] ?? value ?? '未知'
 export const deliveryName = (value: string) => deliveryLabels[lower(value)] ?? value
@@ -76,6 +77,23 @@ export const deliveryReason = (code?: string | null) => code ? deliveryCodeLabel
 export function machineState(machine: Machine) {
   const available = lower(machine.availability)
   return available === 'loaded' || available === '' ? lower(machine.activity) || 'unknown' : available
+}
+export function machineHasFault(machine: Machine) {
+  return lower(machine.availability) !== 'removed'
+    && (lower(machine.activity) === 'faulted' || Boolean(machine.faultKind))
+}
+export function machineOptionLabel(machine: Machine) {
+  return `${machineName(machine)} · ${dimensionName(machine.dimension)} (${coordinates(machine)})`
+}
+export function isAccountBound(user: User | null) {
+  return Boolean(user && user.playerId && user.qqBound === true)
+}
+export function missingBindingsText(user: User | null) {
+  if (!user) return ''
+  const missing: string[] = []
+  if (!user.playerId) missing.push('Minecraft 游戏账号')
+  if (!user.qqBound) missing.push('QQ 账号')
+  return missing.join(' 和 ')
 }
 export function dimensionName(dimension: number) {
   return dimension === 0 ? '主世界' : dimension === -1 ? '下界' : dimension === 1 ? '末地' : `维度 ${dimension}`

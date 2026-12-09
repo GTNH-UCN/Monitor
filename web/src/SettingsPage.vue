@@ -5,8 +5,9 @@ import {
   type Machine, type Page, type User,
 } from './api'
 import {
-  builtinFaultKindOptions, dimensionName, machineModelKey, machineModelLabel,
-  machineName, qqRouteOptions, shortTime, validTheme, type ThemeColors,
+  builtinFaultKindOptions, isAccountBound, lower, machineModelKey, machineModelLabel,
+  machineName, machineOptionLabel, missingBindingsText, qqRouteOptions, shortTime,
+  validTheme, type ThemeColors,
 } from './display'
 import UiIcon from './components/UiIcon.vue'
 
@@ -80,9 +81,12 @@ const globalHideModel = ref('')
 const personalHideScope = ref<'MACHINE' | 'MODEL'>('MACHINE')
 const personalHideTarget = ref('')
 
+const accountBound = computed(() => isAccountBound(props.user))
+
 const knownModels = computed(() => {
   const map = new Map<string, { key: string; label: string; count: number }>()
   for (const m of props.machines) {
+    if (lower(m.availability) === 'removed') continue
     const key = machineModelKey(m)
     if (!key) continue
     const existing = map.get(key)
@@ -93,10 +97,20 @@ const knownModels = computed(() => {
 })
 
 const knownMachines = computed(() =>
-  [...props.machines]
+  props.machines
+    .filter(m => lower(m.availability) !== 'removed')
     .sort((a, b) => machineName(a).localeCompare(machineName(b), 'zh-CN'))
-    .map(m => ({ id: m.machineId, label: `${machineName(m)} · ${dimensionName(m.dimension)}` })),
+    .map(m => ({ id: m.machineId, label: machineOptionLabel(m) })),
 )
+
+function personalHiddenLabel(item: HiddenConfig['personal'][number]) {
+  if (item.scope === 'MACHINE') {
+    const found = props.machines.find(m => m.machineId === item.targetKey)
+    return found ? machineOptionLabel(found) : (item.label ?? item.targetKey)
+  }
+  const found = knownModels.value.find(m => m.key === item.targetKey)
+  return found ? found.label : (item.label ?? item.targetKey)
+}
 
 const validAlerts = computed(() => {
   const value = alerts.value
@@ -264,6 +278,30 @@ async function saveQqPreference(enabled: boolean) {
 
 async function getGroupCode() {
   groupCode.value = await act<Challenge>('/admin/qq/group-challenges', 'POST', { alias: qqGroupName.value }, false)
+}
+
+async function refreshQqBinding() {
+  await load()
+  if (active) emit('refresh')
+}
+
+async function unbindQq() {
+  if (!window.confirm('确定解除当前 QQ 绑定？解除后需重新绑定才可使用登录功能。')) return
+  await act('/me/qq', 'DELETE')
+}
+
+async function deleteGroup(group: Group) {
+  if (!window.confirm(`确定删除机器分组「${group.name}」？`)) return
+  if (editGroup.value?.id === group.id) {
+    editGroup.value = null
+    groupName.value = ''
+  }
+  await act('/groups/' + group.id, 'DELETE')
+}
+
+async function removeQqGroup(row: QQGroup) {
+  if (!window.confirm(`确定移除告警群组「${row.alias ?? row.name ?? 'QQ群'}」？`)) return
+  await act('/admin/qq/groups/' + row.id, 'DELETE')
 }
 
 async function saveGroup() {
@@ -450,7 +488,7 @@ onBeforeUnmount(() => {
               type="button"
               class="danger-quiet"
               :disabled="qqPreferencePending"
-              @click="act('/me/qq', 'DELETE')"
+              @click="unbindQq"
             >
               解除绑定
             </button>
@@ -468,7 +506,7 @@ onBeforeUnmount(() => {
               {{ qqCode.expiresAt ? '有效至 ' + shortTime(qqCode.expiresAt) : '绑定码十分钟内有效' }}
             </p>
             <div class="action-row">
-              <button type="button" class="small subtle-btn" @click="load">刷新绑定状态</button>
+              <button type="button" class="small subtle-btn" @click="refreshQqBinding">刷新绑定状态</button>
             </div>
           </div>
 
@@ -494,20 +532,25 @@ onBeforeUnmount(() => {
           <span class="count-chip">{{ groups.length }} 个</span>
         </div>
 
-        <form class="action-row" @submit.prevent="saveGroup">
-          <input v-model.trim="groupName" maxlength="48" aria-label="分组名称" placeholder="输入分组名称…" style="flex: 1; min-width: 140px">
-          <button class="primary small" type="submit" :disabled="!groupName">{{ editGroup ? '保存名称' : '创建分组' }}</button>
-          <button v-if="editGroup" type="button" class="small quiet" @click="editGroup = null; groupName = ''">取消</button>
-        </form>
+        <p v-if="!accountBound" class="muted" style="font-size: 12.5px">
+          请先在上方绑定 {{ missingBindingsText(user) }} 后再管理机器分组。
+        </p>
+        <template v-else>
+          <form class="action-row" @submit.prevent="saveGroup">
+            <input v-model.trim="groupName" maxlength="48" aria-label="分组名称" placeholder="输入分组名称…" style="flex: 1; min-width: 140px">
+            <button class="primary small" type="submit" :disabled="!groupName">{{ editGroup ? '保存名称' : '创建分组' }}</button>
+            <button v-if="editGroup" type="button" class="small quiet" @click="editGroup = null; groupName = ''">取消</button>
+          </form>
 
-        <ul v-if="groups.length" class="settings-list">
-          <li v-for="group in groups" :key="group.id">
-            <span>{{ group.name }}</span>
-            <button type="button" class="small quiet" @click="editGroup = group; groupName = group.name">改名</button>
-            <button type="button" class="small danger-quiet" @click="act('/groups/' + group.id, 'DELETE')">删除分组</button>
-          </li>
-        </ul>
-        <p v-else class="muted" style="font-size: 12.5px">尚未创建机器分组。</p>
+          <ul v-if="groups.length" class="settings-list">
+            <li v-for="group in groups" :key="group.id">
+              <span>{{ group.name }}</span>
+              <button type="button" class="small quiet" @click="editGroup = group; groupName = group.name">改名</button>
+              <button type="button" class="small danger-quiet" @click="deleteGroup(group)">删除分组</button>
+            </li>
+          </ul>
+          <p v-else class="muted" style="font-size: 12.5px">尚未创建机器分组。</p>
+        </template>
       </article>
 
       <article v-if="user" class="settings-card panel">
@@ -519,33 +562,38 @@ onBeforeUnmount(() => {
           <span class="count-chip">{{ hidden.personal.length }} 项</span>
         </div>
         <p class="muted" style="font-size: 12.5px">仅对你自己生效；默认不显示在机器列表，可在列表工具栏点击「显示所有机器」随时查看。</p>
-        <form class="form-stack" @submit.prevent="addPersonalHidden">
-          <div class="segmented" role="group" aria-label="个人隐藏粒度">
-            <button type="button" :aria-pressed="personalHideScope === 'MACHINE'" @click="personalHideScope = 'MACHINE'; personalHideTarget = ''">按单台机器</button>
-            <button type="button" :aria-pressed="personalHideScope === 'MODEL'" @click="personalHideScope = 'MODEL'; personalHideTarget = ''">按机器类型</button>
-          </div>
-          <div class="action-row">
-            <select v-if="personalHideScope === 'MACHINE'" v-model="personalHideTarget" aria-label="选择要隐藏的机器" style="flex: 1">
-              <option value="" disabled>选择一台机器…</option>
-              <option v-for="item in knownMachines" :key="item.id" :value="item.id">{{ item.label }}</option>
-            </select>
-            <select v-else v-model="personalHideTarget" aria-label="选择要隐藏的机器类型" style="flex: 1">
-              <option value="" disabled>选择一种机器类型…</option>
-              <option v-for="item in knownModels" :key="item.key" :value="item.key">{{ item.label }}（{{ item.count }} 台）</option>
-            </select>
-            <button class="primary small" type="submit" :disabled="!personalHideTarget">添加隐藏</button>
-          </div>
-        </form>
-        <ul v-if="hidden.personal.length" class="settings-list">
-          <li v-for="item in hidden.personal" :key="item.id">
-            <span>
-              <span class="tag-chip" style="margin-right: 6px">{{ item.scope === 'MODEL' ? '类型' : '单机' }}</span>
-              {{ item.label ?? item.targetKey }}
-            </span>
-            <button type="button" class="small danger-quiet" @click="removePersonalHidden(item.id)">取消隐藏</button>
-          </li>
-        </ul>
-        <p v-else class="muted" style="font-size: 12.5px">暂无个人隐藏项。</p>
+        <p v-if="!accountBound" class="muted" style="font-size: 12.5px">
+          请先在上方绑定 {{ missingBindingsText(user) }} 后再配置个人隐藏。
+        </p>
+        <template v-else>
+          <form class="form-stack" @submit.prevent="addPersonalHidden">
+            <div class="segmented" role="group" aria-label="个人隐藏粒度">
+              <button type="button" :aria-pressed="personalHideScope === 'MACHINE'" @click="personalHideScope = 'MACHINE'; personalHideTarget = ''">按单台机器</button>
+              <button type="button" :aria-pressed="personalHideScope === 'MODEL'" @click="personalHideScope = 'MODEL'; personalHideTarget = ''">按机器类型</button>
+            </div>
+            <div class="action-row">
+              <select v-if="personalHideScope === 'MACHINE'" v-model="personalHideTarget" aria-label="选择要隐藏的机器" style="flex: 1">
+                <option value="" disabled>选择一台机器…</option>
+                <option v-for="item in knownMachines" :key="item.id" :value="item.id">{{ item.label }}</option>
+              </select>
+              <select v-else v-model="personalHideTarget" aria-label="选择要隐藏的机器类型" style="flex: 1">
+                <option value="" disabled>选择一种机器类型…</option>
+                <option v-for="item in knownModels" :key="item.key" :value="item.key">{{ item.label }}（{{ item.count }} 台）</option>
+              </select>
+              <button class="primary small" type="submit" :disabled="!personalHideTarget">添加隐藏</button>
+            </div>
+          </form>
+          <ul v-if="hidden.personal.length" class="settings-list">
+            <li v-for="item in hidden.personal" :key="item.id">
+              <span>
+                <span class="tag-chip" style="margin-right: 6px">{{ item.scope === 'MODEL' ? '类型' : '单机' }}</span>
+                {{ personalHiddenLabel(item) }}
+              </span>
+              <button type="button" class="small danger-quiet" @click="removePersonalHidden(item.id)">取消隐藏</button>
+            </li>
+          </ul>
+          <p v-else class="muted" style="font-size: 12.5px">暂无个人隐藏项。</p>
+        </template>
       </article>
 
       <template v-if="user?.role === 'admin'">
@@ -605,7 +653,7 @@ onBeforeUnmount(() => {
                 {{ row.enabled === false ? '启用' : '停用' }}
               </button>
               <button type="button" class="small quiet" @click="act('/admin/qq/test', 'POST', { groupId: row.id })">测试</button>
-              <button type="button" class="small danger-quiet" @click="act('/admin/qq/groups/' + row.id, 'DELETE')">移除</button>
+              <button type="button" class="small danger-quiet" @click="removeQqGroup(row)">移除</button>
             </li>
           </ul>
           <p v-else class="muted" style="font-size: 12.5px">尚未登记 QQ 告警群。</p>
@@ -687,6 +735,9 @@ onBeforeUnmount(() => {
                 <input v-model="alerts.allowedFaultKinds" type="checkbox" :value="value">{{ name }}
               </label>
             </fieldset>
+            <p class="muted" style="font-size: 12px; margin-top: -6px">
+              仅控制上述内置 GT 故障类型；自定义报警规则的 QQ 推送由「报警规则」页各自开关控制。
+            </p>
             <div class="action-row">
               <button type="submit" class="primary small" :disabled="!validAlerts">保存告警设置</button>
             </div>

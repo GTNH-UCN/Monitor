@@ -5,7 +5,8 @@ import {
   type Machine, type TeleportDestination, type User,
 } from './api'
 import {
-  coordinates, dimensionName, duration, lower, machineName, machineState, progressPercent,
+  coordinates, dimensionName, duration, faultKindName, isAccountBound, lower,
+  machineHasFault, machineName, machineState, missingBindingsText, progressPercent,
   quantity, resourceIcon, shortTime, stateName, teleportCommand,
 } from './display'
 import AssetIcon from './components/AssetIcon.vue'
@@ -112,6 +113,11 @@ const points = computed<[number, number | null][]>(() => {
 
 function beginEditing() {
   if (!props.user) { emit('login'); return }
+  if (!isAccountBound(props.user)) {
+    positionError.value = `请先在设置中绑定 ${missingBindingsText(props.user)}。`
+    emit('account')
+    return
+  }
   draft.value = {
     alias: props.machine.alias ?? '',
     groupId: String(props.machine.groupId ?? ''),
@@ -146,7 +152,7 @@ async function teleport() {
   if (teleporting.value) return
   const user = props.user
   if (!user) { emit('login'); return }
-  if (!user.playerId) { emit('account'); return }
+  if (!isAccountBound(user)) { emit('account'); return }
   clearPositionFeedback()
   const machine = props.machine.machineId
   teleporting.value = true
@@ -175,6 +181,9 @@ async function teleport() {
         <div class="detail-hero-top">
           <h2>{{ machineName(machine) }}</h2>
           <span class="state-pill" :data-state="state">{{ stateName(state) }}</span>
+          <span v-if="machineHasFault(machine) && state !== 'faulted' && machine.faultKind" class="tag-chip fault">
+            {{ faultKindName(machine.faultKind) }}
+          </span>
         </div>
         <div class="detail-subtitle">
           <span v-if="machine.alias && machine.alias !== localizedName">{{ localizedName }}</span>
@@ -221,7 +230,7 @@ async function teleport() {
           {{ personalHiddenId != null ? '取消个人隐藏' : '隐藏此机器' }}
         </button>
         <button
-          v-if="user"
+          v-if="user && lower(machine.availability) !== 'removed'"
           type="button"
           class="small quiet"
           @click="$emit('createAlert', machine)"
@@ -350,9 +359,9 @@ async function teleport() {
           <time>{{ shortTime(event.observedAt ?? event.at) }}</time>
           <span
             class="state-pill"
-            :data-state="lower(event.availability) === 'unloaded' ? 'unloaded' : lower(event.activity)"
+            :data-state="lower(event.availability) === 'unloaded' ? 'unloaded' : lower(event.availability) === 'removed' ? 'removed' : lower(event.activity)"
           >
-            {{ lower(event.availability) === 'unloaded' ? '区块未加载' : stateName(event.activity) }}
+            {{ lower(event.availability) === 'unloaded' ? '区块未加载' : lower(event.availability) === 'removed' ? '已移除' : stateName(event.activity) }}
           </span>
         </li>
       </ul>

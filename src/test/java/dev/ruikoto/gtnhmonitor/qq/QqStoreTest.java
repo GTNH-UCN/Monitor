@@ -117,6 +117,25 @@ class QqStoreTest {
             assertNotNull(second);
             assertTrue(first.target.kind != second.target.kind);
             assertTrue(second.content.contains("停止运行"));
+
+            // 批次内同时存在“冷却抑制的旧故障 + 私聊失败的新故障”时，新故障仍须回退发群，不得被抑制记录吞掉。
+            UUID machineOne = UUID.randomUUID();
+            UUID machineTwo = UUID.randomUUID();
+            long batchBase = START + 100_000;
+            record(c, config, 10, machineOne, batchBase, STARTED);
+            QqStore.Work warm = claim(c, config, online, batchBase + 10_000);
+            assertNotNull(warm);
+            QqStore.finish(c, config.appId, warm, state(SendResult.State.SENT), batchBase + 10_001);
+            // 同一窗口内 machineOne 再次故障（冷却抑制）+ machineTwo 首次故障（应发送）
+            record(c, config, 11, machineOne, batchBase + 20_000, STARTED);
+            record(c, config, 12, machineTwo, batchBase + 20_001, STARTED);
+            QqStore.Work mixedPrivate = claim(c, config, online, batchBase + 31_000);
+            assertNotNull(mixedPrivate);
+            assertEquals(Target.Kind.PRIVATE, mixedPrivate.target.kind);
+            QqStore.finish(c, config.appId, mixedPrivate, state(SendResult.State.REJECTED), batchBase + 31_001);
+            QqStore.Work mixedFallback = claim(c, config, online, batchBase + 31_002);
+            assertNotNull(mixedFallback);
+            assertEquals(Target.Kind.GROUP, mixedFallback.target.kind);
         }
     }
 

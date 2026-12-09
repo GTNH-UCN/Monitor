@@ -511,20 +511,25 @@ public final class MonitorHistory {
         UUID actor, String actorName, long now) throws SQLException {
         String key = cleanModelKey(modelKey);
         String label = cleanText(displayName, 128, false);
+        GlobalHiddenModel[] saved = new GlobalHiddenModel[1];
         MonitorDatabase.transaction(connection, () -> {
             try (PreparedStatement sql = connection.prepareStatement(
                 "INSERT INTO global_hidden_models(model_key,display_name,created_by,created_at) VALUES(?,?,?,?)"
-                    + " ON CONFLICT(model_key) DO UPDATE SET display_name=COALESCE(excluded.display_name,display_name)")) {
+                    + " ON CONFLICT(model_key) DO UPDATE SET display_name=COALESCE(excluded.display_name,display_name)"
+                    + " RETURNING model_key,display_name,created_at")) {
                 sql.setString(1, key);
                 sql.setString(2, label);
                 sql.setString(3, actor.toString());
                 sql.setLong(4, now);
-                sql.executeUpdate();
+                try (ResultSet row = sql.executeQuery()) {
+                    if (!row.next()) throw new SQLException("无法保存全局隐藏机器类型");
+                    saved[0] = new GlobalHiddenModel(row.getString(1), row.getString(2), row.getLong(3));
+                }
             }
-            ActivityLog.record(connection, actor, actorName, now, "admin", "hide_global_model",
-                label == null ? key : label + " (" + key + ")", "done");
+            String auditLabel = saved[0].displayName == null ? key : saved[0].displayName + " (" + key + ")";
+            ActivityLog.record(connection, actor, actorName, now, "admin", "hide_global_model", auditLabel, "done");
         });
-        return new GlobalHiddenModel(key, label, now);
+        return saved[0];
     }
 
     public static boolean removeGlobalHiddenModel(Connection connection, String modelKey, UUID actor, String actorName,
@@ -561,11 +566,16 @@ public final class MonitorHistory {
     public static UserHiddenMachine addUserHiddenMachine(Connection connection, UUID accountId, String actorName,
         String scope, String targetKey, String label, long now) throws SQLException {
         String cleanScope = cleanScope(scope);
-        String cleanKey = "MACHINE".equals(cleanScope) ? UUID.fromString(targetKey.trim()).toString()
-            : cleanModelKey(targetKey);
+        String cleanKey = "MACHINE".equals(cleanScope) ? cleanMachineKey(targetKey) : cleanModelKey(targetKey);
         String cleanLabel = cleanText(label, 128, false);
         UserHiddenMachine[] result = new UserHiddenMachine[1];
         MonitorDatabase.transaction(connection, () -> {
+            if ("MACHINE".equals(cleanScope)) requireMachineExists(connection, cleanKey);
+            if (!userHiddenExists(connection, accountId, cleanScope, cleanKey)
+                && countRows(connection, "SELECT COUNT(*) FROM user_hidden_machines WHERE account_id=?",
+                    accountId.toString()) >= 500) {
+                throw new IllegalArgumentException("个人隐藏记录最多保存 500 条");
+            }
             try (PreparedStatement sql = connection.prepareStatement(
                 "INSERT INTO user_hidden_machines(account_id,scope,target_key,label,created_at) VALUES(?,?,?,?,?)"
                     + " ON CONFLICT(account_id,scope,target_key) DO UPDATE SET label=COALESCE(excluded.label,label)"
@@ -581,7 +591,7 @@ public final class MonitorHistory {
                 }
             }
             ActivityLog.record(connection, accountId, actorName, now, "personal", "hide_machine",
-                cleanLabel == null ? cleanKey : cleanLabel, "done");
+                result[0].label == null ? cleanKey : result[0].label, "done");
         });
         return result[0];
     }
@@ -616,18 +626,32 @@ public final class MonitorHistory {
         }
     }
 
+    public static AlertRule alertRule(Connection connection, long id) throws SQLException {
+        try (PreparedStatement sql = connection.prepareStatement(
+            "SELECT id,name,scope,target_key,target_label,rule_type,grace_seconds,threshold,enabled,notify_qq,"
+                + "updated_at FROM alert_rules WHERE id=?")) {
+            sql.setLong(1, id);
+            try (ResultSet row = sql.executeQuery()) {
+                return row.next() ? new AlertRule(row) : null;
+            }
+        }
+    }
+
     public static AlertRule createAlertRule(Connection connection, String name, String scope, String targetKey,
         String targetLabel, String ruleType, int graceSeconds, Long threshold, boolean enabled, boolean notifyQq,
         UUID actor, long now) throws SQLException {
         String cleanName = cleanText(name, 80, true);
         String cleanScope = cleanScope(scope);
-        String cleanKey = "MACHINE".equals(cleanScope) ? UUID.fromString(targetKey.trim()).toString()
-            : cleanModelKey(targetKey);
+        String cleanKey = "MACHINE".equals(cleanScope) ? cleanMachineKey(targetKey) : cleanModelKey(targetKey);
         String cleanLabel = cleanText(targetLabel, 128, false);
         String cleanType = cleanRuleType(ruleType);
         validateRuleParams(cleanType, graceSeconds, threshold);
         AlertRule[] created = new AlertRule[1];
         MonitorDatabase.transaction(connection, () -> {
+            if ("MACHINE".equals(cleanScope)) requireMachineExists(connection, cleanKey);
+            if (countRows(connection, "SELECT COUNT(*) FROM alert_rules", null) >= 500) {
+                throw new IllegalArgumentException("自定义报警规则最多创建 500 条");
+            }
             try (PreparedStatement sql = connection.prepareStatement(
                 "INSERT INTO alert_rules(name,scope,target_key,target_label,rule_type,grace_seconds,threshold,"
                     + "enabled,notify_qq,created_by,updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
@@ -660,8 +684,7 @@ public final class MonitorHistory {
         UUID actor, long now) throws SQLException {
         String cleanName = cleanText(name, 80, true);
         String cleanScope = cleanScope(scope);
-        String cleanKey = "MACHINE".equals(cleanScope) ? UUID.fromString(targetKey.trim()).toString()
-            : cleanModelKey(targetKey);
+        String cleanKey = "MACHINE".equals(cleanScope) ? cleanMachineKey(targetKey) : cleanModelKey(targetKey);
         String cleanLabel = cleanText(targetLabel, 128, false);
         String cleanType = cleanRuleType(ruleType);
         validateRuleParams(cleanType, graceSeconds, threshold);
@@ -706,9 +729,51 @@ public final class MonitorHistory {
         return value;
     }
 
+    private static String cleanMachineKey(String key) {
+        String value = key == null ? "" : key.trim();
+        if (value.length() != 36) throw new IllegalArgumentException("机器标识无效");
+        try {
+            return UUID.fromString(value).toString();
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException("机器标识无效");
+        }
+    }
+
+    private static void requireMachineExists(Connection connection, String machineId) throws SQLException {
+        try (PreparedStatement query = connection.prepareStatement(
+            "SELECT 1 FROM machines WHERE machine_id=? LIMIT 1")) {
+            query.setString(1, machineId);
+            try (ResultSet row = query.executeQuery()) {
+                if (!row.next()) throw new IllegalArgumentException("目标机器不存在或已被清理");
+            }
+        }
+    }
+
+    private static boolean userHiddenExists(Connection connection, UUID accountId, String scope, String key)
+        throws SQLException {
+        try (PreparedStatement query = connection.prepareStatement(
+            "SELECT 1 FROM user_hidden_machines WHERE account_id=? AND scope=? AND target_key=? LIMIT 1")) {
+            query.setString(1, accountId.toString());
+            query.setString(2, scope);
+            query.setString(3, key);
+            try (ResultSet row = query.executeQuery()) {
+                return row.next();
+            }
+        }
+    }
+
+    private static int countRows(Connection connection, String sql, String param) throws SQLException {
+        try (PreparedStatement query = connection.prepareStatement(sql)) {
+            if (param != null) query.setString(1, param);
+            try (ResultSet row = query.executeQuery()) {
+                return row.next() ? row.getInt(1) : 0;
+            }
+        }
+    }
+
     private static String cleanModelKey(String key) {
         String value = key == null ? "" : key.trim();
-        if (!value.matches("meta:[0-9]{1,7}|class:[A-Za-z0-9_.$]{1,180}")) {
+        if (!value.matches("meta:(?:0|[1-9][0-9]{0,6})|class:[A-Za-z0-9_.$]{1,180}")) {
             throw new IllegalArgumentException("机器型号标识无效");
         }
         return value;

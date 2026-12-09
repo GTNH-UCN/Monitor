@@ -43,9 +43,10 @@ public final class StorageMaintenance {
         long rollBefore = fineBefore;
         long removedCutoff = Math.max(0, now - SnapshotHistory.DAY);
         List<UUID> purged = new ArrayList<>();
+        List<Long> closedIncidents = new ArrayList<>();
         MonitorDatabase.transaction(connection, () -> {
+            purged.addAll(purgeRemovedMachines(removedCutoff, now, closedIncidents));
             expire(historyCut, dailyCut, now);
-            purged.addAll(purgeRemovedMachines(removedCutoff));
             rollup(rollBefore);
         });
 
@@ -71,7 +72,7 @@ public final class StorageMaintenance {
         }
         Path wal = path.resolveSibling(path.getFileName() + "-wal");
         long walBytes = Files.isRegularFile(wal) ? Files.size(wal) : 0L;
-        return new Result(dataBytes, walBytes, budgetBytes, reserve, historyPaused, purged);
+        return new Result(dataBytes, walBytes, budgetBytes, reserve, historyPaused, purged, closedIncidents);
     }
 
     void advanceBudgetGap(long now) throws SQLException {
@@ -99,18 +100,30 @@ public final class StorageMaintenance {
         }
     }
 
-    /** 永久清理已移除满 24 小时的机器及其关联外键记录，保留历史故障与日汇总。 */
-    private List<UUID> purgeRemovedMachines(long cutoff) throws SQLException {
+    /** 永久清理已移除满 24 小时的机器及其关联外键记录，关闭残留未结故障，并保留历史故障与日汇总。 */
+    private List<UUID> purgeRemovedMachines(long cutoff, long now, List<Long> closedIncidents) throws SQLException {
         List<UUID> removed = new ArrayList<>();
         try (PreparedStatement select = connection.prepareStatement(
             "SELECT machine_id FROM machines WHERE availability='REMOVED'"
-                + " AND COALESCE(removed_at, observed_at)<=? LIMIT 500")) {
+                + " AND (removed_at<=? OR (removed_at IS NULL AND observed_at<=?)) LIMIT 500")) {
             select.setLong(1, cutoff);
+            select.setLong(2, cutoff);
             try (ResultSet rows = select.executeQuery()) {
                 while (rows.next()) removed.add(UUID.fromString(rows.getString(1)));
             }
         }
         if (removed.isEmpty()) return removed;
+        try (PreparedStatement close = connection.prepareStatement(
+            "UPDATE fault_incidents SET ended_at=max(started_at, ?), end_change='REMOVED'"
+                + " WHERE machine_id=? AND ended_at IS NULL RETURNING id")) {
+            for (UUID id : removed) {
+                close.setLong(1, now);
+                close.setString(2, id.toString());
+                try (ResultSet rows = close.executeQuery()) {
+                    while (rows.next()) closedIncidents.add(rows.getLong(1));
+                }
+            }
+        }
         String[] childTables = {
             "DELETE FROM machine_labels WHERE machine_id=?",
             "DELETE FROM favorites WHERE machine_id=?",
@@ -193,15 +206,17 @@ public final class StorageMaintenance {
         public final long reservedBytes;
         public final boolean historyPaused;
         public final List<UUID> purgedMachines;
+        public final List<Long> closedIncidents;
 
         private Result(long dataBytes, long walBytes, long budgetBytes, long reservedBytes, boolean historyPaused,
-            List<UUID> purgedMachines) {
+            List<UUID> purgedMachines, List<Long> closedIncidents) {
             this.dataBytes = dataBytes;
             this.walBytes = walBytes;
             this.budgetBytes = budgetBytes;
             this.reservedBytes = reservedBytes;
             this.historyPaused = historyPaused;
             this.purgedMachines = Collections.unmodifiableList(new ArrayList<>(purgedMachines));
+            this.closedIncidents = Collections.unmodifiableList(new ArrayList<>(closedIncidents));
         }
     }
 }

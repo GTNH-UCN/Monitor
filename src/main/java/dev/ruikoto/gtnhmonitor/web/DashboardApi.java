@@ -138,6 +138,8 @@ final class DashboardApi {
                 model.addProperty("playerId", player.playerId.toString());
                 model.addProperty("playerName", player.playerName);
             }
+            model.addProperty("qqBound", player.playerId != null && backend.isQqBound(player.playerId));
+            model.addProperty("qqBotEnabled", backend.isQqEnabled());
             model.addProperty("role", player.admin ? "admin" : "viewer");
             model.addProperty("csrfToken", player.csrfToken);
             return Response.ok(model);

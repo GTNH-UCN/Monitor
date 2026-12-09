@@ -33,14 +33,54 @@ final class CustomAlertEvaluator {
         bindings.keySet().removeIf(key -> key.machineId.equals(machineId));
     }
 
+    /** 启动恢复：重建重启前未结自定义告警的绑定，并对已无匹配规则的孤儿告警执行静默关闭。 */
+    void restoreState(Map<UUID, Set<Kind>> openFaults, List<AlertRule> rules, Map<UUID, MachineSnapshot> live,
+        long now, TransitionHandler handler) throws Exception {
+        for (MachineSnapshot snapshot : live.values()) {
+            MachineTrack track = tracks.computeIfAbsent(snapshot.machineId, ignored -> new MachineTrack());
+            if (snapshot.availability == Availability.LOADED) {
+                track.wasObserved = true;
+            }
+            if (snapshot.activity == Activity.RUNNING && snapshot.availability != Availability.REMOVED) {
+                track.wasRunning = true;
+            }
+        }
+        List<AlertRule> enabled = sortedEnabledRules(rules);
+        for (Map.Entry<UUID, Set<Kind>> entry : openFaults.entrySet()) {
+            UUID machineId = entry.getKey();
+            MachineSnapshot snapshot = live.get(machineId);
+            for (Kind kind : entry.getValue()) {
+                if (!kind.isCustomAlert()) continue;
+                boolean matched = false;
+                if (snapshot != null) {
+                    for (AlertRule rule : enabled) {
+                        if (kindOf(rule.ruleType) == kind && matches(rule, snapshot)) {
+                            BindingKey key = new BindingKey(rule.id, machineId);
+                            RuleBinding binding = bindings.computeIfAbsent(key, ignored -> new RuleBinding(rule, kind));
+                            binding.lastRule = rule;
+                            binding.active = true;
+                            matched = true;
+                        }
+                    }
+                }
+                if (!matched) {
+                    long tick = snapshot == null ? 0L : snapshot.gameTick;
+                    handler.accept(snapshot, null, new FaultObservation(
+                        machineId, 1, tick, now, Change.REMOVED, kind, null, false));
+                }
+            }
+        }
+    }
+
     void evaluate(List<AlertRule> rules, Map<UUID, MachineSnapshot> live, long now, TransitionHandler handler)
         throws Exception {
+        List<AlertRule> orderedEnabled = sortedEnabledRules(rules);
         Map<Long, AlertRule> enabledRules = new HashMap<>();
-        for (AlertRule rule : rules) {
-            if (rule.enabled) enabledRules.put(rule.id, rule);
+        for (AlertRule rule : orderedEnabled) {
+            enabledRules.put(rule.id, rule);
         }
 
-        // 先处理已停用、已删除或目标不再匹配的旧绑定，自动收敛告警。
+        // 先处理已停用、已删除或目标不再匹配的旧绑定，采用 REMOVED 静默收敛（不向 QQ 误发“已恢复”通知）。
         List<BindingKey> staleKeys = new ArrayList<>();
         for (Map.Entry<BindingKey, RuleBinding> entry : bindings.entrySet()) {
             BindingKey key = entry.getKey();
@@ -51,14 +91,14 @@ final class CustomAlertEvaluator {
             }
         }
         for (BindingKey stale : staleKeys) {
-            RuleBinding removed = bindings.remove(stale);
-            if (removed != null && removed.active && !hasOtherActiveKind(stale.machineId, removed.kind)) {
+            RuleBinding existing = bindings.get(stale);
+            if (existing != null && existing.active && !hasOtherActiveKind(stale.machineId, existing.kind, stale.ruleId)) {
                 MachineSnapshot snapshot = live.get(stale.machineId);
-                if (snapshot != null) {
-                    handler.accept(snapshot, removed.lastRule, new FaultObservation(
-                        stale.machineId, 1, snapshot.gameTick, now, Change.RECOVERED, removed.kind, null, false));
-                }
+                long tick = snapshot == null ? 0L : snapshot.gameTick;
+                handler.accept(snapshot, existing.lastRule, new FaultObservation(
+                    stale.machineId, 1, tick, now, Change.REMOVED, existing.kind, null, false));
             }
+            bindings.remove(stale);
         }
 
         // 清理已彻底不在 live 中的轨迹
@@ -67,14 +107,14 @@ final class CustomAlertEvaluator {
             if (!liveIds.contains(it.next())) it.remove();
         }
 
-        // 评估所有当前机器快照
+        // 评估所有当前机器快照（非 MACHINE_REMOVED 规则先于 MACHINE_REMOVED 执行，避免移除收敛误伤新告警）
         for (MachineSnapshot machine : live.values()) {
             MachineTrack track = tracks.computeIfAbsent(machine.machineId, ignored -> new MachineTrack());
             if (machine.availability == Availability.LOADED) {
                 track.wasObserved = true;
                 if (machine.activity == Activity.RUNNING) track.wasRunning = true;
             }
-            for (AlertRule rule : enabledRules.values()) {
+            for (AlertRule rule : orderedEnabled) {
                 if (!matches(rule, machine)) continue;
                 evaluateBinding(machine, track, rule, now, handler);
             }
@@ -82,6 +122,18 @@ final class CustomAlertEvaluator {
                 track.wasRunning = false;
             }
         }
+    }
+
+    private static List<AlertRule> sortedEnabledRules(List<AlertRule> rules) {
+        List<AlertRule> others = new ArrayList<>();
+        List<AlertRule> removals = new ArrayList<>();
+        for (AlertRule rule : rules) {
+            if (!rule.enabled) continue;
+            if ("MACHINE_REMOVED".equals(rule.ruleType)) removals.add(rule);
+            else others.add(rule);
+        }
+        others.addAll(removals);
+        return others;
     }
 
     private void evaluateBinding(MachineSnapshot machine, MachineTrack track, AlertRule rule, long now,
@@ -98,22 +150,23 @@ final class CustomAlertEvaluator {
             if (!binding.active) {
                 if (binding.conditionSince == null) binding.conditionSince = now;
                 if (now - binding.conditionSince >= rule.graceSeconds * 1000L) {
-                    binding.active = true;
+                    // 先持久化成功再翻转内存状态，避免数据库异常导致状态失步。
                     handler.accept(machine, rule, new FaultObservation(
                         machine.machineId, 1, machine.gameTick, now, Change.STARTED, kind,
                         "规则：" + rule.name, false));
+                    binding.active = true;
                 }
             }
         } else if (recovered) {
             binding.conditionSince = null;
             if (binding.active) {
-                binding.active = false;
-                if (!hasOtherActiveKind(machine.machineId, kind)) {
+                if (!hasOtherActiveKind(machine.machineId, kind, rule.id)) {
                     Change change = machine.availability == Availability.REMOVED && !"MACHINE_REMOVED".equals(rule.ruleType)
                         ? Change.REMOVED : Change.RECOVERED;
                     handler.accept(machine, rule, new FaultObservation(
                         machine.machineId, 1, machine.gameTick, now, change, kind, null, false));
                 }
+                binding.active = false;
             }
         } else {
             // 过渡或区块卸载态（如 STOPPED_RUNNING 遇到 UNLOADED）不累积停机计时，也不误消已激活告警。
@@ -121,9 +174,12 @@ final class CustomAlertEvaluator {
         }
     }
 
-    private boolean hasOtherActiveKind(UUID machineId, Kind kind) {
+    private boolean hasOtherActiveKind(UUID machineId, Kind kind, long excludeRuleId) {
         for (Map.Entry<BindingKey, RuleBinding> entry : bindings.entrySet()) {
-            if (entry.getKey().machineId.equals(machineId) && entry.getValue().active && entry.getValue().kind == kind) {
+            if (entry.getKey().ruleId != excludeRuleId
+                && entry.getKey().machineId.equals(machineId)
+                && entry.getValue().active
+                && entry.getValue().kind == kind) {
                 return true;
             }
         }
@@ -151,7 +207,7 @@ final class CustomAlertEvaluator {
             case "LOW_ENERGY_DRAW":
                 return machine.availability == Availability.LOADED && machine.activity == Activity.RUNNING
                     && machine.energyPerTick != null && rule.threshold != null
-                    && machine.energyPerTick < rule.threshold;
+                    && energyMagnitude(machine.energyPerTick) < rule.threshold;
             case "MACHINE_REMOVED":
                 return track.wasObserved && machine.availability == Availability.REMOVED;
             default:
@@ -172,13 +228,18 @@ final class CustomAlertEvaluator {
             case "LOW_ENERGY_DRAW":
                 return (machine.availability == Availability.LOADED && machine.activity == Activity.RUNNING
                     && machine.energyPerTick != null && rule.threshold != null
-                    && machine.energyPerTick >= rule.threshold)
+                    && energyMagnitude(machine.energyPerTick) >= rule.threshold)
                     || machine.availability == Availability.REMOVED;
             case "MACHINE_REMOVED":
                 return machine.availability == Availability.LOADED;
             default:
                 return false;
         }
+    }
+
+    /** GT5u 耗电多方块运行期 mEUt/lEUt 为负值，统一按绝对功率幅值与正整数阈值比较。 */
+    private static long energyMagnitude(long value) {
+        return value == Long.MIN_VALUE ? Long.MAX_VALUE : Math.abs(value);
     }
 
     static Kind kindOf(String ruleType) {

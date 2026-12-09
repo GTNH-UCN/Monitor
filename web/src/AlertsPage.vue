@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { AlertRule, AlertRuleType, Machine } from './api'
-import { alertRuleTypeOptions, dimensionName, duration, machineModelKey, machineModelLabel, machineName } from './display'
+import {
+  alertRuleTypeOptions, duration, lower, machineModelKey, machineModelLabel,
+  machineName, machineOptionLabel,
+} from './display'
 import UiIcon from './components/UiIcon.vue'
 
 export interface AlertDraftSeed {
@@ -15,11 +18,12 @@ const props = defineProps<{
   machines: Machine[]
   pending: boolean
   seed?: AlertDraftSeed | null
+  resetToken?: number
 }>()
 
 const emit = defineEmits<{
   create: [payload: Omit<AlertRule, 'id' | 'updatedAt'>]
-  update: [id: number, payload: Omit<AlertRule, 'id' | 'updatedAt'>]
+  update: [id: number, payload: Omit<AlertRule, 'id' | 'updatedAt'>, fromForm: boolean]
   remove: [id: number]
   consumeSeed: []
 }>()
@@ -33,6 +37,7 @@ const gracePresets = [
 ]
 
 const editingId = ref<number | null>(null)
+const editingTargetLabel = ref('')
 const name = ref('')
 const scope = ref<'MACHINE' | 'MODEL'>('MACHINE')
 const targetKey = ref('')
@@ -43,14 +48,16 @@ const enabled = ref(true)
 const notifyQq = ref(true)
 
 const orderedMachines = computed(() =>
-  [...props.machines]
+  props.machines
+    .filter(m => lower(m.availability) !== 'removed')
     .sort((a, b) => machineName(a).localeCompare(machineName(b), 'zh-CN'))
-    .map(m => ({ id: m.machineId, label: `${machineName(m)} · ${dimensionName(m.dimension)}` })),
+    .map(m => ({ id: m.machineId, label: machineOptionLabel(m) })),
 )
 
 const orderedModels = computed(() => {
   const map = new Map<string, { key: string; label: string; count: number }>()
   for (const m of props.machines) {
+    if (lower(m.availability) === 'removed') continue
     const key = machineModelKey(m)
     if (!key) continue
     const existing = map.get(key)
@@ -62,24 +69,46 @@ const orderedModels = computed(() => {
 
 const currentTypeInfo = computed(() => alertRuleTypeOptions.find(opt => opt.value === ruleType.value) ?? alertRuleTypeOptions[0])
 
+const missingEditingMachine = computed(() =>
+  editingId.value != null && scope.value === 'MACHINE' && Boolean(targetKey.value)
+  && !orderedMachines.value.some(m => m.id === targetKey.value),
+)
+
+const missingEditingModel = computed(() =>
+  editingId.value != null && scope.value === 'MODEL' && Boolean(targetKey.value)
+  && !orderedModels.value.some(m => m.key === targetKey.value),
+)
+
 const resolvedTargetLabel = computed(() => {
   if (scope.value === 'MACHINE') {
     const found = props.machines.find(m => m.machineId === targetKey.value)
-    return found ? machineName(found) : targetKey.value
+    return found ? machineName(found) : (editingTargetLabel.value || targetKey.value)
   }
   const found = orderedModels.value.find(m => m.key === targetKey.value)
-  return found ? found.label : targetKey.value
+  return found ? found.label : (editingTargetLabel.value || targetKey.value)
+})
+
+const validTarget = computed(() => {
+  const key = targetKey.value.trim()
+  if (!key) return false
+  if (scope.value === 'MACHINE') {
+    return orderedMachines.value.some(m => m.id === key) || missingEditingMachine.value
+  }
+  return orderedModels.value.some(m => m.key === key) || missingEditingModel.value
 })
 
 const valid = computed(() =>
-  Boolean(targetKey.value.trim())
-  && Number.isInteger(graceSeconds.value) && graceSeconds.value >= 0 && graceSeconds.value <= 86400
-  && (ruleType.value !== 'LOW_ENERGY_DRAW' || (Number.isInteger(threshold.value) && threshold.value >= 1)),
+  validTarget.value
+  && (ruleType.value === 'MACHINE_REMOVED'
+    || (Number.isInteger(graceSeconds.value) && graceSeconds.value >= 0 && graceSeconds.value <= 86400))
+  && (ruleType.value !== 'LOW_ENERGY_DRAW'
+    || (Number.isInteger(threshold.value) && threshold.value >= 1 && threshold.value <= 1_000_000_000)),
 )
 
 watch(() => props.seed, seed => {
   if (!seed) return
   editingId.value = null
+  editingTargetLabel.value = seed.targetLabel
   scope.value = seed.scope
   targetKey.value = seed.targetKey
   ruleType.value = 'STOPPED_RUNNING'
@@ -90,9 +119,16 @@ watch(() => props.seed, seed => {
   emit('consumeSeed')
 }, { immediate: true })
 
-watch(scope, () => {
-  if (editingId.value == null) targetKey.value = ''
+watch(() => props.resetToken, (next, prev) => {
+  if (next != null && next !== prev) resetForm()
 })
+
+function changeScope(next: 'MACHINE' | 'MODEL') {
+  if (scope.value === next) return
+  scope.value = next
+  targetKey.value = ''
+  editingTargetLabel.value = ''
+}
 
 function ruleTypeLabel(type: string) {
   return alertRuleTypeOptions.find(o => o.value === type)?.label ?? type
@@ -100,7 +136,7 @@ function ruleTypeLabel(type: string) {
 
 function describeRule(rule: AlertRule) {
   const base = ruleTypeLabel(rule.ruleType)
-  const extra = rule.ruleType === 'LOW_ENERGY_DRAW' && rule.threshold != null ? ` (< ${rule.threshold})` : ''
+  const extra = rule.ruleType === 'LOW_ENERGY_DRAW' && rule.threshold != null ? ` (< ${rule.threshold} EU/t 或 mB/t)` : ''
   const grace = rule.graceSeconds > 0 ? ` · 持续 ${duration(rule.graceSeconds * 1000)}` : ' · 立即触发'
   return base + extra + grace
 }
@@ -108,7 +144,7 @@ function describeRule(rule: AlertRule) {
 function displayTarget(rule: AlertRule) {
   if (rule.scope === 'MACHINE') {
     const found = props.machines.find(m => m.machineId === rule.targetKey)
-    return found ? machineName(found) : (rule.targetLabel || rule.targetKey.slice(0, 8))
+    return found ? machineOptionLabel(found) : `${rule.targetLabel || rule.targetKey.slice(0, 8)}（未追踪）`
   }
   const found = orderedModels.value.find(m => m.key === rule.targetKey)
   return found ? `${found.label} (${found.count} 台)` : (rule.targetLabel || rule.targetKey)
@@ -116,6 +152,7 @@ function displayTarget(rule: AlertRule) {
 
 function startEdit(rule: AlertRule) {
   editingId.value = rule.id
+  editingTargetLabel.value = rule.targetLabel ?? ''
   name.value = rule.name
   scope.value = rule.scope
   targetKey.value = rule.targetKey
@@ -128,6 +165,7 @@ function startEdit(rule: AlertRule) {
 
 function resetForm() {
   editingId.value = null
+  editingTargetLabel.value = ''
   name.value = ''
   targetKey.value = ''
   ruleType.value = 'STOPPED_RUNNING'
@@ -135,6 +173,13 @@ function resetForm() {
   threshold.value = 100
   enabled.value = true
   notifyQq.value = true
+}
+
+function removeRule(rule: AlertRule) {
+  if (props.pending) return
+  if (!window.confirm(`确定删除报警规则「${rule.name}」？`)) return
+  if (editingId.value === rule.id) resetForm()
+  emit('remove', rule.id)
 }
 
 function toggleEnabled(rule: AlertRule) {
@@ -149,7 +194,7 @@ function toggleEnabled(rule: AlertRule) {
     threshold: rule.threshold ?? null,
     enabled: !rule.enabled,
     notifyQq: rule.notifyQq,
-  })
+  }, false)
 }
 
 function submit() {
@@ -167,11 +212,10 @@ function submit() {
     notifyQq: notifyQq.value,
   }
   if (editingId.value != null) {
-    emit('update', editingId.value, payload)
+    emit('update', editingId.value, payload, true)
   } else {
     emit('create', payload)
   }
-  resetForm()
 }
 </script>
 
@@ -229,7 +273,7 @@ function submit() {
                 >
               </label>
               <button type="button" class="small quiet" :disabled="pending" @click="startEdit(rule)">编辑</button>
-              <button type="button" class="small danger-quiet" :disabled="pending" @click="$emit('remove', rule.id)">删除</button>
+              <button type="button" class="small danger-quiet" :disabled="pending" @click="removeRule(rule)">删除</button>
             </div>
           </li>
         </ul>
@@ -252,14 +296,15 @@ function submit() {
           <div>
             <span class="muted" style="font-size: 12px; display: block; margin-bottom: 5px">作用范围</span>
             <div class="segmented" role="group" aria-label="规则作用范围">
-              <button type="button" :aria-pressed="scope === 'MACHINE'" @click="scope = 'MACHINE'">单台机器实例</button>
-              <button type="button" :aria-pressed="scope === 'MODEL'" @click="scope = 'MODEL'">同型号全部实例</button>
+              <button type="button" :aria-pressed="scope === 'MACHINE'" @click="changeScope('MACHINE')">单台机器实例</button>
+              <button type="button" :aria-pressed="scope === 'MODEL'" @click="changeScope('MODEL')">同型号全部实例</button>
             </div>
           </div>
 
-          <label v-if="scope === 'MACHINE'">目标机器
+          <label v-if="scope === 'MACHINE'">目标机器（也可在机器详情页直接点击「配置报警」）
             <select v-model="targetKey" required>
               <option value="" disabled>选择一台机器…</option>
+              <option v-if="missingEditingMachine" :value="targetKey">{{ editingTargetLabel || targetKey }}（当前未追踪）</option>
               <option v-for="item in orderedMachines" :key="item.id" :value="item.id">{{ item.label }}</option>
             </select>
           </label>
@@ -267,6 +312,7 @@ function submit() {
           <label v-else>目标机器型号
             <select v-model="targetKey" required>
               <option value="" disabled>选择一种机器型号…</option>
+              <option v-if="missingEditingModel" :value="targetKey">{{ editingTargetLabel || targetKey }}（当前未追踪）</option>
               <option v-for="item in orderedModels" :key="item.key" :value="item.key">
                 {{ item.label }}（当前 {{ item.count }} 台）
               </option>

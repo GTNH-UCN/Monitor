@@ -135,6 +135,33 @@ final class RuntimeDashboard implements DashboardBackend {
     }
 
     @Override
+    public boolean isQqBound(UUID playerId) throws IOException {
+        if (playerId == null) return false;
+        String app = currentQqAppId();
+        if (app == null) return false;
+        try {
+            return runtime.read(sql -> QqStore.isBound(sql, app, playerId));
+        } catch (IOException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IOException("检查 QQ 绑定状态失败", ex);
+        }
+    }
+
+    @Override
+    public boolean isQqEnabled() {
+        MonitorConfig config = runtime.config();
+        return config != null && config.qq.enabled && config.qq.appId != null && !config.qq.appId.isEmpty();
+    }
+
+    private String currentQqAppId() {
+        String applied = runtime.qq().appliedAccount();
+        if (applied != null && !applied.isEmpty()) return applied;
+        MonitorConfig config = runtime.config();
+        return config != null && config.qq.appId != null && !config.qq.appId.isEmpty() ? config.qq.appId : null;
+    }
+
+    @Override
     public Response handle(Request request) throws IOException {
         try {
             if (request.path.equals("/audit")) return audit(request, false);
@@ -156,15 +183,16 @@ final class RuntimeDashboard implements DashboardBackend {
             if (request.path.matches("/machines/[^/]+/labels")) {
                 if (!request.method.equals("PATCH")) return method("PATCH");
                 UUID id = uuidPart(request, 2);
-                return Response.ok(sharedWrite(request, sql -> MonitorHistory.setLabels(sql, id,
-                    string(request.body, "alias", null), optionalLong(request.body, "groupId"),
-                    string(request.body, "notes", null), request.player.accountId, System.currentTimeMillis())));
+                return Response.ok(sharedWrite(request, sql -> {
+                    requireBoundAccount(sql, request);
+                    return MonitorHistory.setLabels(sql, id,
+                        string(request.body, "alias", null), optionalLong(request.body, "groupId"),
+                        string(request.body, "notes", null), request.player.accountId, System.currentTimeMillis());
+                }));
             }
             if (request.path.matches("/machines/[^/]+/teleport")) {
                 if (!request.method.equals("POST")) return method("POST");
-                if (request.player.playerId == null) {
-                    return error(403, "minecraft_not_linked", "请先在网站绑定 Minecraft 账号");
-                }
+                requireBoundAccountRead(request);
                 if (!request.body.entrySet().isEmpty()) {
                     return error(400, "invalid_input", "传送请求不需要提交坐标或玩家");
                 }
@@ -194,6 +222,8 @@ final class RuntimeDashboard implements DashboardBackend {
             return error(ex.status, ex.code, ex.getMessage());
         } catch (SessionExpired | QqService.StaleSession ex) {
             return error(401, "login_required", "会话已失效，请重新登录");
+        } catch (BindingRequired ex) {
+            return error(403, "account_binding_required", ex.getMessage());
         } catch (AdminRequired | SecurityException ex) {
             return error(403, "admin_required", "需要独立监控管理员权限");
         } catch (IllegalArgumentException ex) {
@@ -209,12 +239,16 @@ final class RuntimeDashboard implements DashboardBackend {
         String path = request.path;
         UUID player = request.player.accountId;
         if (path.equals("/me/favorites") && request.method.equals("GET")) {
-            return Response.ok(runtime.read(sql -> MonitorHistory.favorites(sql, player)));
+            return Response.ok(runtime.read(sql -> {
+                requireBoundAccount(sql, request);
+                return MonitorHistory.favorites(sql, player);
+            }));
         }
         if (path.matches("/me/favorites/[^/]+") && (request.method.equals("PUT") || request.method.equals("DELETE"))) {
             UUID machine = uuidPart(request, 3);
             boolean add = request.method.equals("PUT");
             sharedWrite(request, sql -> {
+                requireBoundAccount(sql, request);
                 if (MonitorHistory.setFavorite(sql, player, machine, add)) {
                     ActivityLog.record(sql, player, request.player.username, System.currentTimeMillis(), "personal",
                         add ? "add_favorite" : "remove_favorite", machine.toString(), "done");
@@ -251,8 +285,10 @@ final class RuntimeDashboard implements DashboardBackend {
             }));
         }
         if (request.path.matches("/faults/[^/]+/ack") && request.method.equals("POST")) {
-            boolean changed = sharedWrite(request, sql -> MonitorHistory.acknowledge(sql, numberPart(request, 2),
-                request.player.accountId, now));
+            boolean changed = sharedWrite(request, sql -> {
+                requireBoundAccount(sql, request);
+                return MonitorHistory.acknowledge(sql, numberPart(request, 2), request.player.accountId, now);
+            });
             return Response.ok(Collections.singletonMap("changed", changed));
         }
         if (request.path.matches("/faults/[^/]+") && request.method.equals("GET")) {
@@ -282,10 +318,16 @@ final class RuntimeDashboard implements DashboardBackend {
         row.remove("acknowledgedBy");
         MachineSnapshot current = runtime.live().get(fault.machineId);
         MonitorHistory.Labels label = runtime.labels().get(fault.machineId);
-        row.addProperty("machineName", label != null && label.alias != null ? label.alias
-            : displayName(fault.metaId, fault.name));
+        row.addProperty("machineName", label != null && label.alias != null && !label.alias.trim().isEmpty()
+            ? label.alias.trim() : displayName(fault.metaId, fault.name));
         row.addProperty("availability", current == null ? "UNKNOWN" : current.availability.name());
-        row.addProperty("silenced", MonitorHistory.isSilenced(sql, fault.machineId, Kind.valueOf(fault.kind), now));
+        boolean silenced = false;
+        try {
+            silenced = MonitorHistory.isSilenced(sql, fault.machineId, Kind.valueOf(fault.kind), now);
+        } catch (IllegalArgumentException ignored) {
+            silenced = false;
+        }
+        row.addProperty("silenced", silenced);
         return row;
     }
 
@@ -322,19 +364,26 @@ final class RuntimeDashboard implements DashboardBackend {
         UUID user = request.player.accountId;
         if (groups && request.path.equals("/groups")) {
             if (request.method.equals("POST")) {
-                return new Response(201, sharedWrite(request, sql -> MonitorHistory.createGroup(sql,
-                    string(request.body, "name", ""), user, now)));
+                return new Response(201, sharedWrite(request, sql -> {
+                    requireBoundAccount(sql, request);
+                    return MonitorHistory.createGroup(sql, string(request.body, "name", ""), user, now);
+                }));
             }
             return method("GET, POST");
         }
         if (groups) {
             long id = numberPart(request, 2);
             if (request.method.equals("PATCH")) {
-                return found(sharedWrite(request, sql -> MonitorHistory.renameGroup(sql, id,
-                    string(request.body, "name", ""), user, now)));
+                return found(sharedWrite(request, sql -> {
+                    requireBoundAccount(sql, request);
+                    return MonitorHistory.renameGroup(sql, id, string(request.body, "name", ""), user, now);
+                }));
             }
             if (request.method.equals("DELETE")) {
-                return found(sharedWrite(request, sql -> MonitorHistory.deleteGroup(sql, id, user, now)));
+                return found(sharedWrite(request, sql -> {
+                    requireBoundAccount(sql, request);
+                    return MonitorHistory.deleteGroup(sql, id, user, now);
+                }));
             }
             return method("PATCH, DELETE");
         }
@@ -346,15 +395,20 @@ final class RuntimeDashboard implements DashboardBackend {
                 if (until == null || until <= now || until > now + TimeUnit.DAYS.toMillis(30)) {
                     return error(400, "invalid_time", "静音截止时间必须在未来 30 天内");
                 }
-                return new Response(201, sharedWrite(request, sql -> MonitorHistory.setSilence(sql,
-                    id == null ? null : UUID.fromString(id), kind == null ? null : Kind.valueOf(kind.toUpperCase(Locale.ROOT)),
-                    until, user, now)));
+                return new Response(201, sharedWrite(request, sql -> {
+                    requireBoundAccount(sql, request);
+                    return MonitorHistory.setSilence(sql,
+                        id == null ? null : parseUuid(id), kind == null ? null : Kind.valueOf(kind.toUpperCase(Locale.ROOT)),
+                        until, user, now);
+                }));
             }
             return method("GET, POST");
         }
         if (request.method.equals("DELETE")) {
-            return found(sharedWrite(request, sql -> MonitorHistory.deleteSilence(sql,
-                numberPart(request, 2), user, now)));
+            return found(sharedWrite(request, sql -> {
+                requireBoundAccount(sql, request);
+                return MonitorHistory.deleteSilence(sql, numberPart(request, 2), user, now);
+            }));
         }
         return method("DELETE");
     }
@@ -410,47 +464,60 @@ final class RuntimeDashboard implements DashboardBackend {
     private String explainNoDelivery(MonitorHistory.Fault fault) {
         if (fault.baseline) return "首次观测前已存在的存量故障，默认不补推 QQ";
         MonitorConfig cfg = runtime.config();
-        if (cfg == null || !cfg.qq.enabled) return "QQ 机器人尚未启用";
-        if (cfg.qq.route == dev.ruikoto.gtnhmonitor.qq.QqConfig.Route.DISABLED) return "QQ 推送路由已设为停用";
+        if (cfg == null || !cfg.qq.enabled) return "当前配置中 QQ 机器人未启用（或历史投递记录已清理）";
+        if (cfg.qq.route == dev.ruikoto.gtnhmonitor.qq.QqConfig.Route.DISABLED) return "当前 QQ 推送路由已设为停用";
         Kind kind;
         try {
             kind = Kind.valueOf(fault.kind);
         } catch (IllegalArgumentException ex) {
             return "暂无投递记录";
         }
-        boolean customKind = kind == Kind.STOPPED_RUNNING || kind == Kind.CHUNK_UNLOADED
-            || kind == Kind.PROLONGED_IDLE || kind == Kind.LOW_ENERGY_DRAW || kind == Kind.MACHINE_REMOVED;
-        if (!customKind && !cfg.qq.allowedFaultKinds.contains(kind)) {
-            return "该故障类型未在「全服 QQ 告警」推送清单中，故未推送";
+        if (!kind.isCustomAlert() && !cfg.qq.allowedFaultKinds.contains(kind)) {
+            return "当前「全服 QQ 告警」未勾选该内置故障类型（历史记录可能因配置变更或超期未留存）";
         }
-        return customKind ? "对应报警规则未启用 QQ 推送或尚未入队" : "暂无投递记录";
+        if (kind.isCustomAlert()) {
+            return "暂无投递记录（可能规则未开启 QQ 推送、发生时 QQ 未就绪或记录已过期清理）";
+        }
+        return "暂无投递记录（可能发生时 QQ 未就绪、队列已满或记录超过 30 天已清理）";
     }
 
     private Response hidden(Request request) throws Exception {
         long now = System.currentTimeMillis();
         if (request.path.equals("/hidden")) {
             if (!request.method.equals("GET")) return method("GET");
-            JsonObject result = new JsonObject();
-            result.add("globalModels", JSON.toJsonTree(runtime.read(MonitorHistory::globalHiddenModels)));
-            List<MonitorHistory.UserHiddenMachine> personal = request.player == null ? Collections.emptyList()
-                : runtime.read(sql -> MonitorHistory.userHiddenMachines(sql, request.player.accountId));
-            result.add("personal", JSON.toJsonTree(personal));
+            String app = currentQqAppId();
+            JsonObject result = runtime.read(sql -> {
+                JsonObject payload = new JsonObject();
+                payload.add("globalModels", JSON.toJsonTree(MonitorHistory.globalHiddenModels(sql)));
+                boolean canUsePersonal = request.player != null && request.player.playerId != null
+                    && QqStore.isBound(sql, app, request.player.playerId);
+                List<MonitorHistory.UserHiddenMachine> personal = canUsePersonal
+                    ? MonitorHistory.userHiddenMachines(sql, request.player.accountId) : Collections.emptyList();
+                payload.add("personal", JSON.toJsonTree(personal));
+                return payload;
+            });
             return Response.ok(result);
         }
         if (request.path.equals("/me/hidden")) {
             if (!request.method.equals("POST")) return method("POST");
             UUID account = request.player.accountId;
             String username = request.player.username;
-            return new Response(201, sharedWrite(request, sql -> MonitorHistory.addUserHiddenMachine(
-                sql, account, username, string(request.body, "scope", ""), string(request.body, "targetKey", ""),
-                string(request.body, "label", null), now)));
+            return new Response(201, sharedWrite(request, sql -> {
+                requireBoundAccount(sql, request);
+                return MonitorHistory.addUserHiddenMachine(
+                    sql, account, username, string(request.body, "scope", ""), string(request.body, "targetKey", ""),
+                    string(request.body, "label", null), now);
+            }));
         }
         if (request.path.matches("/me/hidden/[^/]+")) {
             if (!request.method.equals("DELETE")) return method("DELETE");
             UUID account = request.player.accountId;
             String username = request.player.username;
             long id = numberPart(request, 3);
-            return found(sharedWrite(request, sql -> MonitorHistory.removeUserHiddenMachine(sql, account, username, id, now)));
+            return found(sharedWrite(request, sql -> {
+                requireBoundAccount(sql, request);
+                return MonitorHistory.removeUserHiddenMachine(sql, account, username, id, now);
+            }));
         }
         return error(404, "not_found", "接口不存在");
     }
@@ -465,7 +532,6 @@ final class RuntimeDashboard implements DashboardBackend {
                 return MonitorHistory.addGlobalHiddenModel(sql, string(request.body, "modelKey", ""),
                     string(request.body, "displayName", null), actor, username, now);
             });
-            runtime.refreshGlobalHidden();
             return new Response(201, created);
         }
         if (request.method.equals("DELETE")) {
@@ -475,7 +541,6 @@ final class RuntimeDashboard implements DashboardBackend {
                 requireAdmin(request);
                 return MonitorHistory.removeGlobalHiddenModel(sql, key, actor, username, now);
             });
-            if (removed) runtime.refreshGlobalHidden();
             return found(removed);
         }
         return method("POST, DELETE");
@@ -486,22 +551,27 @@ final class RuntimeDashboard implements DashboardBackend {
         UUID actor = request.player.accountId;
         if (request.path.equals("/alert-rules")) {
             if (request.method.equals("GET")) {
-                return Response.ok(runtime.read(MonitorHistory::alertRules));
+                return Response.ok(runtime.read(sql -> {
+                    requireBoundAccount(sql, request);
+                    return MonitorHistory.alertRules(sql);
+                }));
             }
             if (request.method.equals("POST")) {
-                MonitorHistory.AlertRule created = sharedWrite(request, sql -> MonitorHistory.createAlertRule(
-                    sql,
-                    string(request.body, "name", ""),
-                    string(request.body, "scope", ""),
-                    string(request.body, "targetKey", ""),
-                    string(request.body, "targetLabel", null),
-                    string(request.body, "ruleType", ""),
-                    optionalInt(request.body, "graceSeconds", 15),
-                    optionalLong(request.body, "threshold"),
-                    optionalBool(request.body, "enabled", true),
-                    optionalBool(request.body, "notifyQq", true),
-                    actor, now));
-                runtime.refreshAlertRules();
+                MonitorHistory.AlertRule created = sharedWrite(request, sql -> {
+                    requireBoundAccount(sql, request);
+                    return MonitorHistory.createAlertRule(
+                        sql,
+                        string(request.body, "name", ""),
+                        string(request.body, "scope", ""),
+                        string(request.body, "targetKey", ""),
+                        string(request.body, "targetLabel", null),
+                        string(request.body, "ruleType", ""),
+                        optionalInt(request.body, "graceSeconds", 15),
+                        optionalLong(request.body, "threshold"),
+                        optionalBool(request.body, "enabled", true),
+                        optionalBool(request.body, "notifyQq", true),
+                        actor, now);
+                });
                 return new Response(201, created);
             }
             return method("GET, POST");
@@ -509,25 +579,38 @@ final class RuntimeDashboard implements DashboardBackend {
         if (request.path.matches("/alert-rules/[^/]+")) {
             long id = numberPart(request, 2);
             if (request.method.equals("PATCH")) {
-                MonitorHistory.AlertRule updated = sharedWrite(request, sql -> MonitorHistory.updateAlertRule(
-                    sql, id,
-                    string(request.body, "name", ""),
-                    string(request.body, "scope", ""),
-                    string(request.body, "targetKey", ""),
-                    string(request.body, "targetLabel", null),
-                    string(request.body, "ruleType", ""),
-                    optionalInt(request.body, "graceSeconds", 15),
-                    optionalLong(request.body, "threshold"),
-                    optionalBool(request.body, "enabled", true),
-                    optionalBool(request.body, "notifyQq", true),
-                    actor, now));
+                MonitorHistory.AlertRule updated = sharedWrite(request, sql -> {
+                    requireBoundAccount(sql, request);
+                    MonitorHistory.AlertRule existing = MonitorHistory.alertRule(sql, id);
+                    if (existing == null) return null;
+                    String nextName = request.body.has("name") ? string(request.body, "name", "") : existing.name;
+                    String nextScope = request.body.has("scope") ? string(request.body, "scope", "") : existing.scope;
+                    String nextTargetKey = request.body.has("targetKey")
+                        ? string(request.body, "targetKey", "") : existing.targetKey;
+                    String nextTargetLabel = request.body.has("targetLabel")
+                        ? string(request.body, "targetLabel", null) : existing.targetLabel;
+                    String nextRuleType = request.body.has("ruleType")
+                        ? string(request.body, "ruleType", "") : existing.ruleType;
+                    int nextGrace = request.body.has("graceSeconds")
+                        ? optionalInt(request.body, "graceSeconds", existing.graceSeconds) : existing.graceSeconds;
+                    Long nextThreshold = request.body.has("threshold")
+                        ? optionalLong(request.body, "threshold") : existing.threshold;
+                    boolean nextEnabled = request.body.has("enabled")
+                        ? optionalBool(request.body, "enabled", existing.enabled) : existing.enabled;
+                    boolean nextNotifyQq = request.body.has("notifyQq")
+                        ? optionalBool(request.body, "notifyQq", existing.notifyQq) : existing.notifyQq;
+                    return MonitorHistory.updateAlertRule(
+                        sql, id, nextName, nextScope, nextTargetKey, nextTargetLabel, nextRuleType,
+                        nextGrace, nextThreshold, nextEnabled, nextNotifyQq, actor, now);
+                });
                 if (updated == null) return error(404, "not_found", "报警规则不存在");
-                runtime.refreshAlertRules();
                 return Response.ok(updated);
             }
             if (request.method.equals("DELETE")) {
-                boolean removed = sharedWrite(request, sql -> MonitorHistory.deleteAlertRule(sql, id, actor, now));
-                if (removed) runtime.refreshAlertRules();
+                boolean removed = sharedWrite(request, sql -> {
+                    requireBoundAccount(sql, request);
+                    return MonitorHistory.deleteAlertRule(sql, id, actor, now);
+                });
                 return found(removed);
             }
             return method("PATCH, DELETE");
@@ -560,6 +643,7 @@ final class RuntimeDashboard implements DashboardBackend {
         return Response.ok(runtime.read(sql -> {
             requireSession(request);
             if (administration) requireAdmin(request);
+            else requireBoundAccount(sql, request);
             return ActivityLog.list(sql, scope, administration ? null : request.player.accountId,
                 request.player.playerId, time[0], time[1], request.query.get("action"), before[0], before[1], limit(request));
         }));
@@ -636,8 +720,28 @@ final class RuntimeDashboard implements DashboardBackend {
             if (request.path.endsWith("/labels") || request.method.equals("DELETE") && request.path.startsWith("/groups/")) {
                 runtime.refreshLabels();
             }
+            if (request.path.startsWith("/alert-rules")) {
+                runtime.refreshAlertRules();
+            }
             return result;
         }));
+    }
+
+    private void requireBoundAccount(java.sql.Connection sql, Request request) throws Exception {
+        if (request.player == null || request.player.playerId == null) {
+            throw new BindingRequired("请先在设置中绑定 Minecraft 游戏账号和 QQ 账号");
+        }
+        String app = currentQqAppId();
+        if (app == null || !QqStore.isBound(sql, app, request.player.playerId)) {
+            throw new BindingRequired("请先在设置中绑定 QQ 账号后再使用登录功能");
+        }
+    }
+
+    private void requireBoundAccountRead(Request request) throws Exception {
+        runtime.read(sql -> {
+            requireBoundAccount(sql, request);
+            return null;
+        });
     }
 
     private void requireAdmin(Request request) throws AdminRequired {
@@ -693,8 +797,27 @@ final class RuntimeDashboard implements DashboardBackend {
     }
 
     private static String part(Request request, int index) { return request.path.split("/")[index]; }
-    private static UUID uuidPart(Request request, int index) { return UUID.fromString(part(request, index)); }
-    private static long numberPart(Request request, int index) { return Long.parseLong(part(request, index)); }
+
+    private static UUID uuidPart(Request request, int index) {
+        return parseUuid(part(request, index));
+    }
+
+    private static UUID parseUuid(String value) {
+        if (value == null || value.length() != 36) throw new IllegalArgumentException("标识格式无效");
+        try {
+            return UUID.fromString(value);
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException("标识格式无效");
+        }
+    }
+
+    private static long numberPart(Request request, int index) {
+        try {
+            return Long.parseLong(part(request, index));
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("数字编号无效");
+        }
+    }
 
     private static String string(JsonObject object, String key, String fallback) {
         JsonElement entry = object.get(key);
@@ -736,6 +859,12 @@ final class RuntimeDashboard implements DashboardBackend {
     }
 
     private static final class AdminRequired extends Exception {}
+
+    private static final class BindingRequired extends Exception {
+        BindingRequired(String message) {
+            super(message);
+        }
+    }
 
     private static final class SessionExpired extends Exception {}
 }

@@ -26,7 +26,13 @@ public final class FaultObservation {
         PROLONGED_IDLE,
         LOW_ENERGY_DRAW,
         MACHINE_REMOVED,
-        OTHER
+        OTHER;
+
+        /** 是否为自定义报警规则产生的告警类别（与 GT 原生停机故障隔离）。 */
+        public boolean isCustomAlert() {
+            return this == STOPPED_RUNNING || this == CHUNK_UNLOADED || this == PROLONGED_IDLE
+                || this == LOW_ENERGY_DRAW || this == MACHINE_REMOVED;
+        }
     }
 
     public final UUID machineId;
