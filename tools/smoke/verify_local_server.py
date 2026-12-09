@@ -46,7 +46,7 @@ MULTIBLOCK_COORDINATES = (8, 64, 0)
 INDUSTRIAL_MACERATOR = 15539
 WEB_USERNAME = "SmokeViewer"
 TELEPORT_USERNAME = "GtMonTpSmoke"
-TELEPORT_MACHINE = (32, 112, 0)
+TELEPORT_MACHINE = (40, 112, 8)
 
 
 def check(condition: bool, message: str) -> None:
@@ -294,14 +294,20 @@ def viewer_profile(port: int, viewer: dict[str, str]) -> dict:
     return profile
 
 
-def verify_guest_fault(port: int, machine_id: str, incident_id: int, state: str) -> None:
+def verify_guest_fault(port: int, machine_id: str, incident_id: int, state: str,
+                       machine_name: str | None = None) -> None:
     status, _, body = response(port, "GET", f"/api/v1/faults?state={state}&machineId={machine_id}")
-    check(status == 200 and any(row.get("id") == incident_id for row in json.loads(body)["items"]),
+    listed = next((row for row in json.loads(body).get("items", []) if row.get("id") == incident_id), None)
+    check(status == 200 and listed is not None,
           f"访客看不到 {state} 列表中的真实电力故障，HTTP {status}")
     status, _, body = response(port, "GET", f"/api/v1/faults/{incident_id}")
     detail = json.loads(body)
     check(status == 200 and detail.get("id") == incident_id and detail.get("kind") == "ELECTRIC_POWER_LOSS"
           and "deliveries" not in detail, f"访客故障详情或投递隐私异常，HTTP {status}")
+    if machine_name is not None:
+        check(listed.get("machineName") == detail.get("machineName") == machine_name,
+              f"{state} 故障列表或详情的机器名没有应用中文资源包：{listed.get('machineName')} / "
+              f"{detail.get('machineName')}，预期 {machine_name}")
 
 
 def verify_shared_acknowledgement(port: int, viewer: dict[str, str], incident_id: int) -> None:
@@ -317,7 +323,7 @@ def verify_shared_acknowledgement(port: int, viewer: dict[str, str], incident_id
                                for row in json.loads(body)["items"]), "真实故障确认未出现在共享操作日志")
 
 
-def verify_display_pack(port: int, machine_id: str) -> None:
+def verify_display_pack(port: int, machine_id: str) -> str:
     status, _, body = response(port, "GET", f"/api/v1/machines/{machine_id}")
     check(status == 200, f"资源包机器详情失败，HTTP {status}")
     detail = json.loads(body)
@@ -342,6 +348,7 @@ def verify_display_pack(port: int, machine_id: str) -> None:
               and "immutable" in cache and max_age and int(max_age[1]) >= 604800,
               f"{variant} 图标响应或缓存头不合预期：HTTP {status}，{cache}")
     print(f"真实 GT 机器「{name}」在列表和详情显示中文，两套按需 PNG 具备长效缓存", flush=True)
+    return name
 
 
 def sql_rows(database: Path, statement: str, parameters: tuple = ()) -> list[sqlite3.Row]:
@@ -649,7 +656,9 @@ def verify_teleport(server: LocalServer, database: Path, game_port: int, web_por
             coverage = server.wait_for("读取真实 GT 注册名单", coverage_response, seconds=15)
             coverage_path.write_text(json.dumps(coverage, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
             print(f"已记录 {len(coverage)} 项真实 GT 机器注册数据：{coverage_path}", flush=True)
-    server.wait_for("传送测试玩家退出", lambda: f"{TELEPORT_USERNAME} left the game" in server.tail(), seconds=30)
+    server.wait_for("传送测试玩家退出且悬空沙柱在测试期间保持原位",
+                    lambda: "unsupported two-block sand column stayed in place" in server.tail()
+                    and f"{TELEPORT_USERNAME} left the game" in server.tail(), seconds=30)
     reject(409, "player_offline", authenticated)
     status, _, body = response(web_port, "GET", "/api/v1/audit?scope=personal&action=teleport_machine", cookie)
     events = json.loads(body).get("items", [])
@@ -754,8 +763,7 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             machine = first.wait_for("发现 LV 研磨机", lambda: live_machine(database), seconds=90)
             machine_id = machine["machine_id"]
             world_id = machine["world_id"]
-            if display_pack is not None:
-                verify_display_pack(web_port, machine_id)
+            machine_name = verify_display_pack(web_port, machine_id) if display_pack is not None else None
             original_faults = first.wait_for("检测到 GT 单方块能量请求失败", lambda: faults(database, machine_id), seconds=45)
             check(
                 len(original_faults) == 1 and original_faults[0]["kind"] == "ELECTRIC_POWER_LOSS"
@@ -766,7 +774,7 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             status, _, body = response(web_port, "GET", f"/api/v1/machines/{machine_id}")
             check(status == 200 and json.loads(body).get("machineId") == machine_id,
                   f"访客查询真实机器详情失败，HTTP {status}")
-            verify_guest_fault(web_port, machine_id, incident_id, "current")
+            verify_guest_fault(web_port, machine_id, incident_id, "current", machine_name)
             verify_shared_acknowledgement(web_port, viewer, incident_id)
             print("访客可读真实电力故障，普通网站账号确认后写入共享日志", flush=True)
             recipe_position = " ".join(map(str, RECIPE_COORDINATES))
@@ -826,7 +834,13 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                                  (incident_id,)),
                 seconds=35,
             )
-            verify_guest_fault(web_port, machine_id, incident_id, "history")
+            verify_guest_fault(web_port, machine_id, incident_id, "history", machine_name)
+            if machine_name is not None:
+                status, _, body = response(web_port, "GET", "/api/v1/statistics")
+                ranks = json.loads(body).get("machineRanks", [])
+                check(status == 200 and any(row.get("machineId") == machine_id and row.get("name") == machine_name
+                                            for row in ranks), "统计排行中的已拆除机器没有使用中文名")
+                print("机器拆除后，故障历史与统计排行仍显示中文名称", flush=True)
             second.command(
                 f"setblock {fixture_position} gregtech:gt.blockmachines 0 replace {{mID:{MACERATOR_LV}s,mWorks:0b}}"
             )

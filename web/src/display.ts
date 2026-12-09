@@ -71,15 +71,15 @@ const pinyinCache = new Map<string, string>()
 export function matchesMachine(machine: Machine, input: string) {
   const term = input.toLocaleLowerCase().trim()
   if (!term) return true
-  const text = `${machineName(machine)} ${machine.name} ${machine.machineClass ?? ''} ${coordinates(machine)} ${dimensionName(machine.dimension)}`
+  const names = [machine.alias, machine.display?.name, machine.name].filter(Boolean).join(' ') || '未知机器'
+  const text = `${names} ${machine.machineClass ?? ''} ${coordinates(machine)} ${dimensionName(machine.dimension)}`
     .toLocaleLowerCase()
   if (text.includes(term) || text.replaceAll(' ', '').includes(term.replaceAll(' ', ''))) return true
-  const key = `${machineName(machine)} ${machine.name}`
-  let alternative = pinyinCache.get(key)
+  let alternative = pinyinCache.get(names)
   if (alternative === undefined) {
-    alternative = pinyin(key, { toneType: 'none', nonZh: 'consecutive' }).toLowerCase().replaceAll(' ', '')
+    alternative = pinyin(names, { toneType: 'none', nonZh: 'consecutive' }).toLowerCase().replaceAll(' ', '')
     if (pinyinCache.size >= 4096) pinyinCache.clear()
-    pinyinCache.set(key, alternative)
+    pinyinCache.set(names, alternative)
   }
   return alternative.includes(term.replaceAll(' ', ''))
 }

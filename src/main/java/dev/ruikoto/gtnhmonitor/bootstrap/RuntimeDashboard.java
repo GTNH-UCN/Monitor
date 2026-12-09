@@ -12,8 +12,12 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import dev.ruikoto.gtnhmonitor.config.MonitorConfig;
 import dev.ruikoto.gtnhmonitor.auth.DashboardAuth;
@@ -31,6 +35,7 @@ import dev.ruikoto.gtnhmonitor.web.DashboardBackend;
 final class RuntimeDashboard implements DashboardBackend {
 
     private static final Gson JSON = new Gson();
+    private static final Logger LOG = LogManager.getLogger("GTNH Monitor Assets");
     private final MonitorRuntime runtime;
     private Collection<JsonObject> published = Collections.emptyList();
     private long publishedAt;
@@ -166,7 +171,17 @@ final class RuntimeDashboard implements DashboardBackend {
             if (request.path.equals("/statistics")) {
                 if (!request.method.equals("GET")) return method("GET");
                 long[] range = range(request, System.currentTimeMillis(), TimeUnit.DAYS.toMillis(7));
-                return Response.ok(runtime.read(sql -> MonitorHistory.statistics(sql, range[0], range[1], limit(request))));
+                MonitorHistory.Statistics statistics = runtime.read(sql ->
+                    MonitorHistory.statistics(sql, range[0], range[1], limit(request)));
+                JsonObject result = JSON.toJsonTree(statistics).getAsJsonObject();
+                JsonArray ranks = result.getAsJsonArray("machineRanks");
+                for (int i = 0; i < statistics.machineRanks.size(); i++) {
+                    MonitorHistory.Rank rank = statistics.machineRanks.get(i);
+                    if (rank.displayMetaId != null) {
+                        ranks.get(i).getAsJsonObject().addProperty("name", displayName(rank.displayMetaId, rank.name));
+                    }
+                }
+                return Response.ok(result);
             }
             return null;
         } catch (DashboardAuth.Failure ex) {
@@ -259,10 +274,23 @@ final class RuntimeDashboard implements DashboardBackend {
         row.remove("acknowledgedBy");
         MachineSnapshot current = runtime.live().get(fault.machineId);
         MonitorHistory.Labels label = runtime.labels().get(fault.machineId);
-        row.addProperty("machineName", label != null && label.alias != null ? label.alias : fault.name);
+        row.addProperty("machineName", label != null && label.alias != null ? label.alias
+            : displayName(fault.metaId, fault.name));
         row.addProperty("availability", current == null ? "UNKNOWN" : current.availability.name());
         row.addProperty("silenced", MonitorHistory.isSilenced(sql, fault.machineId, Kind.valueOf(fault.kind), now));
         return row;
+    }
+
+    private String displayName(Integer metaId, String fallback) {
+        DisplayAssets catalog = runtime.assets();
+        if (catalog == null || metaId == null) return fallback;
+        try {
+            String name = catalog.machine(metaId, runtime.machineLocalNameKey(metaId)).name;
+            return name == null ? fallback : name;
+        } catch (IOException ex) {
+            LOG.warn("无法查询 GT 型号 {} 的显示名称，继续使用服务端保存的名称", metaId, ex);
+            return fallback;
+        }
     }
 
     private Response organization(Request request) throws Exception {

@@ -137,8 +137,7 @@ const machineMap = computed(() => new Map(machines.value.map(machine => [machine
 const selected = computed(() => detail.value?.machineId === selectedId.value ? detail.value : machineMap.value.get(selectedId.value))
 function knownMachineName(id: string, storedName?: string) {
   const machine = machineMap.value.get(id)
-  if (storedName && storedName !== machine?.name) return storedName
-  return machine ? machineName(machine) : '机器 ' + id.slice(0, 8)
+  return machine?.alias || machine?.display?.name || storedName || machine?.name || '机器 ' + id.slice(0, 8)
 }
 const faultList = computed(() => tab.value === 'history' ? pastFaults.value : currentFaults.value)
 const activeFaultCursor = computed(() => tab.value === 'history' ? pastFaultCursor.value : faultCursor.value)
@@ -155,7 +154,8 @@ const faultKinds = computed(() => [...new Set([faultKind.value,
   ...faultList.value.map(row => row.faultKind ?? row.kind)].filter((kind): kind is string => !!kind))])
 const visibleFaults = computed(() => faultList.value.filter(fault => {
   const machine = machineMap.value.get(fault.machineId)
-  const text = [fault.machineName ?? fault.name, faultName(fault), machine ? machineName(machine) : null, fault.gtReason].join(' ')
+  const text = [fault.machineName, fault.name, faultName(fault), machine?.alias, machine?.display?.name,
+    machine?.name, fault.gtReason].join(' ')
   return (!faultText.value || text.toLocaleLowerCase().includes(faultText.value.toLocaleLowerCase().trim()))
     && (!acknowledged.value || (!!fault.acknowledgedAt === (acknowledged.value === 'yes')))
     && (!faultKind.value || (fault.faultKind ?? fault.kind) === faultKind.value)

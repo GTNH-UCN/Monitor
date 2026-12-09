@@ -179,15 +179,21 @@ public final class DisplayAssets implements AutoCloseable {
         return found.clone();
     }
 
+    /** 根据 GT 型号和翻译键查找机器显示信息。 */
+    public Asset machine(int metaId, String localNameKey) throws IOException {
+        Asset item = lookup("item", "gregtech:gt.blockmachines", metaId, null);
+        String translated = machineNames.get(localNameKey);
+        return translated == null ? item : new Asset(translated, item.icon, item.modernityIcon);
+    }
+
     /** 对已复制到网页的快照增强显示信息，保留原始注册标识和数量。 */
     public void decorate(JsonObject machine) throws IOException {
         JsonElement id = machine.get("metaId");
         if (id != null && id.isJsonPrimitive() && id.getAsJsonPrimitive().isNumber()) {
-            Asset item = lookup("item", "gregtech:gt.blockmachines", id.getAsInt(), null);
-            String name = machineNames.getOrDefault(text(machine, "localNameKey"), item.name);
-            if (name != null || item.iconUrl() != null) {
+            Asset item = machine(id.getAsInt(), text(machine, "localNameKey"));
+            if (item.name != null || item.iconUrl() != null) {
                 JsonObject display = new JsonObject();
-                if (name != null) display.addProperty("name", name);
+                if (item.name != null) display.addProperty("name", item.name);
                 item.writeIcons(display);
                 if (item.iconUrl() != null) machine.addProperty("iconUrl", item.iconUrl());
                 machine.add("display", display);

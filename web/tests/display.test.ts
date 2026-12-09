@@ -16,6 +16,13 @@ test('未加载状态优先于上次运行状态，支持中文、拼音与坐�
   expect(matchesMachine(machine, '锅炉')).toBe(false)
 })
 
+test('设置别名后仍可按原英文名、中文名和中文拼音查询', () => {
+  const located = { ...machine, alias: '矿场一号', name: 'Large Steam Macerator', display: { name: '大型蒸汽研磨机' } }
+  for (const query of ['矿场一号', 'steam macerator', '蒸汽研磨机', 'zhengqiyanmoji']) {
+    expect(matchesMachine(located, query)).toBe(true)
+  }
+})
+
 test('大整数保持精度，自定义配色拒绝不可读组合', () => {
   expect(quantity('9007199254740993').replaceAll(',', '')).toBe('9007199254740993')
   expect(validTheme({ background: '#18212b', panel: '#202c38', text: '#e6edf3', accent: '#d8aa62' })).toBe(true)

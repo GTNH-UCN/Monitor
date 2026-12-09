@@ -32,6 +32,11 @@ public final class MonitorHistory {
 
     private MonitorHistory() {}
 
+    /** 在 Forge 启动线程解析快照与嵌套配方的 Gson 适配器，避免恢复线程并发触发 LaunchWrapper 类转换。 */
+    public static void prepareSnapshotCodec() {
+        SnapshotHistory.GSON.getAdapter(MachineSnapshot.class);
+    }
+
     /** 恢复上次观察的机器快照。调用方按新的运行批次标记可观测状态。 */
     public static List<MachineSnapshot> knownMachines(Connection connection, int limit) throws SQLException {
         return knownMachines(connection, null, limit);
@@ -239,7 +244,7 @@ public final class MonitorHistory {
         return "SELECT f.*,COALESCE(json_extract(f.location,'$.name'),m.name) AS name,"
             + " COALESCE(json_extract(f.location,'$.dimension'),m.dimension) AS dimension,"
             + " COALESCE(json_extract(f.location,'$.x'),m.x) AS x,COALESCE(json_extract(f.location,'$.y'),m.y) AS y,"
-            + " COALESCE(json_extract(f.location,'$.z'),m.z) AS z FROM fault_incidents f"
+            + " COALESCE(json_extract(f.location,'$.z'),m.z) AS z,m.meta_id FROM fault_incidents f"
             + " LEFT JOIN machines m ON m.machine_id=f.machine_id";
     }
 
@@ -279,7 +284,8 @@ public final class MonitorHistory {
         }
         List<Rank> ranks = new ArrayList<>();
         try (PreparedStatement sql = connection.prepareStatement(
-            "SELECT d.machine_id,COALESCE(l.alias,m.name) AS name," + totals
+            "SELECT d.machine_id,COALESCE(l.alias,m.name) AS name,"
+                + " CASE WHEN l.alias IS NULL THEN m.meta_id END AS display_meta_id," + totals
                 + " FROM daily_rollups d LEFT JOIN machines m ON m.machine_id=d.machine_id"
                 + " LEFT JOIN machine_labels l ON l.machine_id=d.machine_id"
                 + " WHERE d.started_at>=? AND d.started_at<? GROUP BY d.machine_id"
@@ -542,6 +548,11 @@ public final class MonitorHistory {
         }
     }
 
+    private static Integer getInteger(ResultSet row, String column) throws SQLException {
+        int result = row.getInt(column);
+        return row.wasNull() ? null : result;
+    }
+
     public static final class Fault {
 
         public final long id;
@@ -559,6 +570,7 @@ public final class MonitorHistory {
         public final Integer y;
         public final Integer z;
         public final String name;
+        public final transient Integer metaId;
         public final Long groupId;
         public final String groupName;
 
@@ -578,13 +590,9 @@ public final class MonitorHistory {
             y = getInteger(row, "y");
             z = getInteger(row, "z");
             name = row.getString("name");
+            metaId = getInteger(row, "meta_id");
             groupId = SnapshotHistory.getLong(row, "group_id");
             groupName = row.getString("group_name");
-        }
-
-        private static Integer getInteger(ResultSet row, String column) throws SQLException {
-            int result = row.getInt(column);
-            return row.wasNull() ? null : result;
         }
     }
 
@@ -740,6 +748,7 @@ public final class MonitorHistory {
 
         public final UUID machineId;
         public final String name;
+        public final transient Integer displayMetaId;
         public final long observedMs;
         public final long runningMs;
         public final long faultCount;
@@ -747,6 +756,7 @@ public final class MonitorHistory {
         private Rank(ResultSet row) throws SQLException {
             machineId = UUID.fromString(row.getString("machine_id"));
             name = row.getString("name");
+            displayMetaId = getInteger(row, "display_meta_id");
             observedMs = row.getLong("observed_ms");
             runningMs = row.getLong("running_ms");
             faultCount = row.getLong("fault_count");

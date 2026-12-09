@@ -26,6 +26,7 @@ import dev.ruikoto.gtnhmonitor.Tags;
 import dev.ruikoto.gtnhmonitor.config.MonitorConfig;
 import dev.ruikoto.gtnhmonitor.gt.MachineTracker;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
+import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 
 @Mod(
     modid = GtnhMonitorMod.ID,
@@ -54,6 +55,11 @@ public final class GtnhMonitorMod {
             MonitorDatabase.initializeDriver();
         } catch (SQLException | LinkageError ex) {
             LogManager.getLogger("GTNH Monitor").error("预初始化 SQLite 驱动失败，监控存储将在后台尝试打开", ex);
+        }
+        try {
+            MonitorHistory.prepareSnapshotCodec();
+        } catch (RuntimeException | LinkageError ex) {
+            LogManager.getLogger("GTNH Monitor").error("预初始化机器快照编解码失败，监控存储将在后台尝试打开", ex);
         }
     }
 

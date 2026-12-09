@@ -149,8 +149,7 @@ final class MachineTeleport {
                 continue;
             }
             Block block = world.getBlock(x, y, z);
-            if (hazard(world, block, x, y, z)
-                || block instanceof BlockFalling && BlockFalling.func_149831_e(world, x, y - 1, z)) continue;
+            if (hazard(world, block, x, y, z)) continue;
             double centerX = x + 0.5;
             double centerZ = z + 0.5;
             double minX = centerX - half;
@@ -168,10 +167,21 @@ final class MachineTeleport {
                 if (overlapX <= 0 || overlapZ <= 0 || overlapX * overlapZ < half * half
                     || feet <= y || feet + height > maxHeight) continue;
                 AxisAlignedBB body = AxisAlignedBB.getBoundingBox(minX, feet, minZ, maxX, feet + height, maxZ);
-                if (clear(world, body, player)) return new Landing(machine.dimension, centerX, feet, centerZ);
+                if (clear(world, body, player) && stableSupport(world, block, x, y, z)) {
+                    return new Landing(machine.dimension, centerX, feet, centerZ);
+                }
             }
         }
         return null;
+    }
+
+    /** 连续的沙砾或沙块会从底层开始下落，检查到稳定底座为止。 */
+    private static boolean stableSupport(WorldServer world, Block block, int x, int y, int z) {
+        while (block instanceof BlockFalling) {
+            if (y == 0 || BlockFalling.func_149831_e(world, x, y - 1, z)) return false;
+            block = world.getBlock(x, --y, z);
+        }
+        return true;
     }
 
     private static boolean clear(WorldServer world, AxisAlignedBB body, EntityPlayerMP player) {
