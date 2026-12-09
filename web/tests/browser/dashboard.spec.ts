@@ -598,3 +598,46 @@ test('管理设置保存全服告警规则并保留其他机器人参数', async
   expect(qq.cooldownSeconds).toBe(420)
   expect(qq.enabled).toBe(true)
 })
+
+test('大尺寸机器图标自动裁去透明边距，并支持按型号聚合折叠同类机器', async ({ page }) => {
+  await mockMonitor(page, false)
+  // 构造 64×64 带大片透明边距的 PNG（仅中心 24×24 为实色），模拟旧资源包图标
+  const paddedPng = await page.evaluate(async () => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 64
+    canvas.height = 64
+    const ctx = canvas.getContext('2d')!
+    ctx.fillStyle = '#e5a93c'
+    ctx.fillRect(20, 20, 24, 24)
+    const blob = await new Promise<Blob>(resolve => canvas.toBlob(b => resolve(b!), 'image/png'))
+    return [...new Uint8Array(await blob.arrayBuffer())]
+  })
+  const fleet = Array.from({ length: 4 }, (_, i) => ({
+    ...machine,
+    machineId: `11111111-1111-4111-8111-00000000000${i}`,
+    metaId: 1140,
+    x: -920 + i,
+    name: '基础半流质发电机',
+    display: { name: '基础半流质发电机', icons: { vanilla: '/api/v1/resources/padded-gen' } },
+  }))
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: fleet } }))
+  await page.route('**/api/v1/resources/padded-gen', route => route.fulfill({
+    contentType: 'image/png',
+    body: Buffer.from(paddedPng),
+  }))
+
+  await page.goto('/')
+  const firstCard = page.getByRole('button', { name: /基础半流质发电机.*运行中/ }).first()
+  await expect(firstCard).toBeVisible()
+  const iconBox = firstCard.locator('.asset-icon')
+  const box = await iconBox.boundingBox()
+  expect(box?.width).toBeGreaterThanOrEqual(52)
+  await expect.poll(async () => firstCard.locator('img').evaluate(el => getComputedStyle(el).transform)).not.toBe('none')
+
+  await page.getByRole('button', { name: '按型号聚合' }).click()
+  const groupHeader = page.getByRole('button', { name: /基础半流质发电机.*4 台/ })
+  await expect(groupHeader).toBeVisible()
+  await expect(page.getByRole('button', { name: /基础半流质发电机.*-920/ })).toBeHidden()
+  await groupHeader.click()
+  await expect(page.getByRole('button', { name: /基础半流质发电机.*-920/ })).toBeVisible()
+})

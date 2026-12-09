@@ -16,6 +16,7 @@ from pathlib import Path
 
 PACK_VERSION = "2.9.2"
 ICON_SIZE = 64
+ICON_PADDING = 2
 SAFE_ICON = re.compile(r"[A-Za-z0-9_.-]{1,120}\.png\Z")
 RESOURCE_START = re.compile(rb'\{"kind"\s*:\s*"(?:item|fluid)"\s*,')
 NUMBER = re.compile(r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?([bBsSlLfFdD]?)")
@@ -247,12 +248,20 @@ def convert_icon(source, filename, output):
         with Image.open(path, formats=("PNG",)) as image:
             if image.width < 1 or image.height < 1 or image.width > 2048 or image.height > 2048:
                 return None
-            resized = image.convert("RGBA")
-            if not resized.getbbox():
+            rgba = image.convert("RGBA")
+            bbox = rgba.getbbox()
+            if not bbox:
                 return None
-            resized.thumbnail((ICON_SIZE, ICON_SIZE), Image.Resampling.NEAREST)
+            # 先裁去源渲染图四周大片透明留白，再居中填满 60×60 有效区（四周仅留 2px 安全边距）
+            cropped = rgba.crop(bbox)
+            inner = ICON_SIZE - ICON_PADDING * 2
+            scale = min(inner / cropped.width, inner / cropped.height)
+            target_w = max(1, round(cropped.width * scale))
+            target_h = max(1, round(cropped.height * scale))
+            resample = Image.Resampling.LANCZOS if scale < 1 else Image.Resampling.NEAREST
+            fitted = cropped.resize((target_w, target_h), resample)
             canvas = Image.new("RGBA", (ICON_SIZE, ICON_SIZE))
-            canvas.paste(resized, ((ICON_SIZE - resized.width) // 2, (ICON_SIZE - resized.height) // 2))
+            canvas.paste(fitted, ((ICON_SIZE - target_w) // 2, (ICON_SIZE - target_h) // 2))
             result = io.BytesIO()
             canvas.save(result, "PNG", optimize=True)
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError):

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from build_display_assets import UnrecoverableNbt, build, identity_nbt
+from build_display_assets import UnrecoverableNbt, build, convert_icon, identity_nbt
 
 
 class DisplayAssetTest(unittest.TestCase):
@@ -75,6 +75,29 @@ class DisplayAssetTest(unittest.TestCase):
             self.assertNotEqual(found[0][4], found[0][5])
             with Image.open(target / "icons" / (found[0][4] + ".png")) as icon:
                 self.assertEqual((64, 64), icon.size)
+
+    def test_convert_icon_trims_transparent_margins_and_maximizes_subject(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            source = root / "src"
+            output = root / "out"
+            source.mkdir()
+            output.mkdir()
+            # 模拟 Oracle 256×256 渲染图：仅中心 114×126 为机器实体，周围存在大片透明空白
+            padded = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+            padded.paste((68, 120, 180, 255), (71, 65, 185, 191))
+            padded.save(source / "machine.png")
+            identity = convert_icon(source, "machine.png", output)
+            self.assertIsNotNone(identity)
+            with Image.open(output / f"{identity}.png") as icon:
+                self.assertEqual((64, 64), icon.size)
+                bbox = icon.getbbox()
+                self.assertIsNotNone(bbox)
+                bw = bbox[2] - bbox[0]
+                bh = bbox[3] - bbox[1]
+                self.assertGreaterEqual(bh, 58)
+                self.assertGreaterEqual(bw, 52)
 
 
 if __name__ == "__main__":

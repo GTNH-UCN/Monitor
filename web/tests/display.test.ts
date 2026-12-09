@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest'
 import type { Machine } from '../src/api'
 import { machineState, matchesMachine, progressPercent, quantity, validTheme } from '../src/display'
+import { computeTrimTransform } from '../src/utils/iconTrim'
 
 const machine: Machine = {
   machineId: 'd56464f7-4862-41f4-a4de-d3e231d88d01', dimension: 0, x: -948, y: 64, z: -1038,
@@ -27,4 +28,17 @@ test('大整数保持精度，自定义配色拒绝不可读组合', () => {
   expect(quantity('9007199254740993').replaceAll(',', '')).toBe('9007199254740993')
   expect(validTheme({ background: '#18212b', panel: '#202c38', text: '#e6edf3', accent: '#d8aa62' })).toBe(true)
   expect(validTheme({ background: '#111111', panel: '#222222', text: '#222222', accent: '#ffffff' })).toBe(false)
+})
+
+test('透明边距较大的图标自动计算居中放大系数，已满幅图标保持原样', () => {
+  const padded = computeTrimTransform(64, 64, 18, 16, 46, 47)
+  expect(padded.scale).toBeCloseTo(1.8, 2)
+  expect(Math.abs(padded.tx)).toBeLessThan(1.5)
+  expect(Math.abs(padded.ty)).toBeLessThan(1.5)
+
+  const filled = computeTrimTransform(64, 64, 2, 2, 61, 61)
+  expect(filled).toEqual({ scale: 1, tx: 0, ty: 0 })
+
+  const tinyPlaceholder = computeTrimTransform(1, 1, 0, 0, 0, 0)
+  expect(tinyPlaceholder).toEqual({ scale: 1, tx: 0, ty: 0 })
 })

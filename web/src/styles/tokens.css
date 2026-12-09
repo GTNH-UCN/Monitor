@@ -1,0 +1,127 @@
+/* 精密工业遥测仪设计令牌：深色默认（精工暗夜）、浅色（精工明昼）及自定义配色派生 */
+
+.app {
+  /* 基础核心色（供自定义主题和 ECharts 读取） */
+  --bg: #0d0f12;
+  --panel: #13161b;
+  --text: #eef1f5;
+  --accent: #e5a93c;
+  --good: #34d399;
+  --fault: #f26457;
+  --eu: #38bdf8;
+  --steam: #cbd5e1;
+
+  /* 派生层级表面 */
+  --surface-2: #191d24;
+  --surface-3: #212630;
+  --well: #0e1116;
+  --icon-stage: radial-gradient(circle at 50% 35%, #232833 0%, #14171d 100%);
+  --header-bg: rgba(13, 15, 18, 0.84);
+
+  /* 文字层级 */
+  --muted: #8b95a5;
+  --subtle: #606a7a;
+
+  /* 发丝线与高亮边框 */
+  --line: rgba(255, 255, 255, 0.075);
+  --line-strong: rgba(255, 255, 255, 0.14);
+
+  /* 语义柔光背景 */
+  --active: rgba(229, 169, 60, 0.13);
+  --accent-soft: rgba(229, 169, 60, 0.11);
+  --accent-border: rgba(229, 169, 60, 0.42);
+  --good-soft: rgba(52, 211, 153, 0.11);
+  --good-border: rgba(52, 211, 153, 0.34);
+  --fault-soft: rgba(242, 100, 87, 0.12);
+  --fault-border: rgba(242, 100, 87, 0.38);
+  --eu-soft: rgba(56, 189, 248, 0.11);
+  --steam-soft: rgba(203, 213, 225, 0.1);
+
+  /* 投影与圆角 */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.32);
+  --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.56);
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  /* 动效节奏 */
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --t-fast: 120ms;
+  --t-med: 180ms;
+
+  /* 字体与布局尺度 */
+  --font-sans: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SF Mono", Consolas, ui-monospace, monospace;
+  --header-h: 56px;
+
+  min-height: 100dvh;
+  background: var(--bg);
+  color: var(--text);
+  color-scheme: dark;
+  font-family: var(--font-sans);
+}
+
+.app[data-theme="light"] {
+  --bg: #f3f5f8;
+  --panel: #ffffff;
+  --text: #141923;
+  --accent: #b47412;
+  --good: #15803d;
+  --fault: #dc2626;
+  --eu: #0284c7;
+  --steam: #475569;
+
+  --surface-2: #f8f9fb;
+  --surface-3: #eef1f6;
+  --well: #f1f4f8;
+  --icon-stage: radial-gradient(circle at 50% 35%, #eef2f7 0%, #e2e8f0 100%);
+  --header-bg: rgba(255, 255, 255, 0.86);
+
+  --muted: #5a6475;
+  --subtle: #7f8a9c;
+
+  --line: rgba(15, 23, 42, 0.085);
+  --line-strong: rgba(15, 23, 42, 0.16);
+
+  --active: rgba(180, 116, 18, 0.11);
+  --accent-soft: rgba(180, 116, 18, 0.09);
+  --accent-border: rgba(180, 116, 18, 0.42);
+  --good-soft: rgba(21, 128, 61, 0.09);
+  --good-border: rgba(21, 128, 61, 0.32);
+  --fault-soft: rgba(220, 38, 38, 0.09);
+  --fault-border: rgba(220, 38, 38, 0.32);
+  --eu-soft: rgba(2, 132, 199, 0.09);
+  --steam-soft: rgba(71, 85, 105, 0.09);
+
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 4px 14px rgba(15, 23, 42, 0.07);
+  --shadow-lg: 0 18px 44px rgba(15, 23, 42, 0.16);
+
+  color-scheme: light;
+}
+
+.app[data-theme="custom"] {
+  --surface-2: color-mix(in srgb, var(--text) 4%, var(--panel));
+  --surface-3: color-mix(in srgb, var(--text) 8%, var(--panel));
+  --well: color-mix(in srgb, var(--bg) 58%, var(--panel));
+  --icon-stage: color-mix(in srgb, var(--bg) 42%, var(--panel));
+  --header-bg: color-mix(in srgb, var(--bg) 88%, transparent);
+  --muted: color-mix(in srgb, var(--text) 64%, var(--panel));
+  --subtle: color-mix(in srgb, var(--text) 45%, var(--panel));
+  --line: color-mix(in srgb, var(--text) 13%, var(--panel));
+  --line-strong: color-mix(in srgb, var(--text) 24%, var(--panel));
+  --active: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  --accent-soft: color-mix(in srgb, var(--accent) 11%, var(--panel));
+  --accent-border: color-mix(in srgb, var(--accent) 48%, var(--line));
+  --good-soft: color-mix(in srgb, var(--good) 12%, var(--panel));
+  --good-border: color-mix(in srgb, var(--good) 38%, var(--line));
+  --fault-soft: color-mix(in srgb, var(--fault) 12%, var(--panel));
+  --fault-border: color-mix(in srgb, var(--fault) 42%, var(--line));
+  --eu: color-mix(in srgb, #38bdf8 80%, var(--text));
+  --eu-soft: color-mix(in srgb, var(--eu) 12%, var(--panel));
+  --steam: var(--muted);
+  --steam-soft: color-mix(in srgb, var(--text) 8%, var(--panel));
+}

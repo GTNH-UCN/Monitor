@@ -2,12 +2,14 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { init, use, type ComposeOption, type EChartsType } from 'echarts/core'
 import { LineChart, type LineSeriesOption } from 'echarts/charts'
-import { DataZoomInsideComponent, DataZoomSliderComponent, GridSimpleComponent, TooltipComponent,
-  type DataZoomComponentOption, type GridComponentOption, type TooltipComponentOption } from 'echarts/components'
+import {
+  DataZoomInsideComponent, DataZoomSliderComponent, GridSimpleComponent, TooltipComponent,
+  type DataZoomComponentOption, type GridComponentOption, type TooltipComponentOption,
+} from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 
-// TooltipComponent 注册坐标指示器，这里只需要网格的坐标功能。
 use([LineChart, DataZoomInsideComponent, DataZoomSliderComponent, GridSimpleComponent, TooltipComponent, CanvasRenderer])
+
 const props = defineProps<{ points: [number, number | null][]; label: string; daily?: boolean }>()
 const element = ref<HTMLDivElement>()
 let chart: EChartsType | undefined
@@ -16,35 +18,121 @@ let themeObserver: MutationObserver | undefined
 let lastModel = ''
 let hadData = false
 
+function parseHex(value: string, fallback: [number, number, number]): [number, number, number] {
+  const clean = value.trim()
+  if (/^#[\da-f]{6}$/i.test(clean)) {
+    return [
+      Number.parseInt(clean.slice(1, 3), 16),
+      Number.parseInt(clean.slice(3, 5), 16),
+      Number.parseInt(clean.slice(5, 7), 16),
+    ]
+  }
+  return fallback
+}
+
 function blend(first: string, second: string, ratio: number) {
-  // ECharts 解析 Canvas 样式，直接传入 RGB 避免依赖 CSS color-mix 支持。
-  const channels = [1, 3, 5].map(offset => Math.round(
-    Number.parseInt(first.slice(offset, offset + 2), 16) * ratio
-      + Number.parseInt(second.slice(offset, offset + 2), 16) * (1 - ratio),
-  ))
+  const a = parseHex(first, [238, 241, 245])
+  const b = parseHex(second, [19, 22, 27])
+  const channels = a.map((v, i) => Math.round(v * ratio + b[i] * (1 - ratio)))
   return '#' + channels.map(channel => channel.toString(16).padStart(2, '0')).join('')
+}
+
+function rgba(hex: string, alpha: number) {
+  const [r, g, b] = parseHex(hex, [229, 169, 60])
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`
 }
 
 function update() {
   if (!element.value || !chart) return
   const css = getComputedStyle(element.value)
-  const foreground = css.getPropertyValue('--text').trim()
-  const panel = css.getPropertyValue('--panel').trim()
-  const text = blend(foreground, panel, .68)
-  const accent = css.getPropertyValue('--accent').trim()
+  const foreground = css.getPropertyValue('--text').trim() || '#eef1f5'
+  const panel = css.getPropertyValue('--panel').trim() || '#13161b'
+  const accent = css.getPropertyValue('--accent').trim() || '#e5a93c'
+  const good = css.getPropertyValue('--good').trim() || '#34d399'
+  const fault = css.getPropertyValue('--fault').trim() || '#f26457'
+  const seriesColor = props.daily ? fault : props.label === '运行率' ? good : accent
+  const text = blend(foreground, panel, 0.62)
+  const splitColor = blend(foreground, panel, 0.1)
+  const axisLineColor = blend(foreground, panel, 0.18)
+
   const options: ComposeOption<LineSeriesOption | DataZoomComponentOption | GridComponentOption | TooltipComponentOption> = {
     animation: false,
     useUTC: props.daily,
-    textStyle: { color: text },
-    grid: { left: 50, right: 16, top: 16, bottom: 42 },
-    xAxis: { type: 'time', axisLabel: { color: text, hideOverlap: true } },
-    yAxis: { type: 'value', axisLabel: { color: text }, splitLine: { lineStyle: { color: blend(foreground, panel, .16) } } },
-    tooltip: { trigger: 'axis', renderMode: 'richText' },
-    series: [{ type: 'line', name: props.label, data: props.points, itemStyle: { color: accent }, connectNulls: false,
-      showSymbol: props.daily, step: props.label === '运行率' ? 'end' : undefined }],
+    textStyle: { color: text, fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 11 },
+    grid: { left: 48, right: 20, top: 18, bottom: 44 },
+    xAxis: {
+      type: 'time',
+      axisLine: { lineStyle: { color: axisLineColor } },
+      axisTick: { show: false },
+      axisLabel: { color: text, hideOverlap: true, margin: 10 },
+      splitLine: { show: false },
+    },
+    yAxis: {
+      type: 'value',
+      max: props.label === '运行率' ? 100 : undefined,
+      min: 0,
+      axisLabel: {
+        color: text,
+        formatter: props.label === '运行率' ? '{value}%' : '{value}',
+      },
+      splitLine: { lineStyle: { color: splitColor, type: 'dashed' } },
+    },
+    tooltip: {
+      trigger: 'axis',
+      renderMode: 'richText',
+      backgroundColor: blend(panel, foreground, 0.94),
+      borderColor: axisLineColor,
+      borderWidth: 1,
+      textStyle: { color: foreground, fontSize: 12 },
+      axisPointer: {
+        lineStyle: { color: rgba(seriesColor, 0.5), type: 'dashed' },
+      },
+    },
+    series: [{
+      type: 'line',
+      name: props.label,
+      data: props.points,
+      itemStyle: { color: seriesColor },
+      lineStyle: { width: 2, color: seriesColor },
+      areaStyle: {
+        color: {
+          type: 'linear',
+          x: 0,
+          y: 0,
+          x2: 0,
+          y2: 1,
+          colorStops: [
+            { offset: 0, color: rgba(seriesColor, 0.24) },
+            { offset: 1, color: rgba(seriesColor, 0.01) },
+          ],
+        },
+      },
+      connectNulls: false,
+      showSymbol: props.daily,
+      symbolSize: 6,
+      step: props.label === '运行率' ? 'end' : undefined,
+    }],
   }
+
   if (!hadData || lastModel !== props.label) {
-    options.dataZoom = [{ type: 'inside', xAxisIndex: 0 }, { type: 'slider', xAxisIndex: 0, height: 15, bottom: 3 }]
+    options.dataZoom = [
+      { type: 'inside', xAxisIndex: 0 },
+      {
+        type: 'slider',
+        xAxisIndex: 0,
+        height: 16,
+        bottom: 4,
+        borderColor: 'transparent',
+        backgroundColor: blend(panel, foreground, 0.93),
+        fillerColor: rgba(seriesColor, 0.2),
+        handleStyle: { color: seriesColor, borderColor: seriesColor },
+        dataBackground: {
+          lineStyle: { color: rgba(seriesColor, 0.35) },
+          areaStyle: { color: rgba(seriesColor, 0.1) },
+        },
+        textStyle: { color: text, fontSize: 10 },
+      },
+    ]
   }
   chart.setOption(options)
   lastModel = props.label
@@ -67,6 +155,7 @@ onMounted(async () => {
   }
   update()
 })
+
 watch(() => [props.points, props.label], update)
 onBeforeUnmount(() => {
   resize?.disconnect()

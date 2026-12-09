@@ -2,11 +2,13 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ApiError, message, request, type Page } from './api'
 import { shortTime } from './display'
+import UiIcon from './components/UiIcon.vue'
 
 type Scope = 'shared' | 'personal' | 'admin'
 type Entry = {
   id: number; actorName?: string; occurredAt: number; action: string; target: string; result: string; scope: Scope
 }
+
 const props = defineProps<{ admin: boolean }>()
 const emit = defineEmits<{ expired: [] }>()
 const scope = ref<Scope>('shared')
@@ -45,6 +47,7 @@ const results: Record<string, string> = {
   done: '成功', success: '成功', pending: '待确认', failed: '失败', no_change: '无变更',
   sent: '已送达', delivery_unknown: '投递结果待确认', rejected: '拒绝投递',
 }
+
 const scopes = computed<Scope[]>(() => props.admin ? ['shared', 'personal', 'admin'] : ['shared', 'personal'])
 const queryScope = computed(() => scope.value === 'admin' ? adminScope.value : scope.value)
 const actionOptions = computed(() => queryScope.value === 'all'
@@ -55,6 +58,14 @@ const validRange = computed(() => {
   const last = to.value ? Date.parse(to.value) : Number.POSITIVE_INFINITY
   return first >= 0 && last > first
 })
+
+function resultClass(value: string) {
+  const lower = value.toLowerCase()
+  if (['success', 'done', 'sent'].includes(lower)) return 'good'
+  if (lower === 'failed' || lower === 'rejected') return 'fault'
+  if (lower === 'pending' || lower === 'delivery_unknown') return 'accent'
+  return ''
+}
 
 function apply() {
   if (!validRange.value) return
@@ -100,47 +111,73 @@ watch(scope, () => {
   action.value = ''
   apply()
 }, { immediate: true })
+
 defineExpose({ reload: apply })
 onBeforeUnmount(() => { sequence++ })
 </script>
 
 <template>
-  <section class="panel audit-panel" aria-labelledby="audit-title">
-    <div class="pane-heading"><h1 id="audit-title">操作日志</h1></div>
-    <div class="audit-content">
-      <div class="segmented" aria-label="日志范围">
-        <button v-for="name in scopes" :key="name" :aria-pressed="scope === name" @click="scope = name">{{ titles[name] }}</button>
+  <section class="panel" aria-labelledby="audit-title">
+    <div class="pane-heading">
+      <div class="pane-heading-title">
+        <UiIcon name="audit" :size="16" />
+        <h1 id="audit-title">操作日志</h1>
+        <span class="count-chip">{{ rows.length }} 条</span>
       </div>
-      <form class="filter-bar audit-filters" @submit.prevent="apply">
-        <label v-if="scope === 'admin'">管理视图范围<select v-model="adminScope">
-          <option value="admin">管理操作</option><option value="personal">所有人的个人操作</option>
-          <option value="shared">共享操作</option><option value="all">全部记录</option>
-        </select></label>
+      <div class="segmented" aria-label="日志范围">
+        <button v-for="name in scopes" :key="name" type="button" :aria-pressed="scope === name" @click="scope = name">
+          {{ titles[name] }}
+        </button>
+      </div>
+    </div>
+
+    <div class="audit-content">
+      <form class="audit-filters" @submit.prevent="apply">
+        <label v-if="scope === 'admin'">管理视图范围
+          <select v-model="adminScope">
+            <option value="admin">管理操作</option>
+            <option value="personal">所有人的个人操作</option>
+            <option value="shared">共享操作</option>
+            <option value="all">全部记录</option>
+          </select>
+        </label>
         <label>起始时间<input v-model="from" type="datetime-local"></label>
         <label>结束时间<input v-model="to" type="datetime-local"></label>
-        <label>动作<select v-model="action"><option value="">全部动作</option>
-          <option v-for="(label, key) in actionOptions" :key="key" :value="key">{{ label }}</option>
-        </select></label>
-        <button type="submit" :disabled="!validRange">查询</button>
+        <label>动作
+          <select v-model="action">
+            <option value="">全部动作</option>
+            <option v-for="(label, key) in actionOptions" :key="key" :value="key">{{ label }}</option>
+          </select>
+        </label>
+        <button type="submit" class="primary small" :disabled="!validRange">查询</button>
       </form>
+
       <p v-if="failure" class="warning" role="alert">{{ failure }}</p>
       <p v-else-if="pending && !rows.length" class="muted" role="status">正在读取日志…</p>
-      <p v-else-if="!rows.length" class="empty">此处没有符合条件的操作。</p>
+      <div v-else-if="!rows.length" class="empty">
+        <UiIcon name="audit" :size="24" />
+        <p>此处没有符合条件的操作。</p>
+      </div>
+
       <ul v-if="rows.length" class="audit-rows">
         <li v-for="row in rows" :key="row.id">
-          <div>
+          <div class="audit-main">
             <strong>{{ actions[row.scope]?.[row.action] ?? row.action }}</strong>
-            <span v-if="row.target"> · {{ row.target }}</span>
+            <span v-if="row.target" class="muted">· {{ row.target }}</span>
           </div>
           <div class="audit-meta">
-            <span>{{ row.actorName ?? '系统' }}</span><time>{{ shortTime(row.occurredAt) }}</time>
-            <span :class="{ 'good-text': ['success', 'done', 'sent'].includes(row.result.toLowerCase()), 'fault-text': row.result === 'failed' }">
+            <span class="tag-chip">{{ row.actorName ?? '系统' }}</span>
+            <time>{{ shortTime(row.occurredAt) }}</time>
+            <span class="tag-chip" :class="resultClass(row.result)">
               {{ results[row.result.toLowerCase()] ?? row.result }}
             </span>
           </div>
         </li>
       </ul>
-      <button v-if="nextCursor" :disabled="pending" @click="load(true)">加载更多</button>
+
+      <div v-if="nextCursor" class="action-row">
+        <button type="button" class="subtle-btn" :disabled="pending" @click="load(true)">加载更多</button>
+      </div>
     </div>
   </section>
 </template>

@@ -1,17 +1,45 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
-import { ApiError, message, request, type Group, type History, type IconPack, type Machine, type TeleportDestination,
-  type User } from './api'
-import { coordinates, dimensionName, lower, machineName, machineState, progressPercent, quantity,
-  resourceIcon, shortTime, stateName, teleportCommand } from './display'
+import {
+  ApiError, message, request, type Group, type History, type IconPack,
+  type Machine, type TeleportDestination, type User,
+} from './api'
+import {
+  coordinates, dimensionName, lower, machineName, machineState, progressPercent,
+  quantity, resourceIcon, shortTime, stateName, teleportCommand,
+} from './display'
+import AssetIcon from './components/AssetIcon.vue'
+import TimeRangeBar, { type TimeRange } from './components/TimeRangeBar.vue'
+import UiIcon from './components/UiIcon.vue'
 import ResourceRows from './ResourceRows.vue'
 
 const TrendChart = defineAsyncComponent(() => import('./TrendChart.vue'))
+
 const props = defineProps<{
-  machine: Machine; history: History | null; historyError: string; user: User | null; groups: Group[]; iconPack: IconPack
+  machine: Machine
+  history: History | null
+  historyError: string
+  user: User | null
+  groups: Group[]
+  iconPack: IconPack
+  appliedRange: number | TimeRange
+  editingRange: boolean
+  customFrom: string
+  customTo: string
+  draftRange: TimeRange | null
 }>()
-const emit = defineEmits<{ save: [label: { alias: string; groupId: string | null; notes: string }]; login: [];
-  expired: []; account: [] }>()
+
+const emit = defineEmits<{
+  save: [label: { alias: string; groupId: string | null; notes: string }]
+  login: []
+  expired: []
+  account: []
+  applyRange: [next: number | TimeRange | null]
+  'update:editingRange': [value: boolean]
+  'update:customFrom': [value: string]
+  'update:customTo': [value: string]
+}>()
+
 const editingLabels = ref(false)
 const draft = ref({ alias: '', groupId: '', notes: '' })
 const positionStatus = ref('')
@@ -20,13 +48,22 @@ const copyFallback = ref('')
 const teleporting = ref(false)
 let active = true
 const chartKind = ref<'running' | 'energy'>('running')
+
 watch(() => props.machine.machineId, () => {
   editingLabels.value = false
   clearPositionFeedback()
 })
 onBeforeUnmount(() => { active = false })
+
+const state = computed(() => machineState(props.machine))
 const localizedName = computed(() => props.machine.display?.name || props.machine.name)
 const icon = computed(() => resourceIcon(props.machine, props.iconPack))
+const groupLabel = computed(() => {
+  if (!props.machine.groupId) return ''
+  return props.groups.find(g => String(g.id) === String(props.machine.groupId))?.name ?? ''
+})
+const progress = computed(() => progressPercent(props.machine))
+const energyKind = computed(() => lower(props.machine.energyKind))
 
 const inputs = computed(() => {
   const recipe = props.machine.recipe
@@ -41,6 +78,7 @@ const recipeSides = computed(() => [
   { label: '模板产物', items: outputs.value },
 ])
 const pendingOutputs = computed(() => props.machine.pendingOutputs ?? [])
+
 const points = computed<[number, number | null][]>(() => {
   const result: [number, number | null][] = []
   for (const point of props.history?.buckets ?? []) {
@@ -116,55 +154,109 @@ async function teleport() {
     teleporting.value = false
   }
 }
-
 </script>
 
 <template>
   <article class="detail-content">
-    <div class="detail-heading">
-      <div class="machine-icon large" aria-hidden="true">
-        <img v-if="icon" :src="icon" alt="" decoding="async">
-        <span v-else>▦</span>
+    <div class="detail-hero">
+      <AssetIcon :src="icon" size="xl" fallback="machine" eager />
+      <div class="detail-hero-info">
+        <div class="detail-hero-top">
+          <h2>{{ machineName(machine) }}</h2>
+          <span class="state-pill" :data-state="state">{{ stateName(state) }}</span>
+        </div>
+        <div class="detail-subtitle">
+          <span v-if="machine.alias && machine.alias !== localizedName">{{ localizedName }}</span>
+          <span v-if="machine.metaId != null" class="tag-chip mono">GT #{{ machine.metaId }}</span>
+          <span v-if="groupLabel" class="tag-chip accent">{{ groupLabel }}</span>
+          <span v-if="energyKind === 'eu'" class="tag-chip eu">
+            <UiIcon name="bolt" :size="11" />
+            电力
+          </span>
+          <span v-else-if="energyKind === 'steam'" class="tag-chip steam">
+            <UiIcon name="flame" :size="11" />
+            蒸汽
+          </span>
+        </div>
       </div>
-      <div class="detail-title">
-        <h2>{{ machineName(machine) }}</h2>
-        <p v-if="machine.alias && machine.alias !== localizedName">{{ localizedName }}</p>
-        <p v-else-if="machine.metaId != null">GT #{{ machine.metaId }}</p>
+    </div>
+
+    <div class="location-card">
+      <div class="position-line">
+        <span class="tag-chip">{{ dimensionName(machine.dimension) }}</span>
+        <code>{{ coordinates(machine) }}</code>
+        <time v-if="machine.observedAt">观测于 {{ shortTime(machine.observedAt) }}</time>
       </div>
-      <span class="state-pill" :data-state="machineState(machine)">{{ stateName(machineState(machine)) }}</span>
+      <div class="action-row">
+        <button type="button" class="small subtle-btn" @click="copy(coordinates(machine), '坐标')">
+          <UiIcon name="copy" :size="13" />
+          复制坐标
+        </button>
+        <button type="button" class="small subtle-btn" @click="copy(teleportCommand(machine), '传送指令')">
+          <UiIcon name="terminal" :size="13" />
+          复制传送指令
+        </button>
+        <button type="button" class="small primary" :disabled="teleporting" @click="teleport">
+          <UiIcon name="teleport" :size="13" />
+          {{ teleporting ? '正在传送…' : '传送过去' }}
+        </button>
+      </div>
+      <p v-if="positionStatus" class="good-text" style="font-size: 12px" role="status">{{ positionStatus }}</p>
+      <p v-if="positionError" class="inline-warning" style="font-size: 12px" role="alert">{{ positionError }}</p>
+      <input
+        v-if="copyFallback"
+        :value="copyFallback"
+        class="copy-fallback"
+        aria-label="手动复制的内容"
+        readonly
+        @focus="($event.target as HTMLInputElement).select()"
+      >
     </div>
-    <div class="position-line">
-      <span>{{ dimensionName(machine.dimension) }}</span>
-      <code>{{ coordinates(machine) }}</code>
-      <time v-if="machine.observedAt" class="last-observation">观测于 {{ shortTime(machine.observedAt) }}</time>
-    </div>
-    <div class="action-row position-actions">
-      <button type="button" class="small quiet" @click="copy(coordinates(machine), '坐标')">复制坐标</button>
-      <button type="button" class="small quiet" @click="copy(teleportCommand(machine), '传送指令')">复制传送指令</button>
-      <button type="button" class="small" :disabled="teleporting" @click="teleport">{{ teleporting ? '正在传送…' : '传送过去' }}</button>
-    </div>
-    <p v-if="positionStatus" class="muted" role="status">{{ positionStatus }}</p>
-    <p v-if="positionError" class="inline-warning" role="alert">{{ positionError }}</p>
-    <input v-if="copyFallback" :value="copyFallback" class="copy-fallback" aria-label="手动复制的内容" readonly
-      @focus="($event.target as HTMLInputElement).select()">
 
     <dl class="machine-metrics">
-      <div><dt>{{ lower(machine.availability) === 'unloaded' ? '上次进度' : '本轮进度' }}</dt><dd>{{ progressPercent(machine) != null ? progressPercent(machine) + '%' : '—' }}</dd></div>
-      <div><dt>耗能 / tick</dt><dd>{{ quantity(machine.energyPerTick) }} <small v-if="machine.energyPerTick != null">{{ lower(machine.energyKind) === 'eu' ? 'EU' : lower(machine.energyKind) === 'steam' ? 'mB' : '' }}</small></dd></div>
-      <div><dt>允许工作</dt><dd>{{ machine.enabled == null ? '—' : machine.enabled ? '是' : '否' }}</dd></div>
-      <div v-if="machine.formed != null"><dt>结构</dt><dd>{{ machine.formed ? '完整' : '未成形' }}</dd></div>
+      <div class="metric-card">
+        <dt>{{ lower(machine.availability) === 'unloaded' ? '上次进度' : '本轮进度' }}</dt>
+        <dd>{{ progress != null ? progress + '%' : '—' }}</dd>
+        <span v-if="progress != null" class="progress-track" :data-state="state">
+          <span class="progress-fill" :style="{ width: progress + '%' }" />
+        </span>
+      </div>
+      <div class="metric-card">
+        <dt>耗能 / tick</dt>
+        <dd :class="energyKind === 'eu' ? 'accent-text' : ''">
+          {{ quantity(machine.energyPerTick) }}
+          <small v-if="machine.energyPerTick != null">{{ energyKind === 'eu' ? 'EU' : energyKind === 'steam' ? 'mB' : '' }}</small>
+        </dd>
+      </div>
+      <div class="metric-card">
+        <dt>允许工作</dt>
+        <dd :class="machine.enabled === true ? 'good-text' : machine.enabled === false ? 'fault-text' : ''">
+          {{ machine.enabled == null ? '—' : machine.enabled ? '是' : '否' }}
+        </dd>
+      </div>
+      <div v-if="machine.formed != null" class="metric-card">
+        <dt>结构</dt>
+        <dd :class="machine.formed ? 'good-text' : 'fault-text'">
+          {{ machine.formed ? '完整' : '未成形' }}
+        </dd>
+      </div>
     </dl>
 
     <section class="detail-section">
-      <div class="section-line"><h3>当前配方</h3><span v-if="machine.recipe?.parallel">{{ machine.recipe.parallel }} 并行</span></div>
-      <div v-if="machine.recipe" class="recipe">
+      <div class="section-line">
+        <h3>当前配方</h3>
+        <span v-if="machine.recipe?.parallel" class="tag-chip accent mono">×{{ machine.recipe.parallel }} 并行</span>
+      </div>
+      <div v-if="machine.recipe" class="recipe-flow">
         <div v-for="side in recipeSides" :key="side.label" class="recipe-side">
           <h4>{{ side.label }}</h4>
-          <p v-if="!side.items.length" class="muted">无已记录资源</p>
+          <p v-if="!side.items.length" class="muted" style="font-size: 12px">无已记录资源</p>
           <ResourceRows :items="side.items" :icon-pack="iconPack" show-chance />
         </div>
       </div>
-      <p v-else class="muted">{{ machineState(machine) === 'running' ? '当前周期的完整配方尚未捕获。' : '暂无可显示的运行配方。' }}</p>
+      <p v-else class="muted" style="font-size: 12.5px">
+        {{ state === 'running' ? '当前周期的完整配方尚未捕获。' : '暂无可显示的运行配方。' }}
+      </p>
     </section>
 
     <section v-if="pendingOutputs.length" class="detail-section" aria-labelledby="pending-outputs">
@@ -175,37 +267,86 @@ async function teleport() {
     </section>
 
     <section class="detail-section">
-      <div class="section-line"><h3>运行历史</h3>
+      <div class="section-line">
+        <h3>运行历史</h3>
         <div v-if="points.length" class="segmented">
-          <button :aria-pressed="chartKind === 'running'" @click="chartKind = 'running'">运行率</button>
-          <button :aria-pressed="chartKind === 'energy'" @click="chartKind = 'energy'">耗能</button>
+          <button type="button" :aria-pressed="chartKind === 'running'" @click="chartKind = 'running'">运行率</button>
+          <button type="button" :aria-pressed="chartKind === 'energy'" @click="chartKind = 'energy'">耗能</button>
         </div>
       </div>
-      <p v-if="historyError" class="muted">{{ historyError }}</p>
-      <TrendChart v-else-if="points.some(point => point[1] != null)" :key="machine.machineId" :points="points"
-        :label="chartKind === 'running' ? '运行率' : '耗能'" />
-      <p v-else class="muted">此时间范围内暂无可绘制的观测。</p>
-      <p v-if="history?.coverage?.actualFrom != null" class="muted">已覆盖 {{ shortTime(history.coverage.actualFrom) }} 至 {{ shortTime(history.coverage.actualTo) }}</p>
-      <p v-if="history?.gaps?.length" class="inline-warning">这一时段有{{ history.coverage?.gapsTruncated ? '至少' : '' }} {{ history.gaps.length }} 段观测缺口。</p>
-      <p v-if="history?.coverage?.bucketsTruncated" class="inline-warning">历史数据按当前显示上限截取，请缩短时间范围。</p>
-      <p v-if="(history?.events?.length ?? 0) > 12 || history?.nextCursor" class="muted">显示最近 12 条状态记录。缩短时间范围可查看其他时段。</p>
+
+      <TimeRangeBar
+        compact
+        :applied-range="appliedRange"
+        :editing-range="editingRange"
+        :custom-from="customFrom"
+        :custom-to="customTo"
+        :draft-range="draftRange"
+        @apply="$emit('applyRange', $event)"
+        @update:editing-range="$emit('update:editingRange', $event)"
+        @update:custom-from="$emit('update:customFrom', $event)"
+        @update:custom-to="$emit('update:customTo', $event)"
+      />
+
+      <p v-if="historyError" class="inline-warning" style="font-size: 12.5px">{{ historyError }}</p>
+      <TrendChart
+        v-else-if="points.some(point => point[1] != null)"
+        :key="machine.machineId"
+        :points="points"
+        :label="chartKind === 'running' ? '运行率' : '耗能'"
+      />
+      <p v-else class="muted" style="font-size: 12.5px">此时间范围内暂无可绘制的观测。</p>
+
+      <div v-if="history?.coverage?.actualFrom != null" class="history-meta">
+        <span>已覆盖 {{ shortTime(history.coverage.actualFrom) }} 至 {{ shortTime(history.coverage.actualTo) }}</span>
+      </div>
+      <p v-if="history?.gaps?.length" class="inline-warning" style="font-size: 12px">
+        这一时段有{{ history.coverage?.gapsTruncated ? '至少' : '' }} {{ history.gaps.length }} 段观测缺口。
+      </p>
+      <p v-if="history?.coverage?.bucketsTruncated" class="inline-warning" style="font-size: 12px">
+        历史数据按当前显示上限截取，请缩短时间范围。
+      </p>
+      <p v-if="(history?.events?.length ?? 0) > 12 || history?.nextCursor" class="muted" style="font-size: 11.5px">
+        显示最近 12 条状态记录。缩短时间范围可查看其他时段。
+      </p>
+
       <ul v-if="history?.events?.length" class="history-list">
         <li v-for="(event, i) in history.events.slice(0, 12)" :key="i">
           <time>{{ shortTime(event.observedAt ?? event.at) }}</time>
-          <span>{{ lower(event.availability) === 'unloaded' ? '区块未加载' : stateName(event.activity) }}</span>
+          <span
+            class="state-pill"
+            :data-state="lower(event.availability) === 'unloaded' ? 'unloaded' : lower(event.activity)"
+          >
+            {{ lower(event.availability) === 'unloaded' ? '区块未加载' : stateName(event.activity) }}
+          </span>
         </li>
       </ul>
     </section>
 
     <section class="detail-section">
-      <div class="section-line"><h3>标签与备注</h3><button v-if="!editingLabels" class="small quiet" @click="beginEditing">编辑</button></div>
+      <div class="section-line">
+        <h3>标签与备注</h3>
+        <button v-if="!editingLabels" type="button" class="small quiet" @click="beginEditing">
+          <UiIcon name="edit" :size="13" />
+          编辑
+        </button>
+      </div>
       <form v-if="editingLabels" class="form-stack" @submit.prevent="submit">
-        <label>别名<input v-model.trim="draft.alias" maxlength="64"></label>
-        <label>分组<select v-model="draft.groupId"><option value="">未分组</option><option v-for="g in groups" :key="g.id" :value="String(g.id)">{{ g.name }}</option></select></label>
-        <label>备注<textarea v-model.trim="draft.notes" maxlength="512" rows="3" /></label>
-        <div class="action-row"><button class="primary" type="submit">保存</button><button type="button" @click="editingLabels = false">取消</button></div>
+        <label>别名<input v-model.trim="draft.alias" maxlength="64" placeholder="例如：主线 1 号发电机"></label>
+        <label>分组
+          <select v-model="draft.groupId">
+            <option value="">未分组</option>
+            <option v-for="g in groups" :key="g.id" :value="String(g.id)">{{ g.name }}</option>
+          </select>
+        </label>
+        <label>备注<textarea v-model.trim="draft.notes" maxlength="512" rows="3" placeholder="记录供电线路、配方用途或维护说明…" /></label>
+        <div class="action-row">
+          <button class="primary small" type="submit">保存</button>
+          <button type="button" class="small quiet" @click="editingLabels = false">取消</button>
+        </div>
       </form>
-      <p v-else-if="machine.notes || machine.remark" class="notes">{{ machine.notes ?? machine.remark }}</p>
+      <p v-else-if="machine.notes || machine.remark" class="notes-box">{{ machine.notes ?? machine.remark }}</p>
+      <p v-else class="muted" style="font-size: 12px">尚未添加备注。</p>
     </section>
   </article>
 </template>

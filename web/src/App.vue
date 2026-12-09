@@ -1,34 +1,44 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ApiError, items, message, request, type Fault, type Group, type History, type IconPack, type Machine,
-  type Overview, type Page, type User } from './api'
-import { coordinates, deliveryName, dimensionName, duration, faultId, faultName, lightSurface, lower, machineName, machineState,
-  matchesMachine, progressPercent, resourceIcon, shortTime, stateName, validTheme, type ThemeColors } from './display'
-import AuthDialog from './AuthDialog.vue'
+import {
+  ApiError, items, message, request, type Fault, type Group, type History, type IconPack,
+  type Machine, type Overview, type Page, type User,
+} from './api'
+import {
+  dimensionName, faultId, faultName, lightSurface, lower, machineName, machineState,
+  matchesMachine, resourceIcon, shortTime, stateName, validTheme, type ThemeColors,
+} from './display'
+import AssetIcon from './components/AssetIcon.vue'
+import FaultWorkspace from './components/FaultWorkspace.vue'
+import MachineCard from './components/MachineCard.vue'
+import TimeRangeBar, { type TimeRange } from './components/TimeRangeBar.vue'
+import UiIcon, { type IconName } from './components/UiIcon.vue'
 import AuditPage from './AuditPage.vue'
+import AuthDialog from './AuthDialog.vue'
 import MachineDetail from './MachineDetail.vue'
-import SilencePage, { type Silence } from './SilencePage.vue'
 import SettingsPage from './SettingsPage.vue'
+import SilencePage, { type Silence } from './SilencePage.vue'
 
 const TrendChart = defineAsyncComponent(() => import('./TrendChart.vue'))
+
 type Tab = 'machines' | 'faults' | 'history' | 'silences' | 'settings' | 'audit'
 type Theme = 'dark' | 'light' | 'custom'
-type TimeRange = [from: number, to: number]
 type Rank = { machineId: string; name?: string; observedMs?: number; runningMs?: number; faultCount?: number }
 type Statistics = { from: number; to: number; days?: { startedAt: number; faultCount?: number }[]; machineRanks?: Rank[] }
-const historyPresets = [
-  { label: '近 1 小时', hours: 1 }, { label: '近 24 小时', hours: 24 },
-  { label: '7 天', hours: 168 }, { label: '30 天', hours: 720 },
-]
+
 const utcDayMs = 86400000
 const titles: Record<Tab, string> = {
   machines: '机器', faults: '当前故障', history: '历史与统计', silences: '静音规则', settings: '设置', audit: '操作日志',
+}
+const tabIcons: Record<Tab, IconName> = {
+  machines: 'cpu', faults: 'alert', history: 'chart', silences: 'bell-off', audit: 'audit', settings: 'settings',
 }
 const tabs = computed<Tab[]>(() => user.value
   ? ['machines', 'faults', 'history', 'silences', 'audit', 'settings']
   : ['machines', 'faults', 'history', 'silences', 'settings'])
 const stateOptions = ['running', 'idle', 'faulted', 'blocked', 'unloaded', 'removed', 'unknown']
-const defaultPalette: ThemeColors = { background: '#18212b', panel: '#202c38', text: '#e6edf3', accent: '#d8aa62' }
+const defaultPalette: ThemeColors = { background: '#0d0f12', panel: '#13161b', text: '#eef1f5', accent: '#e5a93c' }
+
 function saved(key: string) {
   try { return localStorage.getItem('gtmon:' + key) } catch { return null }
 }
@@ -41,21 +51,29 @@ function savedPalette() {
     return validTheme(value) ? value : defaultPalette
   } catch { return defaultPalette }
 }
+
 const storedTheme = saved('theme')
 const theme = ref<Theme>(storedTheme === 'light' || storedTheme === 'custom' ? storedTheme : 'dark')
 const palette = ref<ThemeColors>(savedPalette())
 const themeStyle = computed(() => theme.value === 'custom' ? {
   '--bg': palette.value.background, '--panel': palette.value.panel, '--text': palette.value.text, '--accent': palette.value.accent,
-  '--good': lightSurface(palette.value.panel) ? '#214a2c' : '#a6bc8a',
-  '--fault': lightSurface(palette.value.panel) ? '#842f23' : '#db9885',
+  '--good': lightSurface(palette.value.panel) ? '#15803d' : '#34d399',
+  '--fault': lightSurface(palette.value.panel) ? '#dc2626' : '#f26457',
   'color-scheme': lightSurface(palette.value.panel) ? 'light' : 'dark',
 } : {})
+
 const density = ref<'grid' | 'list'>(saved('layout') === 'list' ? 'list' : 'grid')
+const groupByModel = ref(saved('groupByModel') === '1')
+const expandedModels = ref(new Set<string>())
 const iconPack = ref<IconPack>(saved('iconPack') === 'modernity' ? 'modernity' : 'vanilla')
-const split = ref(Math.max(40, Math.min(70, Number(saved('split') ?? 55) || 55)))
+const split = ref(Math.max(40, Math.min(70, Number(saved('split') ?? 58) || 58)))
+const draggingSplit = ref(false)
+
 watch(density, value => save('layout', value))
+watch(groupByModel, value => save('groupByModel', value ? '1' : '0'))
 watch(iconPack, value => save('iconPack', value))
 watch(split, value => save('split', String(value)))
+
 function applyTheme(value: Theme, custom?: ThemeColors) {
   if (custom) {
     if (!validTheme(custom)) return
@@ -70,7 +88,10 @@ const user = ref<User | null>(null)
 const loginOpen = ref(false)
 const silences = ref<Silence[]>([])
 const silencePending = ref(false)
+const refreshing = ref(false)
 const audit = ref<InstanceType<typeof AuditPage>>()
+const machineSearchInput = ref<HTMLInputElement>()
+const faultSearchInput = ref<HTMLInputElement>()
 let sessionChecked = false
 let lastMonitorTab: Tab = 'machines'
 const error = ref('')
@@ -114,6 +135,7 @@ const faultDimension = ref('')
 const faultGroup = ref('')
 const faultKind = ref('')
 const faultSilence = ref('')
+
 watch(faultGroup, () => {
   resetFaultList(false)
   resetFaultList(true)
@@ -124,6 +146,7 @@ watch(faultGroup, () => {
   mobileDetail.value = false
   void refresh()
 })
+
 const now = ref(Date.now())
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
@@ -131,14 +154,31 @@ let refreshEpoch = 0
 let detailEpoch = 0
 let faultEpoch = 0
 
+const groupMap = computed(() => new Map(groups.value.map(g => [String(g.id), g.name])))
 const browserDimensions = computed(() => [...new Set(machines.value.map(machine => machine.dimension))].sort((a, b) => a - b))
 const browserTypes = computed(() => [...new Set(machines.value.map(machine => machine.machineClass).filter(Boolean) as string[])].sort())
 const machineMap = computed(() => new Map(machines.value.map(machine => [machine.machineId, machine])))
 const selected = computed(() => detail.value?.machineId === selectedId.value ? detail.value : machineMap.value.get(selectedId.value))
+const activeMachineFilters = computed(() =>
+  [search.value.trim(), status.value, dimension.value, group.value, machineType.value, energy.value, favoritesOnly.value ? '1' : '']
+    .filter(Boolean).length,
+)
+
+function resetMachineFilters() {
+  search.value = ''
+  status.value = ''
+  dimension.value = ''
+  group.value = ''
+  machineType.value = ''
+  energy.value = ''
+  favoritesOnly.value = false
+}
+
 function knownMachineName(id: string, storedName?: string) {
   const machine = machineMap.value.get(id)
   return machine?.alias || machine?.display?.name || storedName || machine?.name || '机器 ' + id.slice(0, 8)
 }
+
 const faultList = computed(() => tab.value === 'history' ? pastFaults.value : currentFaults.value)
 const activeFaultCursor = computed(() => tab.value === 'history' ? pastFaultCursor.value : faultCursor.value)
 const hasLocalFaultFilter = computed(() => Boolean(faultText.value.trim() || acknowledged.value || faultKind.value
@@ -162,6 +202,7 @@ const visibleFaults = computed(() => faultList.value.filter(fault => {
     && (!faultDimension.value || String(fault.dimension ?? machine?.dimension) === faultDimension.value)
     && (!faultSilence.value || !!fault.silenced === (faultSilence.value === 'yes'))
 }))
+
 const visibleMachines = computed(() => {
   const rows = machines.value.filter(machine => matchesMachine(machine, search.value)
     && (!status.value || machineState(machine) === status.value)
@@ -179,6 +220,43 @@ const visibleMachines = computed(() => {
     return machineName(left).localeCompare(machineName(right), 'zh-CN')
   })
 })
+
+interface ModelBucket {
+  key: string
+  label: string
+  icon?: string
+  items: Machine[]
+  running: number
+  faulted: number
+  idle: number
+}
+
+const groupedMachines = computed<ModelBucket[]>(() => {
+  const map = new Map<string, ModelBucket>()
+  for (const machine of visibleMachines.value) {
+    const label = machine.display?.name || machine.name || '未知机器'
+    const key = machine.metaId != null ? `gt:${machine.metaId}` : `name:${label}`
+    let bucket = map.get(key)
+    if (!bucket) {
+      bucket = { key, label, icon: resourceIcon(machine, iconPack.value), items: [], running: 0, faulted: 0, idle: 0 }
+      map.set(key, bucket)
+    }
+    bucket.items.push(machine)
+    const st = machineState(machine)
+    if (st === 'running') bucket.running++
+    else if (st === 'faulted' || st === 'blocked') bucket.faulted++
+    else if (st === 'idle') bucket.idle++
+  }
+  return [...map.values()].sort((a, b) => b.items.length - a.items.length || a.label.localeCompare(b.label, 'zh-CN'))
+})
+
+function toggleModelGroup(key: string) {
+  const next = new Set(expandedModels.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expandedModels.value = next
+}
+
 const dayPoints = computed<[number, number | null][]>(() => {
   const days = [...(statistics.value?.days ?? [])].sort((left, right) => left.startedAt - right.startedAt)
   const points: [number, number | null][] = []
@@ -189,6 +267,7 @@ const dayPoints = computed<[number, number | null][]>(() => {
   }
   return points
 })
+
 const ranking = computed(() => (statistics.value?.machineRanks ?? []).slice(0, 8))
 const statisticsDates = computed(() => {
   if (!statistics.value) return ''
@@ -196,6 +275,7 @@ const statisticsDates = computed(() => {
   const last = new Date(statistics.value.to - 1).toISOString().slice(0, 10)
   return first === last ? first : first + ' 至 ' + last
 })
+
 const draftRange = computed<TimeRange | null>(() => {
   const from = Date.parse(customFrom.value)
   const to = Date.parse(customTo.value)
@@ -219,10 +299,39 @@ function applyRange(next: number | TimeRange | null) {
   void refresh()
 }
 
+function clickKpi(kind: 'all' | 'loaded' | 'running' | 'faulted') {
+  if (tab.value !== 'machines') {
+    if (kind === 'faulted') go('faults')
+    else go('machines')
+    return
+  }
+  if (kind === 'all') status.value = ''
+  else if (kind === 'running') status.value = status.value === 'running' ? '' : 'running'
+  else if (kind === 'faulted') status.value = status.value === 'faulted' ? '' : 'faulted'
+  else if (kind === 'loaded') status.value = status.value === 'unloaded' ? '' : 'unloaded'
+}
+
+function startSplitResize(event: PointerEvent) {
+  const container = (event.currentTarget as HTMLElement | null)?.parentElement
+  if (!container) return
+  draggingSplit.value = true
+  const rect = container.getBoundingClientRect()
+  const onMove = (move: PointerEvent) => {
+    const pct = Math.round(((move.clientX - rect.left) / rect.width) * 100)
+    split.value = Math.max(40, Math.min(70, pct))
+  }
+  const onUp = () => {
+    draggingSplit.value = false
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+}
+
 async function listMachines() {
   const result: Machine[] = []
   let after = ''
-  // 服务端每页最多 200 条。防止游标异常导致无界循环。
   for (let pageIndex = 0; pageIndex < 100; pageIndex++) {
     const page = await request<Page<Machine>>('/machines?limit=200&sort=id' + (after ? '&after=' + encodeURIComponent(after) : ''))
     result.push(...items(page))
@@ -265,8 +374,8 @@ function noteFailure(ex: unknown) {
   error.value = message(ex)
 }
 
-function unauthorized(error: unknown) {
-  return error instanceof ApiError && error.status === 401
+function unauthorized(ex: unknown) {
+  return ex instanceof ApiError && ex.status === 401
 }
 
 function updateUser(next: User | null) {
@@ -316,7 +425,8 @@ async function refresh() {
   const needsMachines = page === 'machines' || (monitorPage && !machines.value.length)
   const monitoring = Promise.allSettled([
     monitorPage ? request<Overview>('/overview') : Promise.resolve(null),
-    needsMachines ? listMachines() : Promise.resolve(null), request<Group[] | Page<Group>>('/groups'),
+    needsMachines ? listMachines() : Promise.resolve(null),
+    request<Group[] | Page<Group>>('/groups'),
     page === 'faults' ? listFaults(false, false, epoch) : Promise.resolve(),
     page === 'history' ? listFaults(true, false, epoch, time) : Promise.resolve(),
     page === 'history' ? request<Statistics>('/statistics' + rangeQuery(time)) : Promise.resolve(null),
@@ -347,7 +457,6 @@ async function refresh() {
       nextUser = null
       sessionChecked = true
     } else if (startingUser) noteFailure(identity.reason)
-    // 同一轮请求跨过会话撤销时，旧的身份响应不能恢复已经失效的会话。
     if (favoriteResult.status === 'rejected' && unauthorized(favoriteResult.reason)
       && nextUser?.csrfToken === startingUser?.csrfToken) nextUser = null
     const changedAccount = updateUser(nextUser)
@@ -371,8 +480,13 @@ async function refresh() {
 }
 
 async function manualRefresh() {
-  await refresh()
-  audit.value?.reload()
+  refreshing.value = true
+  try {
+    await refresh()
+    audit.value?.reload()
+  } finally {
+    refreshing.value = false
+  }
 }
 
 function rangeQuery([from, to]: TimeRange) {
@@ -488,13 +602,31 @@ function resetFaultList(past: boolean) {
   faultPages[index] = 1
 }
 
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    const tag = (event.target as HTMLElement | null)?.tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+    if (tab.value === 'machines' && machineSearchInput.value) {
+      event.preventDefault()
+      machineSearchInput.value.focus()
+    } else if ((tab.value === 'faults' || tab.value === 'history') && faultSearchInput.value) {
+      event.preventDefault()
+      faultSearchInput.value.focus()
+    }
+  } else if (event.key === 'Escape' && mobileDetail.value) {
+    mobileDetail.value = false
+  }
+}
+
 onMounted(() => {
   clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
+  window.addEventListener('keydown', onKeydown)
   void refresh()
 })
 onBeforeUnmount(() => {
   clearTimeout(pollTimer)
   clearInterval(clockTimer)
+  window.removeEventListener('keydown', onKeydown)
   refreshEpoch++
   detailEpoch++
   faultEpoch++
@@ -504,194 +636,526 @@ onBeforeUnmount(() => {
 <template>
   <div class="app" :data-theme="theme" :style="themeStyle">
     <header class="masthead">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">▦</span><strong>GTNH 机器监测</strong></div>
-      <nav aria-label="主导航">
-        <button v-for="name in tabs" :key="name" :aria-current="tab === name ? 'page' : undefined" @click="go(name)">
-          {{ titles[name] }}<span v-if="name === 'faults' && overview?.faulted" class="fault-count">{{ overview.faulted }}</span>
-        </button>
-      </nav>
-      <div class="mast-actions">
-        <button class="small quiet" @click="applyTheme(theme === 'light' ? 'dark' : 'light')">{{ theme === 'light' ? '深色' : '浅色' }}</button>
-        <button class="small quiet" @click="manualRefresh">刷新</button>
-        <button v-if="user" class="small user-name" :title="'我的账号 · ' + user.username" @click="go('settings')">{{ user.username }}</button>
-        <button v-else class="small primary" @click="loginOpen = true">登录</button>
+      <div class="masthead-inner">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <UiIcon name="brand" :size="18" />
+          </span>
+          <div class="brand-text">
+            <strong>GTNH 机器监测</strong>
+            <span class="brand-live">
+              <span class="live-dot" :class="{ stale: !!error }" />
+              <span v-if="overview?.updatedAt" class="mono">{{ shortTime(overview.updatedAt) }}</span>
+              <span v-else>等待采样</span>
+            </span>
+          </div>
+        </div>
+
+        <nav aria-label="主导航">
+          <button
+            v-for="name in tabs"
+            :key="name"
+            type="button"
+            :aria-current="tab === name ? 'page' : undefined"
+            @click="go(name)"
+          >
+            <UiIcon :name="tabIcons[name]" :size="14" />
+            <span>{{ titles[name] }}</span>
+            <span v-if="name === 'faults' && overview?.faulted" class="fault-count">{{ overview.faulted }}</span>
+          </button>
+        </nav>
+
+        <div class="mast-actions">
+          <button
+            type="button"
+            class="small quiet"
+            :title="theme === 'light' ? '切换深色主题' : '切换浅色主题'"
+            @click="applyTheme(theme === 'light' ? 'dark' : 'light')"
+          >
+            <UiIcon :name="theme === 'light' ? 'moon' : 'sun'" :size="14" />
+            <span>{{ theme === 'light' ? '深色' : '浅色' }}</span>
+          </button>
+          <button type="button" class="small quiet" @click="manualRefresh">
+            <UiIcon name="refresh" :size="14" :spin="refreshing" />
+            <span>刷新</span>
+          </button>
+          <button
+            v-if="user"
+            type="button"
+            class="small user-pill"
+            :title="'我的账号 · ' + user.username"
+            @click="go('settings')"
+          >
+            <span class="user-avatar" aria-hidden="true">{{ user.username.slice(0, 1).toUpperCase() }}</span>
+            <span class="user-pill-name">{{ user.username }}</span>
+          </button>
+          <button v-else type="button" class="small primary" @click="loginOpen = true">登录</button>
+        </div>
       </div>
     </header>
 
     <AuthDialog v-if="loginOpen" @close="loginOpen = false" @signed-in="signedIn" />
 
     <main class="main-view">
-      <section v-if="tab === 'machines' || tab === 'faults' || tab === 'history'" class="status-summary" aria-label="机器总览">
-        <dl>
-          <div><dt>已发现</dt><dd>{{ overview?.discovered ?? '—' }}</dd></div>
-          <div><dt>已加载</dt><dd>{{ overview?.loaded ?? '—' }}</dd></div>
-          <div><dt>正在运行</dt><dd class="good-text">{{ overview?.running ?? '—' }}</dd></div>
-          <div><dt>有故障</dt><dd class="fault-text">{{ overview?.faulted ?? '—' }}</dd></div>
-        </dl>
-        <span class="updated">采样于 {{ shortTime(overview?.updatedAt) }}</span>
+      <section v-if="tab === 'machines' || tab === 'faults' || tab === 'history'" class="kpi-strip" aria-label="机器总览">
+        <button
+          type="button"
+          class="kpi-tile clickable"
+          :class="{ 'active-filter': tab === 'machines' && !status }"
+          @click="clickKpi('all')"
+        >
+          <div>
+            <div class="kpi-label">已发现机器</div>
+            <div class="kpi-value">{{ overview?.discovered ?? '—' }}</div>
+            <div class="kpi-meta">全部已注册台数</div>
+          </div>
+          <span class="kpi-icon"><UiIcon name="cpu" :size="18" /></span>
+        </button>
+
+        <button
+          type="button"
+          class="kpi-tile clickable"
+          :class="{ 'active-filter': tab === 'machines' && status === 'unloaded' }"
+          @click="clickKpi('loaded')"
+        >
+          <div>
+            <div class="kpi-label">区块已加载</div>
+            <div class="kpi-value">{{ overview?.loaded ?? '—' }}</div>
+            <div class="kpi-meta">
+              {{ overview?.discovered ? Math.round((overview.loaded / overview.discovered) * 100) + '% 在线区块' : '等待同步' }}
+            </div>
+          </div>
+          <span class="kpi-icon"><UiIcon name="layers" :size="18" /></span>
+        </button>
+
+        <button
+          type="button"
+          class="kpi-tile good clickable"
+          :class="{ 'active-filter': tab === 'machines' && status === 'running' }"
+          @click="clickKpi('running')"
+        >
+          <div>
+            <div class="kpi-label">正在运行</div>
+            <div class="kpi-value good-text">{{ overview?.running ?? '—' }}</div>
+            <div class="kpi-meta">
+              {{ overview?.loaded ? Math.round((overview.running / overview.loaded) * 100) + '% 加载利用率' : '等待同步' }}
+            </div>
+          </div>
+          <span class="kpi-icon"><UiIcon name="activity" :size="18" /></span>
+        </button>
+
+        <button
+          type="button"
+          class="kpi-tile fault clickable"
+          :class="{ 'has-faults': !!overview?.faulted, 'active-filter': tab === 'machines' && status === 'faulted' }"
+          @click="clickKpi('faulted')"
+        >
+          <div>
+            <div class="kpi-label">有故障</div>
+            <div class="kpi-value" :class="{ 'fault-text': !!overview?.faulted }">{{ overview?.faulted ?? '—' }}</div>
+            <div class="kpi-meta">{{ overview?.faulted ? '点击立即排查' : '产线运行平稳' }}</div>
+          </div>
+          <span class="kpi-icon"><UiIcon name="alert" :size="18" /></span>
+        </button>
       </section>
+
       <p v-if="error" class="warning" role="alert">{{ error }}</p>
       <p v-if="hint" class="save-hint" role="status">{{ hint }}</p>
 
-      <div v-if="tab === 'machines'" class="filter-bar">
-        <input v-model="search" type="search" aria-label="搜索机器" placeholder="机器名、拼音、别名或坐标">
-        <select v-model="dimension" aria-label="维度">
-          <option value="">所有维度</option><option v-for="dim in browserDimensions" :key="dim" :value="String(dim)">{{ dimensionName(dim) }}</option>
-        </select>
-        <select v-model="status" aria-label="状态">
-          <option value="">所有状态</option><option v-for="value in stateOptions" :key="value" :value="value">{{ stateName(value) }}</option>
-        </select>
-        <select v-model="group" aria-label="分组"><option value="">所有分组</option><option v-for="item in groups" :key="item.id" :value="String(item.id)">{{ item.name }}</option></select>
-        <select v-model="machineType" aria-label="机器类型"><option value="">机器类型</option><option v-for="type in browserTypes" :key="type" :value="type">{{ type.split('.').at(-1) }}</option></select>
-        <select v-model="energy" aria-label="供能类型"><option value="">供能类型</option><option value="eu">电力</option><option value="steam">蒸汽</option></select>
-        <select v-model="order" aria-label="排序"><option value="name">按名称</option><option value="recent">最近观测</option><option value="status">按状态</option></select>
-        <button :aria-pressed="favoritesOnly" @click="user ? favoritesOnly = !favoritesOnly : loginOpen = true">{{ favoritesOnly ? '★' : '☆' }} 收藏</button>
-        <div class="segmented" aria-label="列表布局">
-          <button :aria-pressed="density === 'grid'" @click="density = 'grid'">网格</button>
-          <button :aria-pressed="density === 'list'" @click="density = 'list'">列表</button>
-        </div>
-      </div>
-
-      <div v-if="tab === 'machines' || tab === 'history'" class="range-bar">
-        <span class="label">历史范围</span>
-        <div class="segmented">
-          <button v-for="preset in historyPresets" :key="preset.hours" :aria-pressed="appliedRange === preset.hours"
-            @click="applyRange(preset.hours)">{{ preset.label }}</button>
-          <button :aria-pressed="typeof appliedRange !== 'number'" :aria-expanded="editingRange"
-            @click="editingRange = !editingRange">自定义</button>
-        </div>
-        <template v-if="editingRange">
-          <input v-model="customFrom" type="datetime-local" aria-label="开始时间"><input v-model="customTo" type="datetime-local" aria-label="结束时间">
-          <button :disabled="!draftRange" @click="applyRange(draftRange)">应用</button>
-        </template>
-      </div>
-
-      <section v-if="tab === 'machines'" class="pane-split" :class="{ 'show-mobile-detail': mobileDetail }" :style="{ '--list-size': split + '%' }">
-        <section class="list-pane panel" aria-label="机器列表">
-          <div class="pane-heading"><h1>机器</h1><span>{{ visibleMachines.length }} 台</span></div>
-          <p v-if="!visibleMachines.length" class="empty">当前没有符合条件的机器。</p>
-          <div v-else class="machine-collection" :data-layout="density">
-            <article v-for="machine in visibleMachines" :key="machine.machineId" class="machine-row"
-              :class="{ selected: selectedId === machine.machineId }">
-              <button class="machine-open" :aria-pressed="selectedId === machine.machineId" @click="choose(machine.machineId)">
-                <span class="machine-icon" aria-hidden="true">
-                  <img v-if="resourceIcon(machine, iconPack)" :src="resourceIcon(machine, iconPack)" alt="" loading="lazy" decoding="async"><span v-else>▦</span>
-                </span>
-                <span class="row-info"><strong>{{ machineName(machine) }}</strong>
-                  <span class="machine-position">{{ dimensionName(machine.dimension) }} · <span class="number">{{ coordinates(machine) }}</span></span>
-                  <span v-if="machine.recipeSummary || machine.hasRecipe" class="recipe-summary">{{ machine.recipeSummary ?? '已捕获配方' }}</span>
-                </span>
-                <span class="row-status">
-                  <span class="state-pill" :data-state="machineState(machine)">{{ stateName(machineState(machine)) }}</span>
-                  <span v-if="lower(machine.availability) === 'loaded' && progressPercent(machine) != null" class="row-progress">
-                    <progress :value="progressPercent(machine) ?? 0" max="100" :aria-label="machineName(machine) + '加工进度'" />
-                    <span class="number">{{ progressPercent(machine) }}%</span>
-                  </span>
-                </span>
+      <!-- 机器看板 -->
+      <template v-if="tab === 'machines'">
+        <section class="toolbar-panel" aria-label="机器筛选">
+          <div class="toolbar-primary">
+            <div class="search-field">
+              <UiIcon name="search" :size="15" class="search-icon" />
+              <input
+                ref="machineSearchInput"
+                v-model="search"
+                type="search"
+                aria-label="搜索机器"
+                placeholder="搜索机器名、拼音、别名或坐标"
+              >
+              <button
+                v-if="search"
+                type="button"
+                class="search-clear"
+                aria-label="清空搜索"
+                @click="search = ''"
+              >
+                <UiIcon name="close" :size="13" />
               </button>
-              <button class="favorite quiet" :aria-label="(favorites.has(machine.machineId) ? '取消收藏 ' : '收藏 ') + machineName(machine)"
-                :aria-pressed="favorites.has(machine.machineId)" @click="favorite(machine.machineId)">{{ favorites.has(machine.machineId) ? '★' : '☆' }}</button>
-            </article>
-          </div>
-        </section>
-        <section class="detail-pane panel" aria-label="机器详情">
-          <button class="mobile-back quiet" @click="mobileDetail = false">‹ 返回机器列表</button>
-          <MachineDetail v-if="selected" :machine="selected" :history="history" :history-error="detailError" :user="user"
-            :groups="groups" :icon-pack="iconPack" :key="selected.machineId + ':' + (user?.accountId ?? '')"
-            @login="loginOpen = true" @expired="loginAfterExpiry" @account="go('settings')"
-            @save="labels => mutation('/machines/' + selectedId + '/labels', 'PATCH', labels)" />
-          <p v-else class="empty">选择一台机器查看状态和配方。</p>
-        </section>
-      </section>
+              <span v-else class="search-kbd" aria-hidden="true">/</span>
+            </div>
 
-      <section v-else-if="tab === 'faults' || tab === 'history'" class="history-view">
-        <section v-if="tab === 'history' && (dayPoints.length || ranking.length)" class="analytics panel">
-          <div class="pane-heading"><h2>运行概况</h2><span>按 UTC 日汇总 · {{ statisticsDates }}</span></div>
-          <div class="analytics-content">
-            <TrendChart v-if="dayPoints.length" :points="dayPoints" label="每日故障" daily />
-            <div v-if="ranking.length" class="rank-list">
-              <div v-for="row in ranking" :key="row.machineId">
-                <strong>{{ knownMachineName(row.machineId, row.name) }}</strong>
-                <span>{{ row.observedMs ? Math.round((row.runningMs ?? 0) * 100 / row.observedMs) + '%' : '—' }} 运行</span>
-                <span>{{ row.faultCount ?? 0 }} 次故障</span>
+            <div class="toolbar-spacer">
+              <button
+                type="button"
+                class="small"
+                :aria-pressed="favoritesOnly"
+                @click="user ? favoritesOnly = !favoritesOnly : loginOpen = true"
+              >
+                <UiIcon :name="favoritesOnly ? 'star-fill' : 'star'" :size="13" />
+                收藏
+              </button>
+
+              <button
+                type="button"
+                class="small"
+                :aria-pressed="groupByModel"
+                title="将同型号机器聚合折叠，避免同类发电机等刷屏"
+                @click="groupByModel = !groupByModel"
+              >
+                <UiIcon name="layers" :size="13" />
+                按型号聚合
+              </button>
+
+              <div class="segmented" aria-label="列表布局">
+                <button type="button" :aria-pressed="density === 'grid'" @click="density = 'grid'">
+                  <UiIcon name="grid" :size="13" />
+                  网格
+                </button>
+                <button type="button" :aria-pressed="density === 'list'" @click="density = 'list'">
+                  <UiIcon name="list" :size="13" />
+                  列表
+                </button>
               </div>
             </div>
           </div>
-        </section>
-        <div class="filter-bar">
-          <input v-model="faultText" type="search" aria-label="搜索故障" placeholder="机器名或故障原因">
-          <select v-model="faultDimension" aria-label="故障维度"><option value="">所有维度</option><option v-for="dim in browserDimensions" :key="dim" :value="String(dim)">{{ dimensionName(dim) }}</option></select>
-          <select v-model="faultGroup" aria-label="故障分组"><option value="">所有分组</option><option v-for="item in groups" :key="item.id" :value="String(item.id)">{{ item.name }}</option></select>
-          <select v-model="faultKind" aria-label="故障类型"><option value="">所有故障类型</option><option v-for="kind in faultKinds" :key="kind" :value="kind">{{ faultName({ machineId: '', kind, startedAt: 0 }) }}</option></select>
-          <select v-model="acknowledged" aria-label="确认状态"><option value="">全部确认状态</option><option value="no">未确认</option><option value="yes">已确认</option></select>
-          <select v-model="faultSilence" aria-label="静音状态"><option value="">全部静音状态</option><option value="no">未静音</option><option value="yes">已静音</option></select>
-        </div>
-        <div class="pane-split" :class="{ 'show-mobile-detail': mobileDetail }" :style="{ '--list-size': split + '%' }">
-          <section class="list-pane panel" aria-label="故障列表">
-            <div class="pane-heading"><h1>{{ tab === 'history' ? '故障历史' : '当前故障' }}</h1><span>{{ visibleFaults.length }} 条</span></div>
-            <p v-if="!visibleFaults.length" class="empty">此处没有符合条件的故障记录。</p>
-            <button v-for="fault in visibleFaults" :key="faultId(fault)" class="fault-row" :aria-pressed="selectedFaultId === faultId(fault)"
-              @click="chooseFault(faultId(fault))">
-              <span class="fault-symbol" aria-hidden="true">!</span>
-              <span><strong>{{ faultName(fault) }}</strong><small>{{ knownMachineName(fault.machineId, fault.machineName ?? fault.name) }}</small></span>
-              <time>{{ fault.baseline ? '首次观测 ' : '' }}{{ shortTime(fault.startedAt) }}</time>
+
+          <div class="toolbar-facets">
+            <select v-model="dimension" aria-label="维度">
+              <option value="">所有维度</option>
+              <option v-for="dim in browserDimensions" :key="dim" :value="String(dim)">{{ dimensionName(dim) }}</option>
+            </select>
+            <select v-model="status" aria-label="状态">
+              <option value="">所有状态</option>
+              <option v-for="value in stateOptions" :key="value" :value="value">{{ stateName(value) }}</option>
+            </select>
+            <select v-model="group" aria-label="分组">
+              <option value="">所有分组</option>
+              <option v-for="item in groups" :key="item.id" :value="String(item.id)">{{ item.name }}</option>
+            </select>
+            <select v-model="machineType" aria-label="机器类型">
+              <option value="">机器类型</option>
+              <option v-for="type in browserTypes" :key="type" :value="type">{{ type.split('.').at(-1) }}</option>
+            </select>
+            <select v-model="energy" aria-label="供能类型">
+              <option value="">供能类型</option>
+              <option value="eu">电力</option>
+              <option value="steam">蒸汽</option>
+            </select>
+            <select v-model="order" aria-label="排序">
+              <option value="name">按名称</option>
+              <option value="recent">最近观测</option>
+              <option value="status">按状态</option>
+            </select>
+            <button v-if="activeMachineFilters" type="button" class="small quiet" @click="resetMachineFilters">
+              <UiIcon name="close" :size="12" />
+              清除筛选 ({{ activeMachineFilters }})
             </button>
-            <p v-if="hasLocalFaultFilter && activeFaultCursor" class="empty">筛选仅匹配已载入记录。</p>
-            <button v-if="activeFaultCursor && faultList.length < 2500" class="load-more" @click="listFaults(tab === 'history', true)">加载更多</button>
-            <p v-else-if="activeFaultCursor" class="empty">已显示最近 2500 条，{{ tab === 'history' ? '请缩小查询时间范围。' : '可按分组缩小查询范围。' }}</p>
-          </section>
-          <section class="detail-pane panel" aria-label="故障详情">
-            <button class="mobile-back quiet" @click="mobileDetail = false">‹ 返回故障列表</button>
-            <article v-if="selectedFault" class="detail-content">
-              <div class="detail-heading"><span class="fault-symbol" aria-hidden="true">!</span><h2>{{ faultName(selectedFault) }}</h2></div>
-              <dl class="fault-attributes">
-                <div><dt>机器</dt><dd>{{ knownMachineName(selectedFault.machineId, selectedFault.machineName ?? selectedFault.name) }}</dd></div>
-                <div v-if="selectedFault.dimension != null"><dt>坐标</dt><dd>{{ dimensionName(selectedFault.dimension) }} · {{ selectedFault.x }}, {{ selectedFault.y }}, {{ selectedFault.z }}</dd></div>
-                <div><dt>发生时间</dt><dd>{{ selectedFault.baseline ? '首次观测前已发生，具体时间未知' : shortTime(selectedFault.startedAt) }}</dd></div>
-                <div v-if="selectedFault.baseline"><dt>首次观测</dt><dd>{{ shortTime(selectedFault.startedAt) }}</dd></div>
-                <div><dt>{{ selectedFault.baseline || !selectedFault.endedAt && lower(selectedFault.availability) !== 'loaded' ? '自首次观测经过' : '持续' }}</dt><dd>{{ duration((selectedFault.endedAt ?? now) - selectedFault.startedAt) }}</dd></div>
-                <div><dt>状态</dt><dd>{{ selectedFault.endedAt ? (lower(selectedFault.endChange) === 'removed' ? '机器已移除' : '已恢复') : lower(selectedFault.availability) === 'unloaded' ? '等待重新观测' : '未恢复' }}</dd></div>
-                <div><dt>原始原因</dt><dd><code>{{ selectedFault.gtReason ?? '—' }}</code></dd></div>
-                <div><dt>确认</dt><dd>{{ shortTime(selectedFault.acknowledgedAt) }}</dd></div>
-                <div v-if="user?.role === 'admin' && faultDetail && !selectedFault.deliveries?.length"><dt>通知</dt><dd>{{ selectedFault.notification ?? '暂无投递记录' }}</dd></div>
-              </dl>
-              <div v-if="faultDetailError" class="warning" role="alert">
-                <p>故障详情读取失败：{{ faultDetailError }}。<template v-if="user?.role === 'admin'">QQ 投递结果暂不可用。</template></p>
-                <button class="small quiet" :disabled="faultDetailLoading" @click="loadFault(selectedFaultId)">重试故障详情</button>
+          </div>
+        </section>
+
+        <section class="pane-split" :class="{ 'show-mobile-detail': mobileDetail }" :style="{ '--list-size': split + '%' }">
+          <section class="list-pane panel" aria-label="机器列表">
+            <div class="pane-heading">
+              <div class="pane-heading-title">
+                <h1>机器</h1>
+                <span class="count-chip">{{ visibleMachines.length }} 台</span>
               </div>
-              <p v-else-if="faultDetailLoading && !faultDetail" class="muted" role="status">正在读取故障详情…</p>
-              <section v-if="user?.role === 'admin' && faultDetail && selectedFault.deliveries?.length" class="detail-section">
-                <h3>QQ 投递记录</h3>
-                <ul class="history-list">
-                  <li v-for="delivery in selectedFault.deliveries" :key="delivery.id">
-                    <span>{{ delivery.target }} · {{ lower(delivery.kind) === 'recovery' ? '恢复' : '故障' }}</span>
-                    <span :title="delivery.platformCode ?? ''">{{ deliveryName(delivery.status) }}</span>
-                    <time v-if="delivery.attemptedAt != null">{{ shortTime(delivery.attemptedAt) }}</time>
-                  </li>
-                </ul>
-              </section>
-              <div class="action-row">
-                <button v-if="machineMap.has(selectedFault.machineId)" @click="go('machines'); choose(selectedFault.machineId)">查看机器</button>
-                <button v-if="!selectedFault.acknowledgedAt" class="primary"
-                  @click="mutation('/faults/' + faultId(selectedFault) + '/ack', 'POST')">确认故障</button>
-                <button v-if="!selectedFault.endedAt && !selectedFault.silenced"
-                  @click="mutation('/silences', 'POST', { machineId: selectedFault.machineId, kind: selectedFault.faultKind ?? selectedFault.kind, until: Date.now() + 1800000 })">静音 30 分钟</button>
+              <span v-if="groupByModel && groupedMachines.length" class="subtle" style="font-size: 12px">
+                {{ groupedMachines.length }} 种型号
+              </span>
+            </div>
+
+            <div v-if="!visibleMachines.length" class="empty">
+              <UiIcon name="cpu" :size="26" />
+              <p>当前没有符合条件的机器。</p>
+              <button v-if="activeMachineFilters" type="button" class="small subtle-btn" @click="resetMachineFilters">重置筛选条件</button>
+            </div>
+
+            <!-- 按型号聚合模式：多台同类折叠成型号组卡，单台直接展示避免双重嵌套 -->
+            <div v-else-if="groupByModel" class="model-groups">
+              <template v-for="bucket in groupedMachines" :key="bucket.key">
+                <section v-if="bucket.items.length > 1" class="model-group-card">
+                  <button
+                    type="button"
+                    class="model-group-header"
+                    :aria-expanded="expandedModels.has(bucket.key)"
+                    @click="toggleModelGroup(bucket.key)"
+                  >
+                    <span class="model-group-left">
+                      <AssetIcon :src="bucket.icon" size="md" fallback="machine" />
+                      <span class="model-group-title">
+                        <strong>{{ bucket.label }}</strong>
+                        <span class="model-group-stats">
+                          <span class="count-chip">{{ bucket.items.length }} 台</span>
+                          <span v-if="bucket.running" class="tag-chip good">{{ bucket.running }} 运行</span>
+                          <span v-if="bucket.faulted" class="tag-chip fault">{{ bucket.faulted }} 故障</span>
+                          <span v-if="bucket.idle" class="tag-chip">{{ bucket.idle }} 待机</span>
+                        </span>
+                      </span>
+                    </span>
+                    <UiIcon
+                      :name="expandedModels.has(bucket.key) ? 'chevron-down' : 'chevron-right'"
+                      :size="16"
+                    />
+                  </button>
+                  <div v-if="expandedModels.has(bucket.key)" class="model-group-body">
+                    <div class="machine-collection" :data-layout="density">
+                      <MachineCard
+                        v-for="machine in bucket.items"
+                        :key="machine.machineId"
+                        :machine="machine"
+                        :selected="selectedId === machine.machineId"
+                        :favorite="favorites.has(machine.machineId)"
+                        :layout="density"
+                        :icon-pack="iconPack"
+                        :group-name="machine.groupId ? groupMap.get(String(machine.groupId)) : undefined"
+                        @select="choose"
+                        @toggle-favorite="favorite"
+                      />
+                    </div>
+                  </div>
+                </section>
+              </template>
+              <div
+                v-if="groupedMachines.some(b => b.items.length === 1)"
+                class="machine-collection"
+                style="padding: 0"
+                :data-layout="density"
+              >
+                <MachineCard
+                  v-for="bucket in groupedMachines.filter(b => b.items.length === 1)"
+                  :key="bucket.items[0].machineId"
+                  :machine="bucket.items[0]"
+                  :selected="selectedId === bucket.items[0].machineId"
+                  :favorite="favorites.has(bucket.items[0].machineId)"
+                  :layout="density"
+                  :icon-pack="iconPack"
+                  :group-name="bucket.items[0].groupId ? groupMap.get(String(bucket.items[0].groupId)) : undefined"
+                  @select="choose"
+                  @toggle-favorite="favorite"
+                />
               </div>
-            </article>
-            <p v-else class="empty">选择一条记录查看故障详情。</p>
+            </div>
+
+            <!-- 常规网格 / 列表模式 -->
+            <div v-else class="machine-collection" :data-layout="density">
+              <MachineCard
+                v-for="machine in visibleMachines"
+                :key="machine.machineId"
+                :machine="machine"
+                :selected="selectedId === machine.machineId"
+                :favorite="favorites.has(machine.machineId)"
+                :layout="density"
+                :icon-pack="iconPack"
+                :group-name="machine.groupId ? groupMap.get(String(machine.groupId)) : undefined"
+                @select="choose"
+                @toggle-favorite="favorite"
+              />
+            </div>
           </section>
+
+          <div
+            class="split-handle"
+            :class="{ dragging: draggingSplit }"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整列表与详情宽度"
+            @pointerdown="startSplitResize"
+          />
+
+          <section class="detail-pane panel" aria-label="机器详情">
+            <button type="button" class="mobile-back quiet small" @click="mobileDetail = false">‹ 返回机器列表</button>
+            <MachineDetail
+              v-if="selected"
+              :key="selected.machineId + ':' + (user?.accountId ?? '')"
+              :machine="selected"
+              :history="history"
+              :history-error="detailError"
+              :user="user"
+              :groups="groups"
+              :icon-pack="iconPack"
+              :applied-range="appliedRange"
+              :editing-range="editingRange"
+              :custom-from="customFrom"
+              :custom-to="customTo"
+              :draft-range="draftRange"
+              @login="loginOpen = true"
+              @expired="loginAfterExpiry"
+              @account="go('settings')"
+              @save="labels => mutation('/machines/' + selectedId + '/labels', 'PATCH', labels)"
+              @apply-range="applyRange"
+              @update:editing-range="editingRange = $event"
+              @update:custom-from="customFrom = $event"
+              @update:custom-to="customTo = $event"
+            />
+            <div v-else class="empty">
+              <UiIcon name="cpu" :size="30" />
+              <p>选择一台机器查看状态和配方。</p>
+              <span class="empty-sub">点击左侧任意机器卡片即可查看实时耗能、输入输出配方、运行率曲线以及一键传送。</span>
+            </div>
+          </section>
+        </section>
+      </template>
+
+      <!-- 故障 & 历史与统计 -->
+      <section v-else-if="tab === 'faults' || tab === 'history'" class="history-view">
+        <div v-if="tab === 'history'" class="toolbar-panel">
+          <TimeRangeBar
+            :applied-range="appliedRange"
+            :editing-range="editingRange"
+            :custom-from="customFrom"
+            :custom-to="customTo"
+            :draft-range="draftRange"
+            @apply="applyRange"
+            @update:editing-range="editingRange = $event"
+            @update:custom-from="customFrom = $event"
+            @update:custom-to="customTo = $event"
+          />
         </div>
+
+        <section v-if="tab === 'history' && (dayPoints.length || ranking.length)" class="panel">
+          <div class="pane-heading">
+            <div class="pane-heading-title">
+              <h2>运行概况</h2>
+            </div>
+            <span class="count-chip">按 UTC 日汇总 · {{ statisticsDates }}</span>
+          </div>
+          <div class="analytics-grid">
+            <TrendChart v-if="dayPoints.length" :points="dayPoints" label="每日故障" daily />
+            <div v-if="ranking.length" class="rank-list">
+              <button
+                v-for="row in ranking"
+                :key="row.machineId"
+                type="button"
+                class="rank-item"
+                :disabled="!machineMap.has(row.machineId)"
+                @click="go('machines'); choose(row.machineId)"
+              >
+                <span class="rank-item-top">
+                  <strong>{{ knownMachineName(row.machineId, row.name) }}</strong>
+                  <span class="rank-item-meta">
+                    <span class="number">{{ row.observedMs ? Math.round((row.runningMs ?? 0) * 100 / row.observedMs) + '%' : '—' }} 运行</span>
+                    <span class="tag-chip" :class="(row.faultCount ?? 0) > 0 ? 'fault' : ''">{{ row.faultCount ?? 0 }} 次故障</span>
+                  </span>
+                </span>
+                <span v-if="row.observedMs" class="progress-track" data-state="running">
+                  <span class="progress-fill" :style="{ width: Math.min(100, Math.round((row.runningMs ?? 0) * 100 / row.observedMs)) + '%' }" />
+                </span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section class="toolbar-panel" aria-label="故障筛选">
+          <div class="toolbar-primary">
+            <div class="search-field">
+              <UiIcon name="search" :size="15" class="search-icon" />
+              <input
+                ref="faultSearchInput"
+                v-model="faultText"
+                type="search"
+                aria-label="搜索故障"
+                placeholder="机器名或故障原因"
+              >
+              <button v-if="faultText" type="button" class="search-clear" aria-label="清空故障搜索" @click="faultText = ''">
+                <UiIcon name="close" :size="13" />
+              </button>
+              <span v-else class="search-kbd" aria-hidden="true">/</span>
+            </div>
+            <div class="toolbar-facets" style="border-top: 0; padding-top: 0">
+              <select v-model="faultDimension" aria-label="故障维度">
+                <option value="">所有维度</option>
+                <option v-for="dim in browserDimensions" :key="dim" :value="String(dim)">{{ dimensionName(dim) }}</option>
+              </select>
+              <select v-model="faultGroup" aria-label="故障分组">
+                <option value="">所有分组</option>
+                <option v-for="item in groups" :key="item.id" :value="String(item.id)">{{ item.name }}</option>
+              </select>
+              <select v-model="faultKind" aria-label="故障类型">
+                <option value="">所有故障类型</option>
+                <option v-for="kind in faultKinds" :key="kind" :value="kind">{{ faultName({ machineId: '', kind, startedAt: 0 }) }}</option>
+              </select>
+              <select v-model="acknowledged" aria-label="确认状态">
+                <option value="">全部确认状态</option>
+                <option value="no">未确认</option>
+                <option value="yes">已确认</option>
+              </select>
+              <select v-model="faultSilence" aria-label="静音状态">
+                <option value="">全部静音状态</option>
+                <option value="no">未静音</option>
+                <option value="yes">已静音</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <FaultWorkspace
+          :title="tab === 'history' ? '故障历史' : '当前故障'"
+          :faults="visibleFaults"
+          :selected-fault-id="selectedFaultId"
+          :selected-fault="selectedFault"
+          :fault-detail="faultDetail"
+          :fault-detail-error="faultDetailError"
+          :fault-detail-loading="faultDetailLoading"
+          :has-local-filter="hasLocalFaultFilter"
+          :active-cursor="activeFaultCursor"
+          :total-loaded="faultList.length"
+          :is-history="tab === 'history'"
+          :mobile-detail="mobileDetail"
+          :split="split"
+          :now="now"
+          :user="user"
+          :has-machine="id => machineMap.has(id)"
+          :machine-label="knownMachineName"
+          @choose="chooseFault"
+          @load-more="listFaults(tab === 'history', true)"
+          @close-mobile="mobileDetail = false"
+          @retry-detail="loadFault"
+          @open-machine="id => { go('machines'); choose(id) }"
+          @ack="id => mutation('/faults/' + id + '/ack', 'POST')"
+          @silence="fault => mutation('/silences', 'POST', { machineId: fault.machineId, kind: fault.faultKind ?? fault.kind, until: Date.now() + 1800000 })"
+          @start-resize="startSplitResize"
+        />
       </section>
 
-      <SilencePage v-else-if="tab === 'silences'" :silences="silences" :machines="machines" :signed-in="!!user" :now="now" :pending="silencePending"
-        @create="data => changeSilence('/silences', 'POST', data)" @remove="id => changeSilence('/silences/' + id, 'DELETE')"
-        @login="loginOpen = true" />
-      <AuditPage ref="audit" v-else-if="tab === 'audit' && user" :key="user.csrfToken + ':' + user.role" :admin="user.role === 'admin'"
-        @expired="signedOut" />
-      <SettingsPage v-else :key="(user?.csrfToken ?? 'guest') + ':' + (user?.role ?? '')"
-        :user="user" :theme="theme" :palette="palette" :split="split" :groups="groups" :icon-pack="iconPack"
-        @theme="applyTheme" @split="split = $event" @icon-pack="iconPack = $event"
-        @login="loginOpen = true" @logout="logout" @expired="signedOut" @refresh="refresh" />
+      <SilencePage
+        v-else-if="tab === 'silences'"
+        :silences="silences"
+        :machines="machines"
+        :signed-in="!!user"
+        :now="now"
+        :pending="silencePending"
+        @create="data => changeSilence('/silences', 'POST', data)"
+        @remove="id => changeSilence('/silences/' + id, 'DELETE')"
+        @login="loginOpen = true"
+      />
+      <AuditPage
+        v-else-if="tab === 'audit' && user"
+        ref="audit"
+        :key="user.csrfToken + ':' + user.role"
+        :admin="user.role === 'admin'"
+        @expired="signedOut"
+      />
+      <SettingsPage
+        v-else
+        :key="(user?.csrfToken ?? 'guest') + ':' + (user?.role ?? '')"
+        :user="user"
+        :theme="theme"
+        :palette="palette"
+        :split="split"
+        :groups="groups"
+        :icon-pack="iconPack"
+        @theme="applyTheme"
+        @split="split = $event"
+        @icon-pack="iconPack = $event"
+        @login="loginOpen = true"
+        @logout="logout"
+        @expired="signedOut"
+        @refresh="refresh"
+      />
     </main>
   </div>
 </template>
