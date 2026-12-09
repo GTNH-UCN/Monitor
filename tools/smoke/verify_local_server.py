@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 from contextlib import ExitStack, contextmanager
 import errno
 import fcntl
@@ -44,6 +43,7 @@ STEAM_MACERATOR = 31041
 FIXTURE_JAR = "gtmon-smoke-fixtures.jar"
 MULTIBLOCK_COORDINATES = (8, 64, 0)
 INDUSTRIAL_MACERATOR = 15539
+WEB_USERNAME = "SmokeViewer"
 
 
 def check(condition: bool, message: str) -> None:
@@ -216,42 +216,102 @@ class LocalServer:
         )
 
 
-def response(port: int, method: str, path: str, headers: dict[str, str] | None = None):
+def response(port: int, method: str, path: str, headers: dict[str, str] | None = None, json_body: dict | None = None):
     client = http.client.HTTPConnection(HOST, port, timeout=5)
     try:
-        client.request(method, path, headers=headers or {})
+        request_headers = dict(headers or {})
+        payload = None
+        if json_body is not None:
+            request_headers["Content-Type"] = "application/json"
+            payload = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+        client.request(method, path, body=payload, headers=request_headers)
         reply = client.getresponse()
         return reply.status, reply.getheaders(), reply.read(1024 * 1024)
     finally:
         client.close()
 
 
-def verify_http(port: int) -> None:
+def verify_http(port: int) -> dict[str, str]:
     status, _, body = response(port, "GET", "/healthz")
     check(status == 200 and json.loads(body) == {"status": "ok"}, "HTTP 存活检查失败")
     status, _, body = response(port, "GET", "/")
     check(status == 200 and b"<html" in body.lower(), "JAR 未提供内嵌网页")
-    status, _, _ = response(port, "GET", "/api/v1/machines")
-    check(status == 401, "未授权页面能够查询机器")
+    for path in ("overview", "machines", "groups", "silences", "faults", "faults?state=history", "statistics"):
+        status, _, _ = response(port, "GET", "/api/v1/" + path)
+        check(status == 200, f"访客查询 {path} 失败，HTTP {status}")
+    for path in ("auth/me", "me/favorites", "audit", "admin/audit"):
+        status, _, _ = response(port, "GET", "/api/v1/" + path)
+        check(status == 401, f"访客能够读取需登录的接口 {path}，HTTP {status}")
+
+    credentials = {"username": WEB_USERNAME, "password": secrets.token_urlsafe(18)}
     status, _, _ = response(
-        port, "POST", "/api/v1/auth/challenges", {"Origin": "https://invalid.local.test"}
+        port, "POST", "/api/v1/auth/register", {"Origin": "https://invalid.local.test"}, credentials
     )
-    check(status == 403, "网页登录挑战未拒绝外部 Origin")
+    check(status == 403, "网页注册未拒绝外部 Origin")
     origin = {"Origin": f"http://{HOST}:{port}"}
-    status, headers, body = response(port, "POST", "/api/v1/auth/challenges", origin)
-    cookies = [value for key, value in headers if key.lower() == "set-cookie"]
-    challenge = next((value for value in cookies if value.startswith("gtmon_challenge=")), None)
-    check(status == 201 and json.loads(body).get("code") and challenge, "网页登录挑战不可用")
-    status, _, _ = response(port, "POST", "/api/v1/auth/challenges/complete", origin)
-    check(status == 410, "没有挑战 Cookie 的浏览器可以认领挑战")
-    status, _, body = response(
-        port,
-        "POST",
-        "/api/v1/auth/challenges/complete",
-        {**origin, "Cookie": challenge.partition(";")[0]},
-    )
-    check(status == 200 and json.loads(body).get("status") == "pending", "未获正版游戏确认的挑战未保持待定")
-    print("内嵌网页、HTTP 401/403、登录挑战及浏览器绑定：通过", flush=True)
+    registered = website_session(port, "register", origin, credentials)
+    profile = viewer_profile(port, registered)
+    status, _, _ = response(port, "GET", "/api/v1/admin/audit", registered)
+    check(status == 403, "普通网站账号能够读取管理日志")
+    status, _, _ = response(port, "POST", "/api/v1/auth/logout", {**origin, **registered})
+    check(status == 403, "注销接口未校验 CSRF 凭据")
+    status, _, _ = response(port, "POST", "/api/v1/auth/logout",
+                            {**origin, **registered, "X-CSRF-Token": profile["csrfToken"]})
+    check(status == 204, "注销网站会话失败")
+    status, _, _ = response(port, "GET", "/api/v1/auth/me", registered)
+    check(status == 401, "退出后原会话仍可使用")
+
+    viewer = website_session(port, "login", origin, credentials)
+    login_profile = viewer_profile(port, viewer)
+    check(login_profile["accountId"] == profile["accountId"], "再次登录未识别原网站账号")
+    status, _, body = response(port, "POST", "/api/v1/me/minecraft/challenges",
+                               {**origin, **viewer, "X-CSRF-Token": login_profile["csrfToken"]})
+    check(status == 201 and json.loads(body).get("code"), "创建游戏身份绑定码失败")
+    status, _, body = response(port, "POST", "/api/v1/me/minecraft/challenges/complete",
+                               {**origin, **viewer, "X-CSRF-Token": login_profile["csrfToken"]})
+    check(status == 200 and json.loads(body).get("status") == "pending", "未获正版游戏确认的绑定未保持待定")
+    print("内嵌网页、访客查询、网站注册与登录、会话授权和游戏绑定待确认：通过", flush=True)
+    return viewer
+
+
+def website_session(port: int, action: str, origin: dict[str, str], credentials: dict[str, str]) -> dict[str, str]:
+    status, headers, _ = response(port, "POST", "/api/v1/auth/" + action, origin, credentials)
+    cookie = next((value for key, value in headers
+                   if key.lower() == "set-cookie" and value.startswith("gtmon_session=")), None)
+    check(status == 204 and cookie is not None, f"网站 {action} 未建立会话，HTTP {status}")
+    return {"Cookie": cookie.partition(";")[0]}
+
+
+def viewer_profile(port: int, viewer: dict[str, str]) -> dict:
+    status, _, body = response(port, "GET", "/api/v1/auth/me", viewer)
+    check(status == 200, f"未读到网站会话，HTTP {status}")
+    profile = json.loads(body)
+    check(profile.get("accountId") and profile.get("username") == WEB_USERNAME and profile.get("role") == "viewer"
+          and profile.get("csrfToken") and not profile.get("playerId"), "网站会话身份或角色异常")
+    return profile
+
+
+def verify_guest_fault(port: int, machine_id: str, incident_id: int, state: str) -> None:
+    status, _, body = response(port, "GET", f"/api/v1/faults?state={state}&machineId={machine_id}")
+    check(status == 200 and any(row.get("id") == incident_id for row in json.loads(body)["items"]),
+          f"访客看不到 {state} 列表中的真实电力故障，HTTP {status}")
+    status, _, body = response(port, "GET", f"/api/v1/faults/{incident_id}")
+    detail = json.loads(body)
+    check(status == 200 and detail.get("id") == incident_id and detail.get("kind") == "ELECTRIC_POWER_LOSS"
+          and "deliveries" not in detail, f"访客故障详情或投递隐私异常，HTTP {status}")
+
+
+def verify_shared_acknowledgement(port: int, viewer: dict[str, str], incident_id: int) -> None:
+    origin = {"Origin": f"http://{HOST}:{port}"}
+    path = f"/api/v1/faults/{incident_id}/ack"
+    status, _, _ = response(port, "POST", path, origin)
+    check(status == 401, "没有网站会话也能确认故障")
+    profile = viewer_profile(port, viewer)
+    status, _, body = response(port, "POST", path, {**origin, **viewer, "X-CSRF-Token": profile["csrfToken"]})
+    check(status == 200 and json.loads(body).get("changed"), f"普通网站账号无法确认真实故障，HTTP {status}")
+    status, _, body = response(port, "GET", "/api/v1/audit?scope=shared", viewer)
+    check(status == 200 and any(row.get("action") == "acknowledge_fault" and row.get("actorName") == WEB_USERNAME
+                               for row in json.loads(body)["items"]), "真实故障确认未出现在共享操作日志")
 
 
 def sql_rows(database: Path, statement: str, parameters: tuple = ()) -> list[sqlite3.Row]:
@@ -380,19 +440,7 @@ def verify_steam_incident(server: LocalServer, database: Path, coordinates: tupl
     )
 
 
-def fixture_viewer(data: Path) -> dict[str, str]:
-    """为隔离实例预置只读会话，取得真实监控详情接口上的暂存产物。"""
-    data.mkdir(mode=0o700)
-    token = secrets.token_urlsafe(32)
-    digest = base64.urlsafe_b64encode(hashlib.sha256(token.encode("ascii")).digest()).decode("ascii").rstrip("=")
-    now = time.time_ns() // 1_000_000
-    session = {"id": str(uuid.uuid4()), "playerId": str(uuid.uuid4()), "playerName": "ParallelFixture",
-               "createdAt": now, "expiresAt": now + 3_600_000}
-    (data / "auth.json").write_text(json.dumps({"admins": [], "sessions": {digest: session}}), encoding="utf-8")
-    return {"Cookie": f"gtmon_session={token}"}
-
-
-def verify_multiblock(server: LocalServer, database: Path, web_port: int, viewer: dict[str, str]) -> str:
+def verify_multiblock(server: LocalServer, database: Path, web_port: int) -> str:
     x, y, z = MULTIBLOCK_COORDINATES
     owner = uuid.UUID(
         bytes=hashlib.md5(f"OfflinePlayer:{USERNAME}".encode("utf-8"), usedforsecurity=False).digest(), version=3,
@@ -417,8 +465,8 @@ def verify_multiblock(server: LocalServer, database: Path, web_port: int, viewer
         if not rows:
             return None
         snapshot = json.loads(rows[0]["snapshot_json"])
-        status, _, body = response(web_port, "GET", f"/api/v1/machines/{rows[0]['machine_id']}", viewer)
-        check(status == 200, f"隔离测试会话查询机器详情失败，HTTP {status}")
+        status, _, body = response(web_port, "GET", f"/api/v1/machines/{rows[0]['machine_id']}")
+        check(status == 200, f"访客查询工业研磨机详情失败，HTTP {status}")
         detail = json.loads(body)
         if not detail.get("pendingOutputs") or snapshot["progress"] <= 0:
             return None
@@ -511,13 +559,12 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             "storage": {"dataDirectory": str(database.parent)},
             "qq": {"enabled": False},
         }, indent=2) + "\n", encoding="utf-8")
-        viewer = fixture_viewer(database.parent) if "multiblock" in scenarios else None
         multiblock_id = None
         shutil.copyfile(jar, jar_destination)
         print(f"隔离实例和日志：{output}", flush=True)
         with LocalServer(java, fixture, output / "start.log", heap, scenarios=scenarios) as first:
             first.ready(timeout)
-            verify_http(web_port)
+            viewer = verify_http(web_port)
             # 先把生成式状态设置到已加载的主世界出生点，再在该出生点完成 FML 握手。
             first.command("setworldspawn 0 64 0")
             count = probe_without_monitor(game_port)
@@ -546,7 +593,12 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                 "电力故障没有成为唯一的实时未恢复事件",
             )
             incident_id = original_faults[0]["id"]
-            print("LV 研磨机被发现，真实 drainEnergyForProcess 失败已写入 SQLite", flush=True)
+            status, _, body = response(web_port, "GET", f"/api/v1/machines/{machine_id}")
+            check(status == 200 and json.loads(body).get("machineId") == machine_id,
+                  f"访客查询真实机器详情失败，HTTP {status}")
+            verify_guest_fault(web_port, machine_id, incident_id, "current")
+            verify_shared_acknowledgement(web_port, viewer, incident_id)
+            print("访客可读真实电力故障，普通网站账号确认后写入共享日志", flush=True)
             recipe_position = " ".join(map(str, RECIPE_COORDINATES))
             first.command(
                 f"setblock {recipe_position} gregtech:gt.blockmachines 0 replace "
@@ -563,14 +615,19 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                 and recipe["durationTicks"] > 0,
                 f"GT 提交的末地石配方不完整或材料不匹配：{recipe}",
             )
-            print("已供电 LV 研磨机实际启动末地石加工，历史保存准确输入与粉末产物", flush=True)
+            status, _, body = response(web_port, "GET", f"/api/v1/machines/{committed['machine_id']}/history")
+            check(status == 200 and any(event.get("activity") == "RUNNING" and event.get("recipe")
+                                       for event in json.loads(body)["events"]),
+                  f"访客查询真实配方历史失败，HTTP {status}")
+            print("已供电 LV 研磨机实际启动末地石加工，访客可查看配方历史", flush=True)
             if "steam" in scenarios:
                 verify_steam(first, database)
-            if viewer is not None:
-                multiblock_id = verify_multiblock(first, database, web_port, viewer)
+            if "multiblock" in scenarios:
+                multiblock_id = verify_multiblock(first, database, web_port)
 
         with LocalServer(java, fixture, output / "restart.log", heap) as second:
             second.ready(timeout)
+            viewer_profile(web_port, viewer)
             loaded = second.wait_for("重启后重新发现测试机器", lambda: live_machine(database), seconds=90)
             check(
                 loaded["machine_id"] == machine_id and loaded["world_id"] == world_id
@@ -596,6 +653,7 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                                  (incident_id,)),
                 seconds=35,
             )
+            verify_guest_fault(web_port, machine_id, incident_id, "history")
             second.command(
                 f"setblock {fixture_position} gregtech:gt.blockmachines 0 replace {{mID:{MACERATOR_LV}s,mWorks:0b}}"
             )
@@ -640,7 +698,7 @@ def main() -> None:
         parser.error("--runtime-only 不能与 --steam 或 --multiblock 同时使用")
     run(FIXTURE.resolve(), args.java.resolve(), args.jar.resolve(), args.heap, args.startup_timeout, args.runtime_only,
         args.javac.resolve(), scenarios)
-    print("隔离实例原配置与 MOD JAR 已恢复。网页完整登录仍需真实正版玩家确认。", flush=True)
+    print("隔离实例原配置与 MOD JAR 已恢复。绑定游戏身份需由真实正版玩家验收。", flush=True)
 
 
 if __name__ == "__main__":

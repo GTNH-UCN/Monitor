@@ -4,11 +4,14 @@ import { ApiError, items, message, request, type Fault, type Group, type History
   type Overview, type Page, type User } from './api'
 import { coordinates, deliveryName, dimensionName, duration, faultId, faultName, lightSurface, lower, machineName, machineState,
   matchesMachine, progressPercent, resourceIcon, shortTime, stateName, validTheme, type ThemeColors } from './display'
+import AuthDialog from './AuthDialog.vue'
+import AuditPage from './AuditPage.vue'
 import MachineDetail from './MachineDetail.vue'
+import SilencePage, { type Silence } from './SilencePage.vue'
 import SettingsPage from './SettingsPage.vue'
 
 const TrendChart = defineAsyncComponent(() => import('./TrendChart.vue'))
-type Tab = 'machines' | 'faults' | 'history' | 'settings'
+type Tab = 'machines' | 'faults' | 'history' | 'silences' | 'settings' | 'audit'
 type Theme = 'dark' | 'light' | 'custom'
 type TimeRange = [from: number, to: number]
 type Rank = { machineId: string; name?: string; observedMs?: number; runningMs?: number; faultCount?: number }
@@ -18,8 +21,12 @@ const historyPresets = [
   { label: '7 天', hours: 168 }, { label: '30 天', hours: 720 },
 ]
 const utcDayMs = 86400000
-const titles: Record<Tab, string> = { machines: '机器', faults: '当前故障', history: '历史与统计', settings: '设置' }
-const tabs: Tab[] = ['machines', 'faults', 'history', 'settings']
+const titles: Record<Tab, string> = {
+  machines: '机器', faults: '当前故障', history: '历史与统计', silences: '静音规则', settings: '设置', audit: '操作日志',
+}
+const tabs = computed<Tab[]>(() => user.value
+  ? ['machines', 'faults', 'history', 'silences', 'audit', 'settings']
+  : ['machines', 'faults', 'history', 'silences', 'settings'])
 const stateOptions = ['running', 'idle', 'faulted', 'blocked', 'unloaded', 'removed', 'unknown']
 const defaultPalette: ThemeColors = { background: '#18212b', panel: '#202c38', text: '#e6edf3', accent: '#d8aa62' }
 function saved(key: string) {
@@ -58,10 +65,12 @@ function applyTheme(value: Theme, custom?: ThemeColors) {
 }
 
 const user = ref<User | null>(null)
-const loading = ref(true)
-const busy = ref(false)
-const challenge = ref<{code: string; expiresAt: number} | null>(null)
-const loginError = ref('')
+const loginOpen = ref(false)
+const silences = ref<Silence[]>([])
+const silencePending = ref(false)
+const audit = ref<InstanceType<typeof AuditPage>>()
+let sessionChecked = false
+let lastMonitorTab: Tab = 'machines'
 const error = ref('')
 const detailError = ref('')
 const hint = ref('')
@@ -115,7 +124,6 @@ watch(faultGroup, () => {
 })
 const now = ref(Date.now())
 let pollTimer: ReturnType<typeof setTimeout> | undefined
-let challengeTimer: ReturnType<typeof setTimeout> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
 let refreshEpoch = 0
 let detailEpoch = 0
@@ -151,7 +159,7 @@ const visibleMachines = computed(() => {
   const rows = machines.value.filter(machine => matchesMachine(machine, search.value)
     && (!status.value || machineState(machine) === status.value)
     && (!dimension.value || String(machine.dimension) === dimension.value)
-    && (!group.value || machine.groupId === group.value)
+    && (!group.value || String(machine.groupId) === group.value)
     && (!machineType.value || machine.machineClass === machineType.value)
     && (!energy.value || lower(machine.energyKind) === energy.value)
     && (!favoritesOnly.value || favorites.value.has(machine.machineId)))
@@ -181,7 +189,6 @@ const statisticsDates = computed(() => {
   const last = new Date(statistics.value.to - 1).toISOString().slice(0, 10)
   return first === last ? first : first + ' 至 ' + last
 })
-const remaining = computed(() => challenge.value ? Math.max(0, Math.ceil((challenge.value.expiresAt - now.value) / 1000)) : 0)
 const draftRange = computed<TimeRange | null>(() => {
   const from = Date.parse(customFrom.value)
   const to = Date.parse(customTo.value)
@@ -203,47 +210,6 @@ function applyRange(next: number | TimeRange | null) {
   history.value = null
   statistics.value = null
   void refresh()
-}
-
-async function loadSession() {
-  try {
-    user.value = await request<User>('/auth/me')
-    loginError.value = ''
-    return true
-  } catch (ex) {
-    if (unauthorized(ex)) clearSessionView()
-    else loginError.value = message(ex)
-    return false
-  } finally { loading.value = false }
-}
-
-async function signIn() {
-  if (busy.value) return
-  clearTimeout(challengeTimer)
-  busy.value = true
-  loginError.value = ''
-  try {
-    challenge.value = await request('/auth/challenges', 'POST')
-    now.value = Date.now()
-    challengeTimer = setTimeout(pollChallenge, 500)
-  } catch (ex) { loginError.value = message(ex) }
-  finally { busy.value = false }
-}
-
-async function pollChallenge() {
-  if (!challenge.value || challenge.value.expiresAt <= Date.now()) return
-  try {
-    const result = await request<{status: string}>('/auth/challenges/complete', 'POST')
-    if (result.status === 'signed_in') {
-      challenge.value = null
-      if (await loadSession()) await refresh()
-      return
-    }
-  } catch (ex) {
-    loginError.value = message(ex)
-    if (ex instanceof ApiError && ex.status === 410) { challenge.value = null; return }
-  }
-  challengeTimer = setTimeout(pollChallenge, 2000)
 }
 
 async function listMachines() {
@@ -289,59 +255,112 @@ async function listFaults(past: boolean, append = false, epoch?: number, time = 
 }
 
 function noteFailure(ex: unknown) {
-  if (unauthorized(ex)) clearSessionView()
-  else error.value = message(ex)
+  error.value = message(ex)
 }
 
 function unauthorized(error: unknown) {
   return error instanceof ApiError && error.status === 401
 }
 
+function updateUser(next: User | null) {
+  const previous = user.value
+  const changedAccount = previous?.csrfToken !== next?.csrfToken || previous?.accountId !== next?.accountId
+  if (changedAccount) {
+    favorites.value = new Set()
+    favoritesOnly.value = false
+    hint.value = ''
+    if (!next && tab.value === 'audit') tab.value = lastMonitorTab
+  }
+  if (changedAccount || previous?.role !== next?.role) {
+    faultEpoch++
+    faultDetailLoading.value = false
+    if (faultDetail.value) faultDetail.value = { ...faultDetail.value, deliveries: undefined, notification: undefined }
+  }
+  user.value = next
+  return changedAccount
+}
+
+function signedIn(next: User) {
+  loginOpen.value = false
+  sessionChecked = true
+  updateUser(next)
+  void refresh()
+}
+
+function signedOut() {
+  sessionChecked = true
+  updateUser(null)
+  void refresh()
+}
+
 async function refresh() {
-  if (!user.value) return
   const epoch = ++refreshEpoch
   clearTimeout(pollTimer)
   error.value = ''
   const page = tab.value
+  const startingUser = user.value
   const time = buildRange()
-  const needsMachines = page === 'machines' || machines.value.length === 0 && page !== 'settings'
-  const results = await Promise.allSettled([
-    page !== 'settings' ? request<Overview>('/overview') : Promise.resolve(null),
+  const monitorPage = page !== 'settings' && page !== 'audit'
+  const needsMachines = page === 'machines' || (monitorPage && !machines.value.length)
+  const monitoring = Promise.allSettled([
+    monitorPage ? request<Overview>('/overview') : Promise.resolve(null),
     needsMachines ? listMachines() : Promise.resolve(null), request<Group[] | Page<Group>>('/groups'),
-    page === 'machines' ? request<string[] | Page<string>>('/me/favorites') : Promise.resolve(null),
     page === 'faults' ? listFaults(false, false, epoch) : Promise.resolve(),
     page === 'history' ? listFaults(true, false, epoch, time) : Promise.resolve(),
     page === 'history' ? request<Statistics>('/statistics' + rangeQuery(time)) : Promise.resolve(null),
-    request<User>('/auth/me'),
-  ] as const)
-  if (epoch !== refreshEpoch || !user.value) return
-  const [summary, list, groupResult, favoriteResult, , , stats, identity] = results
-  // 一批请求可能跨过会话撤销时刻。先检查所有结果，避免旧的成功响应覆盖撤销状态。
-  if (results.some(result => result.status === 'rejected' && unauthorized(result.reason))) {
-    clearSessionView()
+    page === 'silences' ? request<Silence[] | Page<Silence>>('/silences') : Promise.resolve(null),
+  ] as const).then(([summary, list, groupResult, , , stats, rules]) => {
+    if (epoch !== refreshEpoch) return
+    if (summary.status === 'fulfilled') { if (summary.value) overview.value = summary.value }
+    else noteFailure(summary.reason)
+    if (list.status === 'fulfilled') { if (list.value) machines.value = list.value }
+    else noteFailure(list.reason)
+    if (groupResult.status === 'fulfilled') groups.value = items(groupResult.value)
+    else noteFailure(groupResult.reason)
+    if (stats.status === 'fulfilled') { if (page === 'history') statistics.value = stats.value }
+    else if (page === 'history') noteFailure(stats.reason)
+    if (rules.status === 'fulfilled') { if (rules.value) silences.value = items(rules.value) }
+    else noteFailure(rules.reason)
+  })
+  const identityCheck = Promise.allSettled([
+    startingUser || !sessionChecked ? request<User>('/auth/me') : Promise.resolve(null),
+    page === 'machines' && startingUser ? request<string[] | Page<string>>('/me/favorites') : Promise.resolve(null),
+  ] as const).then(([identity, favoriteResult]) => {
+    if (epoch !== refreshEpoch) return false
+    let nextUser = startingUser
+    if (identity.status === 'fulfilled') {
+      if (identity.value) nextUser = identity.value
+      sessionChecked = true
+    } else if (unauthorized(identity.reason)) {
+      nextUser = null
+      sessionChecked = true
+    } else if (startingUser) noteFailure(identity.reason)
+    // 同一轮请求跨过会话撤销时，旧的身份响应不能恢复已经失效的会话。
+    if (favoriteResult.status === 'rejected' && unauthorized(favoriteResult.reason)
+      && nextUser?.csrfToken === startingUser?.csrfToken) nextUser = null
+    const changedAccount = updateUser(nextUser)
+    if (!changedAccount) {
+      if (favoriteResult.status === 'fulfilled' && favoriteResult.value) favorites.value = new Set(items(favoriteResult.value))
+      if (favoriteResult.status === 'rejected' && !unauthorized(favoriteResult.reason)) noteFailure(favoriteResult.reason)
+    }
+    return changedAccount
+  })
+  const [, changedAccount] = await Promise.all([monitoring, identityCheck])
+  if (epoch !== refreshEpoch) return
+  if (tab.value !== page || changedAccount && user.value && page === 'machines') {
+    void refresh()
     return
   }
-  if (identity.status === 'fulfilled' && identity.value.csrfToken !== user.value.csrfToken) {
-    clearSessionView()
-    user.value = identity.value
-    await refresh()
-    return
-  }
-  if (summary.status === 'fulfilled') { if (summary.value) overview.value = summary.value }
-  else noteFailure(summary.reason)
-  if (list.status === 'fulfilled') { if (list.value) machines.value = list.value }
-  else noteFailure(list.reason)
-  if (groupResult.status === 'fulfilled') groups.value = items(groupResult.value)
-  if (favoriteResult.status === 'fulfilled' && favoriteResult.value) favorites.value = new Set(items(favoriteResult.value))
-  if (stats.status === 'fulfilled') statistics.value = stats.value
-  else if (page === 'history') noteFailure(stats.reason)
-  if (identity.status === 'fulfilled' && user.value?.role !== identity.value.role) user.value = identity.value
-  else if (identity.status === 'rejected') noteFailure(identity.reason)
   if (page === 'machines' && selectedId.value) await loadDetail(time)
   if ((page === 'faults' || page === 'history') && selectedFaultId.value) await loadFault(selectedFaultId.value)
-  if (user.value && epoch === refreshEpoch) {
+  if (epoch === refreshEpoch) {
     pollTimer = setTimeout(refresh, document.visibilityState === 'hidden' ? 10000 : 2000)
   }
+}
+
+async function manualRefresh() {
+  await refresh()
+  audit.value?.reload()
 }
 
 function rangeQuery([from, to]: TimeRange) {
@@ -358,10 +377,6 @@ async function loadDetail(time = buildRange()) {
   ] as const)
   if (epoch !== detailEpoch || id !== selectedId.value) return
   const [detailResult, historyResult] = results
-  if (results.some(result => result.status === 'rejected' && unauthorized(result.reason))) {
-    clearSessionView()
-    return
-  }
   if (detailResult.status === 'fulfilled') detail.value = detailResult.value
   else noteFailure(detailResult.reason)
   detailError.value = historyResult.status === 'rejected' ? message(historyResult.reason) : ''
@@ -385,11 +400,8 @@ async function loadFault(id: string) {
     faultDetailError.value = ''
   } catch (ex) {
     if (epoch !== faultEpoch || selectedFaultId.value !== id) return
-    if (unauthorized(ex)) noteFailure(ex)
-    else {
-      faultDetail.value = null
-      faultDetailError.value = message(ex)
-    }
+    faultDetail.value = null
+    faultDetailError.value = message(ex)
   } finally {
     if (epoch === faultEpoch && selectedFaultId.value === id) faultDetailLoading.value = false
   }
@@ -404,6 +416,7 @@ function chooseFault(id: string) {
 }
 
 function go(next: Tab) {
+  if (next === 'machines' || next === 'faults' || next === 'history' || next === 'silences') lastMonitorTab = next
   tab.value = next
   mobileDetail.value = false
   if (next !== 'machines') ++detailEpoch
@@ -413,7 +426,7 @@ function go(next: Tab) {
 
 async function mutation(path: string, method: string, data?: unknown) {
   const token = user.value?.csrfToken
-  if (!token) return
+  if (!token) { loginOpen.value = true; return }
   hint.value = ''
   try {
     await request(path, method, token, data)
@@ -421,8 +434,19 @@ async function mutation(path: string, method: string, data?: unknown) {
     hint.value = '已保存'
     await refresh()
   } catch (ex) {
-    if (user.value?.csrfToken === token) noteFailure(ex)
+    if (user.value?.csrfToken === token) {
+      if (unauthorized(ex)) signedOut()
+      else noteFailure(ex)
+    }
   }
+}
+
+async function changeSilence(path: string, method: string, data?: unknown) {
+  if (silencePending.value) return
+  silencePending.value = true
+  try {
+    await mutation(path, method, data)
+  } finally { silencePending.value = false }
 }
 
 async function favorite(id: string) {
@@ -430,38 +454,16 @@ async function favorite(id: string) {
 }
 
 async function logout() {
-  if (!user.value) return
+  const token = user.value?.csrfToken
+  if (!token) return
   try {
-    await request('/auth/logout', 'POST', user.value.csrfToken)
-    clearSessionView()
-  } catch (ex) { noteFailure(ex) }
-}
-
-function clearSessionView() {
-  user.value = null
-  clearTimeout(pollTimer)
-  refreshEpoch++
-  detailEpoch++
-  faultEpoch++
-  machines.value = []
-  resetFaultList(false)
-  resetFaultList(true)
-  overview.value = null
-  detail.value = null
-  history.value = null
-  statistics.value = null
-  selectedId.value = ''
-  selectedFaultId.value = ''
-  faultDetail.value = null
-  faultDetailError.value = ''
-  faultDetailLoading.value = false
-  groups.value = []
-  favorites.value = new Set()
-  favoritesOnly.value = false
-  mobileDetail.value = false
-  error.value = ''
-  hint.value = ''
-  tab.value = 'machines'
+    await request('/auth/logout', 'POST', token)
+    if (user.value?.csrfToken === token) signedOut()
+  } catch (ex) {
+    if (user.value?.csrfToken !== token) return
+    if (unauthorized(ex)) signedOut()
+    else noteFailure(ex)
+  }
 }
 
 function resetFaultList(past: boolean) {
@@ -474,13 +476,12 @@ function resetFaultList(past: boolean) {
   faultPages[index] = 1
 }
 
-onMounted(async () => {
+onMounted(() => {
   clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
-  if (await loadSession()) await refresh()
+  void refresh()
 })
 onBeforeUnmount(() => {
   clearTimeout(pollTimer)
-  clearTimeout(challengeTimer)
   clearInterval(clockTimer)
   refreshEpoch++
   detailEpoch++
@@ -492,36 +493,23 @@ onBeforeUnmount(() => {
   <div class="app" :data-theme="theme" :style="themeStyle">
     <header class="masthead">
       <div class="brand"><span class="brand-mark" aria-hidden="true">▦</span><strong>GTNH 机器监测</strong></div>
-      <nav v-if="user" aria-label="主导航">
+      <nav aria-label="主导航">
         <button v-for="name in tabs" :key="name" :aria-current="tab === name ? 'page' : undefined" @click="go(name)">
           {{ titles[name] }}<span v-if="name === 'faults' && overview?.faulted" class="fault-count">{{ overview.faulted }}</span>
         </button>
       </nav>
       <div class="mast-actions">
         <button class="small quiet" @click="applyTheme(theme === 'light' ? 'dark' : 'light')">{{ theme === 'light' ? '深色' : '浅色' }}</button>
-        <button v-if="user" class="small quiet" @click="refresh">刷新</button>
-        <span v-if="user" class="user-name" :title="user.name">{{ user.name }}</span>
+        <button class="small quiet" @click="manualRefresh">刷新</button>
+        <button v-if="user" class="small user-name" :title="'我的账号 · ' + user.username" @click="go('settings')">{{ user.username }}</button>
+        <button v-else class="small primary" @click="loginOpen = true">登录</button>
       </div>
     </header>
 
-    <main v-if="!user" class="sign-in">
-      <section class="login-panel" aria-labelledby="login-title">
-        <h1 id="login-title">游戏身份登录</h1>
-        <p v-if="loading" class="muted">正在验证会话…</p>
-        <template v-else>
-          <p class="muted">生成登录码后，在 GTNH 服务器内输入下方指令。</p>
-          <template v-if="challenge && remaining">
-            <code class="login-code">/gtmon login {{ challenge.code }}</code>
-            <p class="login-wait" role="status">等待游戏内确认 · 剩余 {{ remaining }} 秒</p>
-          </template>
-          <button v-else class="primary" :disabled="busy" @click="signIn">生成登录码</button>
-          <p v-if="loginError" class="inline-warning" role="alert">{{ loginError }}</p>
-        </template>
-      </section>
-    </main>
+    <AuthDialog v-if="loginOpen" @close="loginOpen = false" @signed-in="signedIn" />
 
-    <main v-else class="main-view">
-      <section v-if="tab !== 'settings'" class="status-summary" aria-label="机器总览">
+    <main class="main-view">
+      <section v-if="tab === 'machines' || tab === 'faults' || tab === 'history'" class="status-summary" aria-label="机器总览">
         <dl>
           <div><dt>已发现</dt><dd>{{ overview?.discovered ?? '—' }}</dd></div>
           <div><dt>已加载</dt><dd>{{ overview?.loaded ?? '—' }}</dd></div>
@@ -545,7 +533,7 @@ onBeforeUnmount(() => {
         <select v-model="machineType" aria-label="机器类型"><option value="">机器类型</option><option v-for="type in browserTypes" :key="type" :value="type">{{ type.split('.').at(-1) }}</option></select>
         <select v-model="energy" aria-label="供能类型"><option value="">供能类型</option><option value="eu">电力</option><option value="steam">蒸汽</option></select>
         <select v-model="order" aria-label="排序"><option value="name">按名称</option><option value="recent">最近观测</option><option value="status">按状态</option></select>
-        <button :aria-pressed="favoritesOnly" @click="favoritesOnly = !favoritesOnly">{{ favoritesOnly ? '★' : '☆' }} 收藏</button>
+        <button :aria-pressed="favoritesOnly" @click="user ? favoritesOnly = !favoritesOnly : loginOpen = true">{{ favoritesOnly ? '★' : '☆' }} 收藏</button>
         <div class="segmented" aria-label="列表布局">
           <button :aria-pressed="density === 'grid'" @click="density = 'grid'">网格</button>
           <button :aria-pressed="density === 'list'" @click="density = 'list'">列表</button>
@@ -596,8 +584,8 @@ onBeforeUnmount(() => {
         </section>
         <section class="detail-pane panel" aria-label="机器详情">
           <button class="mobile-back quiet" @click="mobileDetail = false">‹ 返回机器列表</button>
-          <MachineDetail v-if="selected" :machine="selected" :history="history" :history-error="detailError" :editing="user.role === 'admin'" :groups="groups"
-            @save="labels => mutation('/machines/' + selectedId + '/labels', 'PATCH', labels)" />
+          <MachineDetail v-if="selected" :machine="selected" :history="history" :history-error="detailError" :editing="!!user" :groups="groups" :key="selected.machineId + ':' + (user?.accountId ?? '')"
+            @login="loginOpen = true" @save="labels => mutation('/machines/' + selectedId + '/labels', 'PATCH', labels)" />
           <p v-else class="empty">选择一台机器查看状态和配方。</p>
         </section>
       </section>
@@ -651,14 +639,14 @@ onBeforeUnmount(() => {
                 <div><dt>状态</dt><dd>{{ selectedFault.endedAt ? (lower(selectedFault.endChange) === 'removed' ? '机器已移除' : '已恢复') : lower(selectedFault.availability) === 'unloaded' ? '等待重新观测' : '未恢复' }}</dd></div>
                 <div><dt>原始原因</dt><dd><code>{{ selectedFault.gtReason ?? '—' }}</code></dd></div>
                 <div><dt>确认</dt><dd>{{ shortTime(selectedFault.acknowledgedAt) }}</dd></div>
-                <div v-if="faultDetail && !selectedFault.deliveries?.length"><dt>通知</dt><dd>{{ selectedFault.notification ?? '暂无投递记录' }}</dd></div>
+                <div v-if="user?.role === 'admin' && faultDetail && !selectedFault.deliveries?.length"><dt>通知</dt><dd>{{ selectedFault.notification ?? '暂无投递记录' }}</dd></div>
               </dl>
               <div v-if="faultDetailError" class="warning" role="alert">
-                <p>故障详情读取失败：{{ faultDetailError }}。QQ 投递结果暂不可用。</p>
+                <p>故障详情读取失败：{{ faultDetailError }}。<template v-if="user?.role === 'admin'">QQ 投递结果暂不可用。</template></p>
                 <button class="small quiet" :disabled="faultDetailLoading" @click="loadFault(selectedFaultId)">重试故障详情</button>
               </div>
               <p v-else-if="faultDetailLoading && !faultDetail" class="muted" role="status">正在读取故障详情…</p>
-              <section v-if="faultDetail && selectedFault.deliveries?.length" class="detail-section">
+              <section v-if="user?.role === 'admin' && faultDetail && selectedFault.deliveries?.length" class="detail-section">
                 <h3>QQ 投递记录</h3>
                 <ul class="history-list">
                   <li v-for="delivery in selectedFault.deliveries" :key="delivery.id">
@@ -670,10 +658,10 @@ onBeforeUnmount(() => {
               </section>
               <div class="action-row">
                 <button v-if="machineMap.has(selectedFault.machineId)" @click="go('machines'); choose(selectedFault.machineId)">查看机器</button>
-                <button v-if="user.role === 'admin' && !selectedFault.acknowledgedAt" class="primary"
+                <button v-if="!selectedFault.acknowledgedAt" class="primary"
                   @click="mutation('/faults/' + faultId(selectedFault) + '/ack', 'POST')">确认故障</button>
-                <button v-if="user.role === 'admin' && !selectedFault.endedAt && !selectedFault.silenced"
-                  @click="mutation('/silences', 'POST', { machineId: selectedFault.machineId, kind: selectedFault.faultKind ?? selectedFault.kind, durationMinutes: 30, until: Date.now() + 1800000 })">静音 30 分钟</button>
+                <button v-if="!selectedFault.endedAt && !selectedFault.silenced"
+                  @click="mutation('/silences', 'POST', { machineId: selectedFault.machineId, kind: selectedFault.faultKind ?? selectedFault.kind, until: Date.now() + 1800000 })">静音 30 分钟</button>
               </div>
             </article>
             <p v-else class="empty">选择一条记录查看故障详情。</p>
@@ -681,8 +669,14 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <SettingsPage v-else :user="user" :theme="theme" :palette="palette" :split="split" :groups="groups"
-        @theme="applyTheme" @split="split = $event" @logout="logout" @refresh="refresh" />
+      <SilencePage v-else-if="tab === 'silences'" :silences="silences" :machines="machines" :signed-in="!!user" :now="now" :pending="silencePending"
+        @create="data => changeSilence('/silences', 'POST', data)" @remove="id => changeSilence('/silences/' + id, 'DELETE')"
+        @login="loginOpen = true" />
+      <AuditPage ref="audit" v-else-if="tab === 'audit' && user" :key="user.csrfToken + ':' + user.role" :admin="user.role === 'admin'"
+        @expired="signedOut" />
+      <SettingsPage v-else :key="(user?.csrfToken ?? 'guest') + ':' + (user?.role ?? '')"
+        :user="user" :theme="theme" :palette="palette" :split="split" :groups="groups"
+        @theme="applyTheme" @split="split = $event" @login="loginOpen = true" @logout="logout" @expired="signedOut" @refresh="refresh" />
     </main>
   </div>
 </template>

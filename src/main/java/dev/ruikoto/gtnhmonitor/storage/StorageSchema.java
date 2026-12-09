@@ -7,7 +7,7 @@ import java.sql.Statement;
 
 final class StorageSchema {
 
-    static final int VERSION = 2;
+    static final int VERSION = 3;
 
     private StorageSchema() {}
 
@@ -30,10 +30,25 @@ final class StorageSchema {
             }
             MonitorDatabase.transaction(connection, () -> {
                 if (version == 0) versionOne(sql);
-                versionTwo(sql);
+                if (version < 2) versionTwo(sql);
+                versionThree(sql);
                 sql.execute("PRAGMA user_version=" + VERSION);
             });
         }
+    }
+
+    private static void versionThree(Statement sql) throws SQLException {
+        sql.execute("CREATE TABLE web_accounts (id TEXT PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE,"
+            + " password TEXT NOT NULL, player_id TEXT UNIQUE, player_name TEXT)");
+        sql.execute("CREATE TABLE web_sessions (id TEXT PRIMARY KEY, digest TEXT NOT NULL UNIQUE,"
+            + " account_id TEXT NOT NULL REFERENCES web_accounts(id), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)");
+        sql.execute("CREATE INDEX web_sessions_account ON web_sessions(account_id)");
+        sql.execute("CREATE TABLE web_admins (player_id TEXT PRIMARY KEY)");
+        sql.execute("CREATE TABLE web_auth_migration (id INTEGER PRIMARY KEY CHECK(id=1))");
+        sql.execute("ALTER TABLE audit_events ADD COLUMN actor_name TEXT");
+        sql.execute("ALTER TABLE audit_events ADD COLUMN scope TEXT NOT NULL DEFAULT 'admin'");
+        sql.execute("ALTER TABLE audit_events ADD COLUMN result TEXT NOT NULL DEFAULT 'done'");
+        sql.execute("CREATE INDEX audit_scope_time ON audit_events(scope,occurred_at DESC,id DESC)");
     }
 
     private static void versionOne(Statement sql) throws SQLException {

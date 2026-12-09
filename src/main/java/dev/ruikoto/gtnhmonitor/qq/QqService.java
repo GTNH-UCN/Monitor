@@ -25,14 +25,19 @@ import java.util.regex.Pattern;
 
 import com.google.gson.JsonObject;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.SendResult;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.Target;
+import dev.ruikoto.gtnhmonitor.storage.ActivityLog;
 
 /** 管理 QQ 网关、玩家绑定及故障投递。在独立后台线程推进网络操作。 */
 public final class QqService implements AutoCloseable {
 
+    private static final Logger LOG = LogManager.getLogger("GTNH Monitor QQ");
     private static final Pattern COMMAND = Pattern.compile("^/(绑定群|绑定)\\s+([A-Za-z0-9_-]{24})$");
-    private static final Pattern EVENT_ID = Pattern.compile("[A-Za-z0-9_.+/=\\-]{1,512}");
+    private static final Pattern GROUP_MENTION = Pattern.compile("<@[A-Za-z0-9_-]{4,256}>");
     /** 真实服务端控制台签发群登记码时使用的保留标识。 */
     public static final UUID CONSOLE_OWNER = new UUID(0, 0);
 
@@ -245,7 +250,10 @@ public final class QqService implements AutoCloseable {
     public CompletableFuture<String> bindingCode(UUID player, BooleanSupplier session) {
         return submit(() -> write(c -> {
             requireSession(session);
-            return QqStore.newCode(c, enabledAccount(), player, false, time.getAsLong());
+            long now = time.getAsLong();
+            String code = QqStore.newCode(c, enabledAccount(), player, false, now);
+            ActivityLog.record(c, player, null, now, "personal", "qq_binding_code", "QQ 私聊", "done");
+            return code;
         }));
     }
 
@@ -256,7 +264,13 @@ public final class QqService implements AutoCloseable {
     public CompletableFuture<QqStore.Binding> preferences(UUID player, boolean enabled, BooleanSupplier session) {
         return submit(() -> write(c -> {
             requireSession(session);
-            return QqStore.preferences(c, configuredAccount(), player, enabled);
+            String app = configuredAccount();
+            QqStore.Binding previous = QqStore.binding(c, app, player);
+            if (!previous.bound || previous.enabled == enabled) return previous;
+            QqStore.Binding updated = QqStore.preferences(c, app, player, enabled);
+            ActivityLog.record(c, player, null, time.getAsLong(), "personal",
+                enabled ? "qq_notifications_enabled" : "qq_notifications_disabled", "QQ 私聊", "done");
+            return updated;
         }));
     }
 
@@ -267,7 +281,10 @@ public final class QqService implements AutoCloseable {
     public CompletableFuture<Boolean> unbind(UUID player, BooleanSupplier session) {
         return submit(() -> write(c -> {
             requireSession(session);
-            return QqStore.unbind(c, configuredAccount(), player);
+            boolean removed = QqStore.unbind(c, configuredAccount(), player);
+            if (removed) ActivityLog.record(c, player, null, time.getAsLong(), "personal", "qq_unbound",
+                "QQ 私聊", "done");
+            return removed;
         }));
     }
 
@@ -293,10 +310,21 @@ public final class QqService implements AutoCloseable {
     }
 
     public CompletableFuture<String> groupCode(UUID administrator, String alias, BooleanSupplier authorized) {
+        boolean console = CONSOLE_OWNER.equals(administrator);
+        return groupCode(administrator, alias, authorized, console ? null : administrator, console ? "服务器控制台" : null);
+    }
+
+    /** 群码归属仍按游戏 UUID 验证，日志可使用发起操作的网站账号。 */
+    public CompletableFuture<String> groupCode(UUID administrator, String alias, BooleanSupplier authorized,
+        UUID actor, String actorName) {
         String name = alias == null || alias.trim().isEmpty() ? null : alias.trim();
         return submit(() -> write(c -> {
             requireAdmin(() -> authorized.getAsBoolean() && groupCodeIssuer.test(administrator));
-            return QqStore.newCode(c, enabledAccount(), administrator, true, name, time.getAsLong());
+            long now = time.getAsLong();
+            String code = QqStore.newCode(c, enabledAccount(), administrator, true, name, now);
+            ActivityLog.record(c, actor, actorName, now, "admin", "qq_group_code", name == null ? "QQ 群" : name,
+                "done");
+            return code;
         }));
     }
 
@@ -309,9 +337,21 @@ public final class QqService implements AutoCloseable {
     }
 
     public CompletableFuture<Boolean> groupEnabled(String id, boolean enabled, BooleanSupplier authorized) {
+        return groupEnabled(id, enabled, authorized, null, "服务器控制台");
+    }
+
+    public CompletableFuture<Boolean> groupEnabled(String id, boolean enabled, BooleanSupplier authorized, UUID actor,
+        String actorName) {
         return submit(() -> write(c -> {
             requireAdmin(authorized);
-            return QqStore.groupEnabled(c, configuredAccount(), id, enabled);
+            String app = configuredAccount();
+            QqStore.Group group = QqStore.group(c, app, id);
+            if (group == null) return false;
+            if (group.enabled == enabled) return true;
+            boolean changed = QqStore.groupEnabled(c, app, id, enabled);
+            if (changed) ActivityLog.record(c, actor, actorName, time.getAsLong(), "admin",
+                enabled ? "qq_group_enabled" : "qq_group_disabled", group.alias, "done");
+            return changed;
         }));
     }
 
@@ -320,9 +360,17 @@ public final class QqService implements AutoCloseable {
     }
 
     public CompletableFuture<Boolean> removeGroup(String id, BooleanSupplier authorized) {
+        return removeGroup(id, authorized, null, "服务器控制台");
+    }
+
+    public CompletableFuture<Boolean> removeGroup(String id, BooleanSupplier authorized, UUID actor, String actorName) {
         return submit(() -> write(c -> {
             requireAdmin(authorized);
-            return QqStore.removeGroup(c, configuredAccount(), id);
+            String app = configuredAccount();
+            QqStore.Group group = QqStore.group(c, app, id);
+            if (group == null || !QqStore.removeGroup(c, app, id)) return false;
+            ActivityLog.record(c, actor, actorName, time.getAsLong(), "admin", "qq_group_removed", group.alias, "done");
+            return true;
         }));
     }
 
@@ -332,11 +380,15 @@ public final class QqService implements AutoCloseable {
     }
 
     public CompletableFuture<TestResult> test(String aliasOrId, BooleanSupplier authorized) {
+        return test(aliasOrId, authorized, null, "服务器控制台");
+    }
+
+    public CompletableFuture<TestResult> test(String aliasOrId, BooleanSupplier authorized, UUID actor, String actorName) {
         return submit(() -> {
             requireAdmin(authorized);
             String app = enabledAccount();
             long now = time.getAsLong();
-            Target target = write(connection -> {
+            TestDispatch dispatch = write(connection -> {
                 requireAdmin(authorized);
                 enabledAccount();
                 Target found = QqStore.testTarget(connection, app, aliasOrId);
@@ -345,12 +397,51 @@ public final class QqService implements AutoCloseable {
                     throw new IllegalStateException("QQ 发送限流中，请稍后再试");
                 }
                 QqStore.logDispatch(connection, app, found, now);
-                return found;
+                String label = (found.kind == Target.Kind.GROUP ? "QQ 群 " : "QQ 私聊 ") + aliasOrId;
+                long auditId = ActivityLog.record(connection, actor, actorName, now, "admin", "qq_test", label,
+                    "pending");
+                return new TestDispatch(found, auditId);
             });
-            requireAdmin(authorized);
-            enabledAccount();
-            return new TestResult(transport.send(target, "【GTNH Monitor】主动通知测试", null, now));
+            try {
+                requireAdmin(authorized);
+                enabledAccount();
+            } catch (RuntimeException ex) {
+                finishTest(dispatch.auditId, "failed");
+                throw ex;
+            }
+            TestResult result;
+            try {
+                result = new TestResult(transport.send(dispatch.target, "【GTNH Monitor】主动通知测试", null, now));
+            } catch (RuntimeException ex) {
+                finishTest(dispatch.auditId, SendResult.State.DELIVERY_UNKNOWN.name());
+                throw ex;
+            }
+            finishTest(dispatch.auditId, result.state);
+            return result;
         });
+    }
+
+    private void finishTest(long auditId, String result) {
+        try {
+            write(c -> {
+                ActivityLog.finish(c, auditId, result);
+                return null;
+            });
+        } catch (Exception ex) {
+            // 请求可能已经到达 QQ，日志更新失败时保留初次写入的待确认状态。
+            LOG.warn("QQ 测试投递审计结果未能写入，记录 {}", auditId, ex);
+        }
+    }
+
+    private static final class TestDispatch {
+
+        final Target target;
+        final long auditId;
+
+        TestDispatch(Target target, long auditId) {
+            this.target = target;
+            this.auditId = auditId;
+        }
     }
 
     private static void requireAdmin(BooleanSupplier authorized) {
@@ -571,9 +662,9 @@ public final class QqService implements AutoCloseable {
         throws SQLException {
         switch (event) {
             case "C2C_MESSAGE_CREATE":
-                return processCommand(c, app, false, data, now);
             case "GROUP_AT_MESSAGE_CREATE":
-                return processCommand(c, app, true, data, now);
+            case "GROUP_MESSAGE_CREATE":
+                return processCommand(c, app, event, data, now);
             case "FRIEND_ADD":
             case "C2C_MSG_RECEIVE":
                 updateAvailability(c, app, Target.Kind.PRIVATE, data, true);
@@ -604,15 +695,28 @@ public final class QqService implements AutoCloseable {
         if (target != null) QqStore.setAvailability(c, app, target, available);
     }
 
-    private Reply processCommand(Connection c, String app, boolean group, JsonObject data, long now)
+    private Reply processCommand(Connection c, String app, String event, JsonObject data, long now)
         throws SQLException {
         String content = QqApiClient.string(data, "content");
         String messageId = QqApiClient.string(data, "id");
-        if (content == null || content.length() > 256 || messageId == null || !EVENT_ID.matcher(messageId).matches()) {
+        // 消息 ID 由平台生成，作为 JSON 和 SQL 参数原样传递。QQ 的真实 ID 可含非 Base64 标点。
+        if (content == null || content.length() > 256 || messageId == null || messageId.length() > 512
+            || messageId.chars().anyMatch(Character::isISOControl)) {
             return null;
         }
-        Matcher matcher = COMMAND.matcher(content.trim());
+        boolean group = !"C2C_MESSAGE_CREATE".equals(event);
+        boolean allGroupMessages = "GROUP_MESSAGE_CREATE".equals(event);
+        String command = content.trim();
+        if (allGroupMessages) {
+            // 群全量事件保留结构化 @ 前缀。只接受带该前缀的群登记命令。
+            Matcher mention = GROUP_MENTION.matcher(command);
+            if (!mention.lookingAt()) return null;
+            command = command.substring(mention.end()).trim();
+        }
+        Matcher matcher = COMMAND.matcher(command);
         if (!matcher.matches()) return null;
+        boolean groupCommand = "绑定群".equals(matcher.group(1));
+        if (allGroupMessages && !groupCommand) return null;
         JsonObject author = QqApiClient.object(data, "author");
         if (author.has("bot") && author.get("bot").isJsonPrimitive() && author.get("bot").getAsBoolean()) return null;
         String openId = group ? QqApiClient.string(data, "group_openid") : QqApiClient.string(author, "user_openid");
@@ -620,7 +724,6 @@ public final class QqService implements AutoCloseable {
         if (target == null || !QqStore.newEvent(c, app, messageId, target, now)) return null;
 
         String result;
-        boolean groupCommand = "绑定群".equals(matcher.group(1));
         if (group != groupCommand) {
             result = group ? "请在 QQ 私聊中提交个人绑定码" : "请在目标群中 @ 机器人提交群登记码";
         } else {

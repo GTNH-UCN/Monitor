@@ -84,9 +84,8 @@ public final class BackendLoadFixture {
                 Thread.sleep(250);
                 measure();
                 break;
-            case "LOGIN":
-                boolean accepted = runtime.auth().confirm(args[2], UUID.fromString(args[1]), "模拟玩家" + args[3]);
-                output(accepted ? "CONFIRMED" : "ERROR challenge rejected");
+            case "REGISTER":
+                output("SESSION " + runtime.auth().register(args[1], UUID.randomUUID().toString()));
                 break;
             case "SEED":
                 seed(port);

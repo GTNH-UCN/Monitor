@@ -16,11 +16,13 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
 import dev.ruikoto.gtnhmonitor.config.MonitorConfig;
+import dev.ruikoto.gtnhmonitor.auth.DashboardAuth;
 import dev.ruikoto.gtnhmonitor.assets.DisplayAssets;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.qq.QqService;
 import dev.ruikoto.gtnhmonitor.qq.QqStore;
+import dev.ruikoto.gtnhmonitor.storage.ActivityLog;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 import dev.ruikoto.gtnhmonitor.web.DashboardBackend;
@@ -127,6 +129,7 @@ final class RuntimeDashboard implements DashboardBackend {
     @Override
     public Response handle(Request request) throws IOException {
         try {
+            if (request.path.equals("/audit")) return audit(request, false);
             if (request.path.startsWith("/admin")) return admin(request);
             if (request.path.startsWith("/me/qq")) return qq(request);
             if (request.path.startsWith("/me/favorites")) return favorites(request);
@@ -143,13 +146,9 @@ final class RuntimeDashboard implements DashboardBackend {
             if (request.path.matches("/machines/[^/]+/labels")) {
                 if (!request.method.equals("PATCH")) return method("PATCH");
                 UUID id = uuidPart(request, 2);
-                return Response.ok(adminWrite(request, sql -> {
-                    MonitorHistory.Labels labels = MonitorHistory.setLabels(sql, id, string(request.body, "alias", null),
-                        optionalLong(request.body, "groupId"), string(request.body, "notes", null),
-                        request.player.playerId, System.currentTimeMillis());
-                    runtime.refreshLabels();
-                    return labels;
-                }));
+                return Response.ok(sharedWrite(request, sql -> MonitorHistory.setLabels(sql, id,
+                    string(request.body, "alias", null), optionalLong(request.body, "groupId"),
+                    string(request.body, "notes", null), request.player.accountId, System.currentTimeMillis())));
             }
             if (request.path.equals("/statistics")) {
                 if (!request.method.equals("GET")) return method("GET");
@@ -157,6 +156,8 @@ final class RuntimeDashboard implements DashboardBackend {
                 return Response.ok(runtime.read(sql -> MonitorHistory.statistics(sql, range[0], range[1], limit(request))));
             }
             return null;
+        } catch (DashboardAuth.Failure ex) {
+            throw ex;
         } catch (SessionExpired | QqService.StaleSession ex) {
             return error(401, "login_required", "会话已失效，请重新登录");
         } catch (AdminRequired | SecurityException ex) {
@@ -172,16 +173,20 @@ final class RuntimeDashboard implements DashboardBackend {
 
     private Response favorites(Request request) throws Exception {
         String path = request.path;
-        UUID player = request.player.playerId;
+        UUID player = request.player.accountId;
         if (path.equals("/me/favorites") && request.method.equals("GET")) {
             return Response.ok(runtime.read(sql -> MonitorHistory.favorites(sql, player)));
         }
         if (path.matches("/me/favorites/[^/]+") && (request.method.equals("PUT") || request.method.equals("DELETE"))) {
-            MonitorRuntime.await(runtime.write(sql -> {
-                requireSession(request);
-                MonitorHistory.setFavorite(sql, player, uuidPart(request, 3), request.method.equals("PUT"));
+            UUID machine = uuidPart(request, 3);
+            boolean add = request.method.equals("PUT");
+            sharedWrite(request, sql -> {
+                if (MonitorHistory.setFavorite(sql, player, machine, add)) {
+                    ActivityLog.record(sql, player, request.player.username, System.currentTimeMillis(), "personal",
+                        add ? "add_favorite" : "remove_favorite", machine.toString(), "done");
+                }
                 return null;
-            }));
+            });
             return noContent();
         }
         return method("GET, PUT, DELETE");
@@ -212,8 +217,8 @@ final class RuntimeDashboard implements DashboardBackend {
             }));
         }
         if (request.path.matches("/faults/[^/]+/ack") && request.method.equals("POST")) {
-            boolean changed = adminWrite(request, sql -> MonitorHistory.acknowledge(sql, numberPart(request, 2),
-                request.player.playerId, now));
+            boolean changed = sharedWrite(request, sql -> MonitorHistory.acknowledge(sql, numberPart(request, 2),
+                request.player.accountId, now));
             return Response.ok(Collections.singletonMap("changed", changed));
         }
         if (request.path.matches("/faults/[^/]+") && request.method.equals("GET")) {
@@ -222,7 +227,9 @@ final class RuntimeDashboard implements DashboardBackend {
                 MonitorHistory.Fault fault = MonitorHistory.fault(sql, id);
                 if (fault == null) return null;
                 JsonObject result = faultView(sql, fault, now);
-                result.add("deliveries", JSON.toJsonTree(QqStore.deliveries(sql, id)));
+                if (request.player != null && adminAuthorized(request)) {
+                    result.add("deliveries", JSON.toJsonTree(QqStore.deliveries(sql, id)));
+                }
                 return result;
             });
             if (view == null) return error(404, "not_found", "故障记录不存在");
@@ -234,6 +241,7 @@ final class RuntimeDashboard implements DashboardBackend {
     private JsonObject faultView(java.sql.Connection sql, MonitorHistory.Fault fault, long now)
         throws java.sql.SQLException {
         JsonObject row = JSON.toJsonTree(fault).getAsJsonObject();
+        row.remove("acknowledgedBy");
         MachineSnapshot current = runtime.live().get(fault.machineId);
         MonitorHistory.Labels label = runtime.labels().get(fault.machineId);
         row.addProperty("machineName", label != null && label.alias != null ? label.alias : fault.name);
@@ -245,11 +253,25 @@ final class RuntimeDashboard implements DashboardBackend {
     private Response organization(Request request) throws Exception {
         boolean groups = request.path.startsWith("/groups");
         long now = System.currentTimeMillis();
-        UUID user = request.player.playerId;
+        if (request.path.equals("/groups") && request.method.equals("GET")) {
+            return Response.ok(runtime.read(MonitorHistory::groups));
+        }
+        if (request.path.equals("/silences") && request.method.equals("GET")) {
+            return Response.ok(runtime.read(sql -> {
+                List<JsonObject> rules = new ArrayList<>();
+                for (MonitorHistory.Silence silence : MonitorHistory.silences(sql, now)) {
+                    JsonObject rule = JSON.toJsonTree(silence).getAsJsonObject();
+                    rule.remove("actor");
+                    rules.add(rule);
+                }
+                return rules;
+            }));
+        }
+        if (request.player == null) return method("GET");
+        UUID user = request.player.accountId;
         if (groups && request.path.equals("/groups")) {
-            if (request.method.equals("GET")) return Response.ok(runtime.read(MonitorHistory::groups));
             if (request.method.equals("POST")) {
-                return new Response(201, adminWrite(request, sql -> MonitorHistory.createGroup(sql,
+                return new Response(201, sharedWrite(request, sql -> MonitorHistory.createGroup(sql,
                     string(request.body, "name", ""), user, now)));
             }
             return method("GET, POST");
@@ -257,20 +279,15 @@ final class RuntimeDashboard implements DashboardBackend {
         if (groups) {
             long id = numberPart(request, 2);
             if (request.method.equals("PATCH")) {
-                return found(adminWrite(request, sql -> MonitorHistory.renameGroup(sql, id,
+                return found(sharedWrite(request, sql -> MonitorHistory.renameGroup(sql, id,
                     string(request.body, "name", ""), user, now)));
             }
             if (request.method.equals("DELETE")) {
-                return found(adminWrite(request, sql -> {
-                    boolean changed = MonitorHistory.deleteGroup(sql, id, user, now);
-                    runtime.refreshLabels();
-                    return changed;
-                }));
+                return found(sharedWrite(request, sql -> MonitorHistory.deleteGroup(sql, id, user, now)));
             }
             return method("PATCH, DELETE");
         }
         if (request.path.equals("/silences")) {
-            if (request.method.equals("GET")) return Response.ok(runtime.read(sql -> MonitorHistory.silences(sql, now)));
             if (request.method.equals("POST")) {
                 String id = string(request.body, "machineId", null);
                 String kind = string(request.body, "kind", null);
@@ -278,14 +295,14 @@ final class RuntimeDashboard implements DashboardBackend {
                 if (until == null || until <= now || until > now + TimeUnit.DAYS.toMillis(30)) {
                     return error(400, "invalid_time", "静音截止时间必须在未来 30 天内");
                 }
-                return new Response(201, adminWrite(request, sql -> MonitorHistory.setSilence(sql,
+                return new Response(201, sharedWrite(request, sql -> MonitorHistory.setSilence(sql,
                     id == null ? null : UUID.fromString(id), kind == null ? null : Kind.valueOf(kind.toUpperCase(Locale.ROOT)),
                     until, user, now)));
             }
             return method("GET, POST");
         }
         if (request.method.equals("DELETE")) {
-            return found(adminWrite(request, sql -> MonitorHistory.deleteSilence(sql,
+            return found(sharedWrite(request, sql -> MonitorHistory.deleteSilence(sql,
                 numberPart(request, 2), user, now)));
         }
         return method("DELETE");
@@ -294,6 +311,8 @@ final class RuntimeDashboard implements DashboardBackend {
     private Response admin(Request request) throws Exception {
         requireAdmin(request);
         switch (request.path) {
+            case "/admin/audit":
+                return audit(request, true);
             case "/admin/health":
                 if (!request.method.equals("GET")) return method("GET");
                 JsonObject health = new JsonObject();
@@ -316,7 +335,7 @@ final class RuntimeDashboard implements DashboardBackend {
             case "/admin/config":
                 if (request.method.equals("PATCH")) {
                     try {
-                        MonitorRuntime.await(runtime.patch(request.body, () -> adminAuthorized(request)));
+                        MonitorRuntime.await(runtime.patch(request.body, request.player.accountId, () -> adminAuthorized(request)));
                     } catch (IOException ex) {
                         return error(400, "config_rejected", ex.getMessage());
                     }
@@ -325,7 +344,7 @@ final class RuntimeDashboard implements DashboardBackend {
             case "/admin/config/reload":
                 if (!request.method.equals("POST")) return method("POST");
                 try {
-                    MonitorRuntime.await(runtime.reload(() -> adminAuthorized(request)));
+                    MonitorRuntime.await(runtime.reload(request.player.accountId, () -> adminAuthorized(request)));
                 } catch (IOException ex) {
                     return error(400, "config_rejected", ex.getMessage());
                 }
@@ -333,6 +352,23 @@ final class RuntimeDashboard implements DashboardBackend {
             default:
                 return request.path.startsWith("/admin/qq/") ? qq(request) : null;
         }
+    }
+
+    private Response audit(Request request, boolean administration) throws Exception {
+        if (!request.method.equals("GET")) return method("GET");
+        String scope = request.query.getOrDefault("scope", administration ? "admin" : "shared");
+        if (!administration && !scope.equals("shared") && !scope.equals("personal")) {
+            return error(403, "admin_required", "需要监控管理员权限");
+        }
+        long now = System.currentTimeMillis();
+        long[] time = range(request, now, TimeUnit.DAYS.toMillis(7));
+        Long[] before = cursor(request.query.get("cursor"));
+        return Response.ok(runtime.read(sql -> {
+            requireSession(request);
+            if (administration) requireAdmin(request);
+            return ActivityLog.list(sql, scope, administration ? null : request.player.accountId,
+                request.player.playerId, time[0], time[1], request.query.get("action"), before[0], before[1], limit(request));
+        }));
     }
 
     private Response configView() {
@@ -348,11 +384,18 @@ final class RuntimeDashboard implements DashboardBackend {
     private Response qq(Request request) throws Exception {
         QqService qq = runtime.qq();
         UUID player = request.player.playerId;
+        if (player == null) return error(409, "minecraft_required", "请先绑定游戏身份");
+        UUID actor = request.player.accountId;
+        String actorName = request.player.username;
         java.util.function.BooleanSupplier authorized = () -> adminAuthorized(request);
         java.util.function.BooleanSupplier session = () -> sessionActive(request);
         switch (request.path) {
             case "/me/qq":
-                if (request.method.equals("GET")) return Response.ok(MonitorRuntime.await(qq.binding(player)));
+                if (request.method.equals("GET")) {
+                    JsonObject binding = JSON.toJsonTree(MonitorRuntime.await(qq.binding(player))).getAsJsonObject();
+                    binding.addProperty("botEnabled", qq.health().enabled);
+                    return Response.ok(binding);
+                }
                 if (request.method.equals("DELETE")) return found(MonitorRuntime.await(qq.unbind(player, session)));
                 return method("GET, DELETE");
             case "/me/qq/challenges":
@@ -363,26 +406,27 @@ final class RuntimeDashboard implements DashboardBackend {
                 return Response.ok(MonitorRuntime.await(qq.preferences(player, bool(request.body, "enabled"), session)));
             case "/admin/qq/group-challenges":
                 if (!request.method.equals("POST")) return method("POST");
-                return code(MonitorRuntime.await(qq.groupCode(player, string(request.body, "alias", null), authorized)));
+                return code(MonitorRuntime.await(qq.groupCode(player, string(request.body, "alias", null), authorized, actor, actorName)));
             case "/admin/qq/groups":
                 if (request.method.equals("GET")) return Response.ok(MonitorRuntime.await(qq.groups()));
                 if (request.method.equals("PATCH")) return found(MonitorRuntime.await(qq.groupEnabled(
-                    string(request.body, "id", ""), bool(request.body, "enabled"), authorized)));
+                    string(request.body, "id", ""), bool(request.body, "enabled"), authorized, actor, actorName)));
                 return method("GET, PATCH");
             case "/admin/qq/test":
                 if (!request.method.equals("POST")) return method("POST");
-                return Response.ok(MonitorRuntime.await(qq.test(string(request.body, "groupId", ""), authorized)));
+                return Response.ok(MonitorRuntime.await(qq.test(string(request.body, "groupId", ""), authorized, actor, actorName)));
             case "/admin/qq/bindings":
                 if (!request.method.equals("GET")) return method("GET");
                 return Response.ok(MonitorRuntime.await(qq.bindings()));
             default:
                 if (request.path.matches("/admin/qq/groups/[^/]+") && request.method.equals("DELETE")) {
-                    return found(MonitorRuntime.await(qq.removeGroup(part(request, 4), authorized)));
+                    return found(MonitorRuntime.await(qq.removeGroup(part(request, 4), authorized, actor, actorName)));
                 }
                 if (request.path.matches("/admin/qq/bindings/[^/]+") && request.method.equals("DELETE")) {
                     UUID target = uuidPart(request, 4);
                     boolean changed = MonitorRuntime.await(qq.adminUnbind(target, authorized, sql -> {
-                        MonitorHistory.audit(sql, player, System.currentTimeMillis(), "qq_unbind", target.toString());
+                        ActivityLog.record(sql, actor, actorName, System.currentTimeMillis(), "admin",
+                            "qq_unbind", target.toString(), "done");
                         return null;
                     }));
                     return found(changed);
@@ -391,11 +435,14 @@ final class RuntimeDashboard implements DashboardBackend {
         }
     }
 
-    private <T> T adminWrite(Request request, MonitorDatabase.SqlQuery<T> job) throws Exception {
+    private <T> T sharedWrite(Request request, MonitorDatabase.SqlQuery<T> job) throws Exception {
         return MonitorRuntime.await(runtime.write(sql -> {
             requireSession(request);
-            requireAdmin(request);
-            return job.run(sql);
+            T result = MonitorDatabase.transact(sql, () -> job.run(sql));
+            if (request.path.endsWith("/labels") || request.method.equals("DELETE") && request.path.startsWith("/groups/")) {
+                runtime.refreshLabels();
+            }
+            return result;
         }));
     }
 
@@ -408,7 +455,7 @@ final class RuntimeDashboard implements DashboardBackend {
     }
 
     private boolean sessionActive(Request request) {
-        return runtime.auth().isSessionActive(request.player.sessionId, request.player.playerId);
+        return runtime.auth().isSessionActive(request.player);
     }
 
     private void requireSession(Request request) throws SessionExpired {

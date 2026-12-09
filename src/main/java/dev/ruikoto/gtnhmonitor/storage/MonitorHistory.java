@@ -316,28 +316,37 @@ public final class MonitorHistory {
                     order[0] = row.getLong(1);
                 }
             }
-            audit(connection, actor, now, "create_group", Long.toString(order[0]));
+            audit(connection, actor, now, "create_group", cleanName);
         });
         return new Group(order[0], cleanName);
     }
 
     public static boolean renameGroup(Connection connection, long id, String name, UUID actor, long now)
         throws SQLException {
-        final String cleanName = cleanText(name, 64, true);
-        boolean[] changed = { false };
-        MonitorDatabase.transaction(connection, () -> {
+        String cleanName = cleanText(name, 64, true);
+        return MonitorDatabase.transact(connection, () -> {
+            String previous;
+            try (PreparedStatement sql = connection.prepareStatement("SELECT name FROM public_groups WHERE id=?")) {
+                sql.setLong(1, id);
+                try (ResultSet row = sql.executeQuery()) {
+                    if (!row.next()) return false;
+                    previous = row.getString(1);
+                }
+            }
+            if (previous.equals(cleanName)) return true;
             try (PreparedStatement sql = connection.prepareStatement("UPDATE public_groups SET name=? WHERE id=?")) {
                 sql.setString(1, cleanName);
                 sql.setLong(2, id);
-                changed[0] = sql.executeUpdate() != 0;
+                sql.executeUpdate();
             }
-            if (changed[0]) audit(connection, actor, now, "rename_group", Long.toString(id));
+            audit(connection, actor, now, "rename_group", previous + " → " + cleanName);
+            return true;
         });
-        return changed[0];
     }
 
     public static boolean deleteGroup(Connection connection, long id, UUID actor, long now) throws SQLException {
-        return deleteAndAudit(connection, "DELETE FROM public_groups WHERE id=?", id, actor, now, "delete_group");
+        return deleteAndAudit(connection, "DELETE FROM public_groups WHERE id=? RETURNING name", id, actor, now,
+            "delete_group");
     }
 
     public static Map<UUID, Labels> labels(Connection connection) throws SQLException {
@@ -364,16 +373,16 @@ public final class MonitorHistory {
             try (PreparedStatement sql = connection.prepareStatement(
                 "INSERT INTO machine_labels(machine_id,alias,group_id,notes,updated_by,updated_at) VALUES(?,?,?,?,?,?)"
                     + " ON CONFLICT(machine_id) DO UPDATE SET alias=excluded.alias,group_id=excluded.group_id,"
-                    + " notes=excluded.notes,updated_by=excluded.updated_by,updated_at=excluded.updated_at")) {
+                    + " notes=excluded.notes,updated_by=excluded.updated_by,updated_at=excluded.updated_at"
+                    + " WHERE alias IS NOT excluded.alias OR group_id IS NOT excluded.group_id OR notes IS NOT excluded.notes")) {
                 sql.setString(1, machineId.toString());
                 sql.setString(2, cleanAlias);
                 SnapshotHistory.setLong(sql, 3, groupId);
                 sql.setString(4, cleanNotes);
                 sql.setString(5, actor.toString());
                 sql.setLong(6, now);
-                sql.executeUpdate();
+                if (sql.executeUpdate() != 0) audit(connection, actor, now, "set_labels", machineId.toString());
             }
-            audit(connection, actor, now, "set_labels", machineId.toString());
         });
         return new Labels(cleanAlias, groupId, cleanNotes);
     }
@@ -390,14 +399,14 @@ public final class MonitorHistory {
         }
     }
 
-    public static void setFavorite(Connection connection, UUID playerId, UUID machineId, boolean enabled)
+    public static boolean setFavorite(Connection connection, UUID playerId, UUID machineId, boolean enabled)
         throws SQLException {
         String text = enabled ? "INSERT INTO favorites(player_id,machine_id) VALUES(?,?) ON CONFLICT DO NOTHING"
             : "DELETE FROM favorites WHERE player_id=? AND machine_id=?";
         try (PreparedStatement sql = connection.prepareStatement(text)) {
             sql.setString(1, playerId.toString());
             sql.setString(2, machineId.toString());
-            sql.executeUpdate();
+            return sql.executeUpdate() != 0;
         }
     }
 
@@ -433,13 +442,17 @@ public final class MonitorHistory {
                     result[0] = new Silence(row);
                 }
             }
-            audit(connection, actor, now, "set_silence", Long.toString(result[0].id));
+            String scope = machineId == null ? "全服" : "机器 " + machineId;
+            String type = kind == null ? "全部故障" : kind.name();
+            audit(connection, actor, now, "set_silence", scope + " / " + type + " / 至 " + java.time.Instant.ofEpochMilli(until));
         });
         return result[0];
     }
 
     public static boolean deleteSilence(Connection connection, long id, UUID actor, long now) throws SQLException {
-        return deleteAndAudit(connection, "DELETE FROM silences WHERE id=?", id, actor, now, "delete_silence");
+        return deleteAndAudit(connection, "DELETE FROM silences WHERE id=? RETURNING"
+            + " COALESCE('机器 ' || machine_id,'全服') || ' / ' || COALESCE(kind,'全部故障')", id, actor, now,
+            "delete_silence");
     }
 
     public static boolean isSilenced(Connection connection, UUID machineId, FaultObservation.Kind kind, long now)
@@ -458,27 +471,24 @@ public final class MonitorHistory {
 
     public static void audit(Connection connection, UUID actor, long now, String action, String target)
         throws SQLException {
-        try (PreparedStatement sql = connection.prepareStatement(
-            "INSERT INTO audit_events(actor,occurred_at,action,target) VALUES(?,?,?,?)")) {
-            sql.setString(1, actor == null ? "console" : actor.toString());
-            sql.setLong(2, now);
-            sql.setString(3, cleanText(action, 64, true));
-            sql.setString(4, cleanText(target, 256, true));
-            sql.executeUpdate();
-        }
+        ActivityLog.record(connection, actor, null, now, "shared", cleanText(action, 64, true),
+            cleanText(target, 256, true), "done");
     }
 
     private static boolean deleteAndAudit(Connection connection, String text, long id, UUID actor, long now,
         String action) throws SQLException {
-        boolean[] changed = { false };
-        MonitorDatabase.transaction(connection, () -> {
+        return MonitorDatabase.transact(connection, () -> {
+            String target;
             try (PreparedStatement sql = connection.prepareStatement(text)) {
                 sql.setLong(1, id);
-                changed[0] = sql.executeUpdate() != 0;
+                try (ResultSet row = sql.executeQuery()) {
+                    if (!row.next()) return false;
+                    target = row.getString(1);
+                }
             }
-            if (changed[0]) audit(connection, actor, now, action, Long.toString(id));
+            audit(connection, actor, now, action, target);
+            return true;
         });
-        return changed[0];
     }
 
     private static void validateRange(long from, long to) {
@@ -526,7 +536,7 @@ public final class MonitorHistory {
         public final List<T> items;
         public final String nextCursor;
 
-        private Page(List<T> items, String nextCursor) {
+        Page(List<T> items, String nextCursor) {
             this.items = items;
             this.nextCursor = nextCursor;
         }

@@ -5,8 +5,10 @@ export class ApiError extends Error {
 }
 
 export interface User {
-  uuid: string
-  name: string
+  accountId: string
+  username: string
+  playerId?: string | null
+  playerName?: string | null
   role: 'viewer' | 'admin'
   csrfToken: string
 }

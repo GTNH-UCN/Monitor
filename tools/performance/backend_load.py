@@ -52,24 +52,17 @@ class Collector:
 
 
 class WebClient:
-    def __init__(self, port, cookie=None):
-        self.origin = f"http://127.0.0.1:{port}"
+    def __init__(self, port, cookie):
         self.http = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         self.cookie = cookie
 
-    def call(self, route, method="GET"):
-        headers = {"Accept": "application/json"}
-        if self.cookie:
-            headers["Cookie"] = self.cookie
-        if method == "POST":
-            headers["Origin"] = self.origin
-        self.http.request(method, "/api/v1" + route, body=b"" if method == "POST" else None, headers=headers)
+    def call(self, route):
+        self.http.request("GET", "/api/v1" + route, headers={"Accept": "application/json", "Cookie": self.cookie})
         response = self.http.getresponse()
         payload = response.read(4 * 1024 * 1024 + 1)
         if len(payload) > 4 * 1024 * 1024:
             raise ValueError("响应超过 4 MiB")
-        cookies = [v.split(";", 1)[0] for k, v in response.getheaders() if k.lower() == "set-cookie"]
-        return response.status, payload, cookies
+        return response.status, payload
 
     def get(self, route, collector):
         name = route.split("?", 1)[0]
@@ -82,7 +75,7 @@ class WebClient:
             name = "/resources/:id"
         started = time.monotonic()
         try:
-            status, payload, _ = self.call(route)
+            status, payload = self.call(route)
             elapsed = time.monotonic() - started
             if status != 200:
                 collector.record(name, elapsed, len(payload), error=f"HTTP {status}")
@@ -160,21 +153,15 @@ class Fixture:
         self.reader.join(timeout=5)
 
 
-def sign_in(fixture, port, index):
-    client = WebClient(port)
-    try:
-        status, payload, cookies = client.call("/auth/challenges", method="POST")
-        if status != 201:
-            raise RuntimeError(f"创建浏览器挑战失败，HTTP {status}")
-        code = json.loads(payload)["code"]
-        client.cookie = next(cookie for cookie in cookies if cookie.startswith("gtmon_challenge="))
-        fixture.ask(f"LOGIN {UUID(int=10001 + index)} {code} {index}", "CONFIRMED")
-        status, _, cookies = client.call("/auth/challenges/complete", method="POST")
-        if status != 200:
-            raise RuntimeError(f"获取认证会话失败，HTTP {status}")
-        return next(cookie for cookie in cookies if cookie.startswith("gtmon_session="))
-    finally:
-        client.close()
+def register_session(fixture, port, index):
+    username = f"LoadViewer_{index}"
+    token = fixture.ask(f"REGISTER {username}", "SESSION ")
+    cookie = f"gtmon_session={token}"
+    with closing(WebClient(port, cookie)) as client:
+        status, payload = client.call("/auth/me")
+        if status != 200 or json.loads(payload).get("username") != username:
+            raise RuntimeError(f"无法验证 {username} 的网站会话，HTTP {status}")
+    return cookie
 
 
 def simulate_browser(port, index, cookie, collector, end):
@@ -305,7 +292,7 @@ def run(args):
             time.sleep(2)
             idle_last = metrics(fixture.ask("SAMPLE", "METRICS "))
             fixture.ask("SEED", "SEEDED", timeout=180)
-            cookies = [sign_in(fixture, port, index) for index in range(CLIENTS)]
+            cookies = [register_session(fixture, port, index) for index in range(CLIENTS)]
             fixture.ask("START", "STARTED")
             first = None
             final = None

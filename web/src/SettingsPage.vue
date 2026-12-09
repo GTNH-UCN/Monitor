@@ -1,16 +1,17 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
-import { items, message, request, type Group, type Page, type User } from './api'
-import { shortTime, validTheme, type ThemeColors } from './display'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { ApiError, items, message, request, type Group, type Page, type User } from './api'
+import { faultKindOptions, shortTime, validTheme, type ThemeColors } from './display'
 
 type Theme = 'dark' | 'light' | 'custom'
-type Session = { id: string; playerName: string; createdAt: number; expiresAt: number }
-type QQBinding = { enabled?: boolean; bound?: boolean; maskedOpenId?: string; nickname?: string; playerId?: string }
+type Session = { id: string; username: string; createdAt: number; expiresAt: number }
+type QQBinding = { botEnabled?: boolean; available?: boolean; enabled?: boolean; bound?: boolean; maskedOpenId?: string; nickname?: string; playerId?: string }
 type QQGroup = { id: string; name?: string; alias?: string; enabled?: boolean; maskedOpenId?: string }
 type Challenge = { code: string; expiresAt?: number }
-type RuntimeConfig = { web?: { enabled?: boolean; port?: number }; webEnabled?: boolean; webPort?: number; revision?: string }
-const props = defineProps<{ user: User; theme: Theme; palette: ThemeColors; split: number; groups: Group[] }>()
-const emit = defineEmits<{ theme: [theme: Theme, colors?: ThemeColors]; split: [value: number]; logout: []; refresh: [] }>()
+type AlertConfig = { cooldownSeconds: number; aggregateWindowSeconds: number; sendRecovery: boolean; allowedFaultKinds: string[] }
+type RuntimeConfig = { web?: { enabled?: boolean; port?: number }; webEnabled?: boolean; webPort?: number; qq?: AlertConfig }
+const props = defineProps<{ user: User | null; theme: Theme; palette: ThemeColors; split: number; groups: Group[] }>()
+const emit = defineEmits<{ theme: [theme: Theme, colors?: ThemeColors]; split: [value: number]; login: []; logout: []; expired: []; refresh: [] }>()
 const colors = ref<ThemeColors>({ ...props.palette })
 const feedback = ref('')
 const failure = ref('')
@@ -19,7 +20,15 @@ const qqPreferencePending = ref(false)
 let qqPreferenceRevision = 0
 const qqGroups = ref<QQGroup[]>([])
 const sessions = ref<Session[]>([])
+const gameCode = ref<Challenge | null>(null)
 const qqCode = ref<Challenge | null>(null)
+const currentPassword = ref('')
+const newPassword = ref('')
+const passwordPending = ref(false)
+const gamePending = ref(false)
+let gameTimer: ReturnType<typeof setTimeout> | undefined
+let active = true
+let loadSequence = 0
 const groupCode = ref<Challenge | null>(null)
 const config = ref<RuntimeConfig | null>(null)
 const health = ref<unknown>(null)
@@ -29,65 +38,148 @@ const editGroup = ref<Group | null>(null)
 const qqGroupName = ref('')
 const port = ref<number | null>(null)
 const webEnabled = ref(true)
+const alerts = ref<AlertConfig | null>(null)
+const validAlerts = computed(() => {
+  const value = alerts.value
+  return value && Number.isInteger(value.cooldownSeconds) && value.cooldownSeconds >= 1 && value.cooldownSeconds <= 86400
+    && Number.isInteger(value.aggregateWindowSeconds) && value.aggregateWindowSeconds >= 0 && value.aggregateWindowSeconds <= 120
+})
 
 watch(() => props.palette, value => { colors.value = { ...value } })
 
 async function load() {
+  const user = props.user
+  if (!user) return
+  const epoch = ++loadSequence
   const qqRevision = qqPreferencePending.value ? null : qqPreferenceRevision
   const data = await Promise.allSettled([
-    qqRevision === null ? Promise.resolve(null) : request<QQBinding>('/me/qq'),
-    props.user.role === 'admin' ? request<QQGroup[] | Page<QQGroup>>('/admin/qq/groups') : Promise.resolve([]),
-    props.user.role === 'admin' ? request<Session[]>('/admin/sessions') : Promise.resolve([]),
-    props.user.role === 'admin' ? request<RuntimeConfig>('/admin/config') : Promise.resolve(null),
-    props.user.role === 'admin' ? request<unknown>('/admin/health') : Promise.resolve(null),
-    props.user.role === 'admin' ? request<QQBinding[] | Page<QQBinding>>('/admin/qq/bindings') : Promise.resolve([]),
+    qqRevision === null || !user.playerId ? Promise.resolve(null) : request<QQBinding>('/me/qq'),
+    user.role === 'admin' ? request<QQGroup[] | Page<QQGroup>>('/admin/qq/groups') : Promise.resolve([]),
+    user.role === 'admin' ? request<Session[]>('/admin/sessions') : Promise.resolve([]),
+    user.role === 'admin' ? request<RuntimeConfig>('/admin/config') : Promise.resolve(null),
+    user.role === 'admin' ? request<unknown>('/admin/health') : Promise.resolve(null),
+    user.role === 'admin' ? request<QQBinding[] | Page<QQBinding>>('/admin/qq/bindings') : Promise.resolve([]),
   ] as const)
-  const [personal, groups, active, settings, status, known] = data
+  if (!active || loadSequence !== epoch) return
+  if (data.some(result => result.status === 'rejected' && result.reason instanceof ApiError && result.reason.status === 401)) {
+    emit('expired')
+    return
+  }
+  const [personal, groups, sessionResult, settings, status, known] = data
   if (qqRevision === qqPreferenceRevision) qq.value = personal.status === 'fulfilled' ? personal.value : null
   qqGroups.value = groups.status === 'fulfilled' ? items(groups.value) : []
-  sessions.value = active.status === 'fulfilled' ? active.value : []
+  sessions.value = sessionResult.status === 'fulfilled' ? sessionResult.value : []
   config.value = settings.status === 'fulfilled' ? settings.value : null
   port.value = config.value?.web?.port ?? config.value?.webPort ?? null
   webEnabled.value = config.value?.web?.enabled ?? config.value?.webEnabled ?? true
+  alerts.value = config.value?.qq ? { ...config.value.qq, allowedFaultKinds: [...config.value.qq.allowedFaultKinds] } : null
   health.value = status.status === 'fulfilled' ? status.value : null
   bindings.value = known.status === 'fulfilled' ? items(known.value) : []
 }
 
+function showFailure(ex: unknown) {
+  if (!active) return
+  if (ex instanceof ApiError && ex.status === 401) emit('expired')
+  else failure.value = message(ex)
+}
+
 async function act<T>(path: string, method: string, data?: unknown, readBack = true) {
+  const token = props.user?.csrfToken
+  if (!token) return null
   feedback.value = ''
   failure.value = ''
   try {
-    const result = await request<T>(path, method, props.user.csrfToken, data)
+    const result = await request<T>(path, method, token, data)
+    if (!active) return null
     feedback.value = '操作已提交'
-    if (readBack) { await load(); emit('refresh') }
+    if (readBack) {
+      await load()
+      if (active) emit('refresh')
+    }
     return result
   } catch (ex) {
-    failure.value = message(ex)
+    showFailure(ex)
     return null
   }
+}
+
+async function requestGameCode() {
+  if (gamePending.value) return
+  clearTimeout(gameTimer)
+  gamePending.value = true
+  try {
+    gameCode.value = await act<Challenge>('/me/minecraft/challenges', 'POST', undefined, false)
+    if (active && gameCode.value) gameTimer = setTimeout(completeGameBinding, 1000)
+  } finally { gamePending.value = false }
+}
+
+async function completeGameBinding() {
+  const token = props.user?.csrfToken
+  if (!active || !token || !gameCode.value) return
+  if ((gameCode.value.expiresAt ?? 0) <= Date.now()) {
+    gameCode.value = null
+    failure.value = '绑定码已过期，请生成新码。'
+    return
+  }
+  try {
+    const response = await request<{status: 'pending' | 'bound'}>('/me/minecraft/challenges/complete', 'POST', token)
+    if (!active) return
+    failure.value = ''
+    if (response.status === 'bound') {
+      gameCode.value = null
+      feedback.value = '游戏 ID 已绑定'
+      emit('refresh')
+      return
+    }
+    gameTimer = setTimeout(completeGameBinding, 1500)
+  } catch (ex) {
+    if (!active) return
+    showFailure(ex)
+    if (!(ex instanceof ApiError) || ex.status >= 500 || ex.status === 429) {
+      gameTimer = setTimeout(completeGameBinding, 3500)
+    } else gameCode.value = null
+  }
+}
+
+async function changePassword() {
+  const token = props.user?.csrfToken
+  if (!token || passwordPending.value) return
+  failure.value = ''
+  passwordPending.value = true
+  try {
+    await request('/me/password', 'PATCH', token, { currentPassword: currentPassword.value, password: newPassword.value })
+    currentPassword.value = ''
+    newPassword.value = ''
+    if (active) emit('expired')
+  } catch (ex) { showFailure(ex) }
+  finally { passwordPending.value = false }
 }
 
 async function getQqCode() {
   qqCode.value = await act<Challenge>('/me/qq/challenges', 'POST', undefined, false)
 }
 async function saveQqPreference(enabled: boolean) {
-  if (!qq.value?.bound || qqPreferencePending.value) return
-  const csrf = props.user.csrfToken
+  const csrf = props.user?.csrfToken
+  if (!csrf || !qq.value?.bound || qqPreferencePending.value) return
   qqPreferencePending.value = true
   qqPreferenceRevision++
   feedback.value = ''
   failure.value = ''
   try {
     const binding = await request<QQBinding>('/me/qq/preferences', 'PATCH', csrf, { enabled })
+    if (!active) return
     qq.value = binding
     if (binding.bound && binding.enabled === enabled) feedback.value = '通知偏好已保存'
     else failure.value = '通知偏好未保存，请检查当前绑定状态。'
   } catch (ex) {
-    failure.value = message(ex)
-    try {
-      qq.value = await request<QQBinding>('/me/qq')
-    } catch {
-      failure.value += ' 未能重新读取绑定状态。'
+    showFailure(ex)
+    if (!(ex instanceof ApiError && ex.status === 401) && active) {
+      try {
+        qq.value = await request<QQBinding>('/me/qq')
+      } catch (readError) {
+        if (readError instanceof ApiError && readError.status === 401) showFailure(readError)
+        else failure.value += ' 未能重新读取绑定状态。'
+      }
     }
   } finally {
     qqPreferencePending.value = false
@@ -103,12 +195,23 @@ async function saveGroup() {
   if (!failure.value) { groupName.value = ''; editGroup.value = null }
 }
 
-onMounted(load)
+async function saveAlerts() {
+  if (!alerts.value || !validAlerts.value) return
+  const { cooldownSeconds, aggregateWindowSeconds, sendRecovery, allowedFaultKinds } = alerts.value
+  await act('/admin/config', 'PATCH', { qq: { cooldownSeconds, aggregateWindowSeconds, sendRecovery, allowedFaultKinds } })
+}
+
+watch(() => props.user?.playerId, load, { immediate: true })
+onBeforeUnmount(() => {
+  active = false
+  clearTimeout(gameTimer)
+})
 </script>
 
 <template>
   <section class="settings-layout">
-    <div class="settings-toolbar"><h1>设置</h1><button class="quiet" @click="$emit('logout')">退出登录</button></div>
+    <div class="settings-toolbar"><h1>设置</h1><button v-if="user" class="quiet" @click="$emit('logout')">退出登录</button>
+      <button v-else class="quiet" @click="$emit('login')">登录</button></div>
     <p v-if="failure" class="warning" role="alert">{{ failure }}</p>
     <p v-if="feedback" class="save-hint" role="status">{{ feedback }}</p>
 
@@ -132,37 +235,65 @@ onMounted(load)
       </label>
     </article>
 
-    <article class="settings-card panel">
-      <h2>QQ 通知</h2>
-      <p>{{ qq?.bound || qq?.maskedOpenId || qq?.nickname ? '已绑定 ' + (qq.nickname ?? qq.maskedOpenId ?? '') : '当前未绑定' }}</p>
-      <button :disabled="qq === null" @click="getQqCode">获取绑定码</button>
-      <button v-if="qq?.bound || qq?.maskedOpenId" class="quiet" :disabled="qqPreferencePending" @click="act('/me/qq', 'DELETE')">解除绑定</button>
-      <div v-if="qqCode" class="binding-code">
-        <p>在 QQ 私聊机器人发送下列指令。</p>
-        <code>/绑定 {{ qqCode.code }}</code>
-        <p class="muted">{{ qqCode.expiresAt ? '有效至 ' + shortTime(qqCode.expiresAt) : '绑定码十分钟内有效' }}</p>
-        <button class="small" @click="load">刷新绑定状态</button>
+    <article v-if="user" class="settings-card panel">
+      <h2>我的账号</h2>
+      <p>用户名：{{ user.username }}</p>
+      <p v-if="user.playerId">游戏 ID：{{ user.playerName ?? user.playerId }}</p>
+      <div v-else class="binding-code">
+        <div v-if="gameCode" class="binding-code">
+          <p>在游戏内输入指令，证明游戏账号归属。</p>
+          <code>/gtmon account bind {{ gameCode.code }}</code>
+          <p class="muted" role="status">等待确认 · 有效至 {{ shortTime(gameCode.expiresAt) }}</p>
+        </div>
+        <div class="action-row"><button class="quiet" :disabled="gamePending || !!gameCode" @click="requestGameCode">绑定游戏 ID</button></div>
       </div>
-      <label v-if="qq" class="checkbox-line"><input type="checkbox" :checked="qq.enabled === true"
-        :disabled="!qq.bound || qqPreferencePending" @click.prevent="saveQqPreference(qq.enabled !== true)">接收私聊告警</label>
-      <p v-else class="muted">通知模块暂不可用。</p>
+      <details>
+        <summary>修改密码</summary>
+        <form class="form-stack password-form" @submit.prevent="changePassword">
+          <label>当前密码<input v-model="currentPassword" type="password" autocomplete="current-password" maxlength="128" required></label>
+          <label>新密码<input v-model="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+          <p class="muted">保存后需要重新登录。</p>
+          <div class="action-row"><button class="primary" :disabled="passwordPending" type="submit">保存密码</button></div>
+        </form>
+      </details>
     </article>
 
-    <template v-if="user.role === 'admin'">
-      <article class="settings-card panel">
-        <h2>机器分组</h2>
-        <form class="action-row" @submit.prevent="saveGroup">
-          <input v-model.trim="groupName" maxlength="48" aria-label="分组名称" placeholder="分组名称">
-          <button class="primary" type="submit" :disabled="!groupName">{{ editGroup ? '保存名称' : '创建分组' }}</button>
-          <button v-if="editGroup" type="button" @click="editGroup = null; groupName = ''">取消</button>
-        </form>
-        <ul class="settings-list">
-          <li v-for="group in groups" :key="group.id">
-            <span>{{ group.name }}</span><button class="small quiet" @click="editGroup = group; groupName = group.name">改名</button>
-            <button class="small quiet" @click="act('/groups/' + group.id, 'DELETE')">删除分组</button>
-          </li>
-        </ul>
-      </article>
+    <article v-if="user" class="settings-card panel">
+      <h2>QQ 通知</h2>
+      <p v-if="!user.playerId" class="muted">绑定游戏 ID 后可关联 QQ。</p>
+      <template v-else>
+        <p v-if="qq?.botEnabled === false" class="muted">QQ 机器人已关闭。</p>
+        <p v-else-if="qq?.bound && qq.available === false" class="muted">这个 QQ 暂时无法接收通知。</p>
+        <p>{{ qq?.bound || qq?.maskedOpenId || qq?.nickname ? '已绑定 ' + (qq.nickname ?? qq.maskedOpenId ?? '') : '当前未绑定' }}</p>
+        <button :disabled="!qq || qq.botEnabled === false" @click="getQqCode">获取绑定码</button>
+        <button v-if="qq?.bound || qq?.maskedOpenId" class="quiet" :disabled="qqPreferencePending" @click="act('/me/qq', 'DELETE')">解除绑定</button>
+        <div v-if="qqCode" class="binding-code">
+          <p>在 QQ 私聊机器人发送下列指令。</p>
+          <code>/绑定 {{ qqCode.code }}</code>
+          <p class="muted">{{ qqCode.expiresAt ? '有效至 ' + shortTime(qqCode.expiresAt) : '绑定码十分钟内有效' }}</p>
+          <button class="small" @click="load">刷新绑定状态</button>
+        </div>
+        <label v-if="qq" class="checkbox-line"><input type="checkbox" :checked="qq.enabled === true"
+          :disabled="!qq.bound || qqPreferencePending" @click.prevent="saveQqPreference(qq.enabled !== true)">接收私聊告警</label>
+        <p v-else class="muted">通知模块暂不可用。</p>
+      </template>
+    </article>
+
+    <article v-if="user" class="settings-card panel">
+      <h2>机器分组</h2>
+      <form class="action-row" @submit.prevent="saveGroup">
+        <input v-model.trim="groupName" maxlength="48" aria-label="分组名称" placeholder="分组名称">
+        <button class="primary" type="submit" :disabled="!groupName">{{ editGroup ? '保存名称' : '创建分组' }}</button>
+        <button v-if="editGroup" type="button" @click="editGroup = null; groupName = ''">取消</button>
+      </form>
+      <ul class="settings-list">
+        <li v-for="group in groups" :key="group.id">
+          <span>{{ group.name }}</span><button class="small quiet" @click="editGroup = group; groupName = group.name">改名</button>
+          <button class="small quiet" @click="act('/groups/' + group.id, 'DELETE')">删除分组</button>
+        </li>
+      </ul>
+    </article>
+    <template v-if="user?.role === 'admin'">
       <article class="settings-card panel">
         <h2>告警群组</h2>
         <form class="action-row" @submit.prevent="getGroupCode">
@@ -194,11 +325,28 @@ onMounted(load)
         <p v-else class="muted">配置服务暂不可用。</p>
         <details v-if="health"><summary>模块状态</summary><pre class="health-state">{{ JSON.stringify(health, null, 2) }}</pre></details>
       </article>
+      <article v-if="alerts" class="settings-card panel">
+        <h2>全服 QQ 告警</h2>
+        <form class="form-stack" @submit.prevent="saveAlerts">
+          <label>同机器同故障的冷却时间（秒）<input v-model.number="alerts.cooldownSeconds" type="number"
+            required min="1" max="86400" step="1"></label>
+          <label>消息聚合窗口（秒）<input v-model.number="alerts.aggregateWindowSeconds" type="number"
+            required min="0" max="120" step="1"></label>
+          <label class="checkbox-line"><input v-model="alerts.sendRecovery" type="checkbox">发送故障恢复通知</label>
+          <fieldset class="fault-kind-options">
+            <legend>推送的故障类型</legend>
+            <label v-for="[value, name] in faultKindOptions" :key="value" class="checkbox-line">
+              <input v-model="alerts.allowedFaultKinds" type="checkbox" :value="value">{{ name }}
+            </label>
+          </fieldset>
+          <div class="action-row"><button type="submit" class="primary" :disabled="!validAlerts">保存告警设置</button></div>
+        </form>
+      </article>
       <article class="settings-card panel">
         <h2>有效会话</h2>
         <ul v-if="sessions.length" class="settings-list">
           <li v-for="session in sessions" :key="session.id">
-            <strong>{{ session.playerName }}</strong><time>{{ shortTime(session.expiresAt) }}</time>
+            <strong>{{ session.username }}</strong><time>{{ shortTime(session.expiresAt) }}</time>
             <button class="small quiet" @click="act('/admin/sessions/' + session.id, 'DELETE')">撤销</button>
           </li>
         </ul>

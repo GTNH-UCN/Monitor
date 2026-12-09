@@ -12,6 +12,8 @@ const faultLabels: Record<string, string> = {
   overheat: '过热', computation_loss: '算力不足', consumable_missing: '缺少耗材', other: '其他故障',
 }
 
+export const faultKindOptions = Object.entries(faultLabels).map(([kind, label]) => [kind.toUpperCase(), label] as const)
+
 const deliveryLabels: Record<string, string> = {
   sent: '已送达', pending: '排队中', sending: '发送中', retry: '等待重试', collecting: '正在合并',
   rejected: '拒绝发送', target_unavailable: '目标暂不可用', delivery_unknown: '送达未知', suppressed: '冷却抑制',

@@ -55,16 +55,21 @@ final class MonitorCommands extends CommandBase {
         UUID player = sender == server ? null : ((EntityPlayerMP) sender).getUniqueID();
         try {
             if (args.length == 0 || "help".equals(args[0])) {
-                reply(sender, "玩家指令：/gtmon login <登录码>，/gtmon qq <bind|status|unbind>");
+                reply(sender, "玩家指令：/gtmon account bind <绑定码>，/gtmon qq <bind|status|unbind>");
                 if (isAdmin(player)) reply(sender, "管理指令：/gtmon <status|reload|config|coverage|web|storage|qq>");
-                if (player == null) reply(sender, "控制台专用：/gtmon admin <grant|revoke|list> [UUID]");
+                if (player == null) reply(sender, "控制台专用：/gtmon admin <grant|revoke|list> [UUID]，/gtmon account reset <用户名>");
                 return;
             }
-            if ("login".equals(args[0])) {
-                if (args.length != 2 || player == null) throw new WrongUsageException("/gtmon login <登录码>");
-                DashboardAuth auth = runtime.auth();
-                boolean confirmed = auth != null && auth.confirm(args[1], player, sender.getCommandSenderName());
-                reply(sender, confirmed ? "登录已确认，请返回网页" : "登录码无效、已使用或已过期");
+            if ("account".equals(args[0])) {
+                if (args.length == 3 && "bind".equals(args[1]) && player != null) {
+                    boolean confirmed = runtime.auth().confirm(args[2], player, sender.getCommandSenderName());
+                    reply(sender, confirmed ? "身份已确认，请返回网页完成绑定" : "绑定码无效、已使用或已过期");
+                } else if (args.length == 3 && "reset".equals(args[1]) && sender == server) {
+                    complete(sender, runtime.write(sql -> runtime.auth().issueReset(sql, args[2])),
+                        code -> "请私下交给该用户，重置码 15 分钟内有效：" + code);
+                } else {
+                    throw new WrongUsageException(player == null ? "/gtmon account reset <用户名>" : "/gtmon account bind <码>");
+                }
                 return;
             }
             if ("qq".equals(args[0]) && args.length > 1) {
@@ -85,7 +90,7 @@ final class MonitorCommands extends CommandBase {
                     if (runtime.storageError() != null) reply(sender, runtime.storageError());
                     break;
                 case "reload":
-                    complete(sender, runtime.reload(() -> isAdmin(player)), Function.identity());
+                    complete(sender, runtime.reload(player, () -> isAdmin(player)), Function.identity());
                     break;
                 case "config":
                     config(sender, player, args);
@@ -95,11 +100,11 @@ final class MonitorCommands extends CommandBase {
                     break;
                 case "web":
                     if (args.length != 2 || !"restart".equals(args[1])) throw new WrongUsageException("/gtmon web restart");
-                    complete(sender, runtime.restartWeb(() -> isAdmin(player)), Function.identity());
+                    complete(sender, runtime.restartWeb(player, () -> isAdmin(player)), Function.identity());
                     break;
                 case "storage":
                     if (args.length != 2 || !"backup".equals(args[1])) throw new WrongUsageException("/gtmon storage backup");
-                    complete(sender, runtime.backup(() -> isAdmin(player)), path -> "已生成 " + path.getFileName());
+                    complete(sender, runtime.backup(player, () -> isAdmin(player)), path -> "已生成 " + path.getFileName());
                     break;
                 case "admin":
                     if (sender != server) throw new IllegalArgumentException("授权管理只允许真实服务器控制台使用");
@@ -136,7 +141,7 @@ final class MonitorCommands extends CommandBase {
             case "test":
                 requireAdmin(player);
                 if (args.length != 3) throw new WrongUsageException("/gtmon qq test <群目标或游戏 UUID>");
-                complete(sender, runtime.qq().test(args[2], () -> isAdmin(player)), value -> "测试投递结果：" + value.state);
+                complete(sender, runtime.qq().test(args[2], () -> isAdmin(player), player, player == null ? null : sender.getCommandSenderName()), value -> "测试投递结果：" + value.state);
                 break;
             default: throw new WrongUsageException("/gtmon qq <bind|status|unbind|group-code|test>");
         }
@@ -163,7 +168,7 @@ final class MonitorCommands extends CommandBase {
                 } catch (JsonParseException ex) {
                     decoded = new JsonPrimitive(data);
                 }
-                complete(sender, runtime.setting(args[2], decoded, () -> isAdmin(player)), Function.identity());
+                complete(sender, runtime.setting(args[2], decoded, player, () -> isAdmin(player)), Function.identity());
                 break;
             default: throw new WrongUsageException("/gtmon config <get|set> <参数> [值]");
         }
@@ -180,7 +185,7 @@ final class MonitorCommands extends CommandBase {
             throw new WrongUsageException("/gtmon admin <grant|revoke|list> [UUID]");
         }
         UUID target = UUID.fromString(args[2]);
-        complete(sender, runtime.submit(() -> auth.setAdmin(target, "grant".equals(args[1]))),
+        complete(sender, runtime.write(sql -> auth.setAdmin(sql, target, "grant".equals(args[1]))),
             changed -> changed ? "已更新管理员授权" : "管理员授权无需修改");
     }
 

@@ -74,12 +74,12 @@ class MonitorRuntimeTest {
         try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
             MonitorRuntime.await(runtime.reload());
             assertThrows(SecurityException.class,
-                () -> MonitorRuntime.await(runtime.setting("web.enabled", new JsonPrimitive(true), () -> false)));
+                () -> MonitorRuntime.await(runtime.setting("web.enabled", new JsonPrimitive(true), null, () -> false)));
             assertThrows(java.io.IOException.class,
-                () -> MonitorRuntime.await(runtime.setting("web.port", new JsonPrimitive(0), () -> true)));
+                () -> MonitorRuntime.await(runtime.setting("web.port", new JsonPrimitive(0), null, () -> true)));
             assertFalse(runtime.config().webEnabled);
             assertEquals(initial, new String(Files.readAllBytes(config), StandardCharsets.UTF_8));
-            MonitorRuntime.await(runtime.setting("sampling.intervalMs", new JsonPrimitive(2000), () -> true));
+            MonitorRuntime.await(runtime.setting("sampling.intervalMs", new JsonPrimitive(2000), null, () -> true));
             assertEquals(2000, runtime.config().samplingIntervalMs);
             assertTrue(new String(Files.readAllBytes(config), StandardCharsets.UTF_8).contains("2000"));
         }

@@ -23,11 +23,13 @@ Gradle 会从锁文件安装网页依赖并将 Vue 产物打包。Node 位于独
 
 ## 网页与权限
 
-默认监听 `http://127.0.0.1:18080/`，在服务器本机使用或通过 SSH 本地转发访问。打开网页并生成一次性码后，在游戏内执行 `/gtmon login <码>`。只有 Minecraft 正版验证后的玩家身份可以在游戏内确认。玩家登录后可查看全服机器与故障，设置个人收藏和 QQ 绑定。
+默认监听 `http://127.0.0.1:18080/`，在服务器本机使用或通过 SSH 本地转发访问。打开网页即可查看机器、配方、故障、静音规则和历史统计。通过 Tailnet 访问时，由同机 HTTPS 反向代理转发，`web.publicBaseUrl` 填写该 HTTPS 地址，玩家的访问范围由 Tailnet ACL 控制。雨云服务器启停只走 MCSManager 面板。
 
-监控管理员按 UUID 独立授权。首次由真实服务器控制台执行 `gtmon admin grant <游戏 UUID>`。`gtmon admin revoke <UUID>` 撤销权限，`gtmon admin list` 查看名单。管理员可编辑分组、标签、告警确认与静音，管理配置与 QQ 目标。MC 的 OP 权限不会授予监控权限。
+在网页注册并登录后，可以收藏机器、编辑共享标签和分组、确认故障、创建或取消机器及全服静音。静音暂停匹配的 QQ 通知，网页继续显示故障。在「我的账号」生成一次性码，由通过 Minecraft 正版验证的玩家在游戏内执行 `/gtmon account bind <码>`。绑定游戏身份后可在网页绑定 QQ。需要找回密码时，请服务器管理员提供控制台生成的一次性重置码，在网页登录入口重置。
 
-公网入口可以配置 `web.publicBaseUrl` 为经过确认的 HTTPS 源站地址，保留应用监听在回环地址，并由同机 HTTPS 反向代理转发。雨云服务器部署和域名配置见实施计划，服务器启停操作只走 MCSManager 面板。
+监控管理员按游戏 UUID 独立授权。真实服务器控制台执行 `gtmon admin grant <游戏 UUID>` 授权，`gtmon admin revoke <游戏 UUID>` 撤销，`gtmon admin list` 查看名单。网站账号绑定获授权的游戏 UUID 后，可以管理配置、QQ 目标、投递诊断和用户会话。游戏 OP 与监控权限分别授予。
+
+登录用户可查看共享操作日志和自己的个人操作日志。管理操作日志及其他账号的个人操作日志仅管理员可查。管理员执行故障确认等共享操作时，记录进入共享操作日志。日志保留期限随 `history.dailyRetentionDays` 设置，默认 180 天。
 
 ## 配置与常用指令
 
@@ -45,6 +47,8 @@ Gradle 会从锁文件安装网页依赖并将 Vue 产物打包。Node 位于独
 | 指令 | 用途 |
 | --- | --- |
 | `/gtmon help` | 查看当前角色可用指令 |
+| `/gtmon account bind <码>` | 验证网站账号所绑定的游戏身份 |
+| `gtmon account reset <网站用户名>` | 在真实服务器控制台生成网站密码重置码 |
 | `/gtmon status` | 查看 HTTP、数据库、机器和 QQ 状态 |
 | `/gtmon config get <组.字段>` | 查看有效设置 |
 | `/gtmon config set <组.字段> <值>` | 校验、保存并热应用配置 |
@@ -56,15 +60,15 @@ Gradle 会从锁文件安装网页依赖并将 Vue 产物打包。Node 位于独
 | `/gtmon qq group-code [群别名]` | 管理员创建群登记码 |
 | `/gtmon qq test <群别名或游戏 UUID>` | 向已启用目标发送显式标记的测试通知 |
 
-数据库目录可通过 `storage.dataDirectory` 指定，需位于 MC 目录外。修改目录需离线迁移。SQLite 在线数据库不纳入 World 的直接文件归档。监控备份进入数据目录中的 `backups`，按本 MOD 的配置轮换。
+数据库目录可通过 `storage.dataDirectory` 指定，需位于 MC 目录外。修改目录需离线迁移。网站账号及操作日志与监控数据一起持久化到 `monitor.db`。从旧的游戏登录码版本升级时，旧管理员授权保留，旧网站会话失效，绑定相同游戏 UUID 后可恢复其收藏与 QQ 关联。SQLite 在线数据库不纳入 World 的直接文件归档。监控备份进入数据目录中的 `backups`，按本 MOD 的配置轮换。
 
 ## QQ 官方机器人
 
 在已决定启用机器人且确认该 AppID 的事件消费归属后，在实例的 `config/gtnhmonitor-secrets.json` 写入 `appId` 和 `clientSecret` 两个字符串字段。Linux 只授予文件所有者读写权限。密钥不出现在普通配置、控制台指令或网页。配置 `qq.enabled` 后执行 `/gtmon reload`。QQ 使用出站 WSS 接收事件，经 HTTPS 发送主动消息。
 
-- 玩家执行 `/gtmon qq bind` 后在 QQ 私聊机器人发送 `/绑定 <码>`。也可在已登录网页申请绑定码。
+- 玩家执行 `/gtmon qq bind` 后在 QQ 私聊机器人发送 `/绑定 <码>`。也可在关联了游戏身份的网站账号中申请绑定码。
 - 管理员创建群登记码，由目标 QQ 群的群主或管理员在群内发送 `@机器人 /绑定群 <码>`。群须允许机器人主动发送。
-- `qq.route` 可选 `disabled`、`group_only`、`private_only`、`online_private_fallback_group`。默认先通知当前在线且已绑定玩家，无可用对象或全部确认未送达时发群。结果未知会显示在网页，避免重复推送。
+- `qq.route` 可选 `disabled`、`group_only`、`private_only`、`online_private_fallback_group`。默认先通知当前在线且已绑定玩家，无可用对象或全部确认未送达时发群。结果未知会显示在管理员的投递诊断中，避免重复推送。
 - 同一机器、故障类别和接收者默认 10 分钟最多一次故障通知。历史仍保留实际故障。恢复通知发给此前成功收到该故障且仍启用接收的目标。
 
 ## 采集范围与显示资源

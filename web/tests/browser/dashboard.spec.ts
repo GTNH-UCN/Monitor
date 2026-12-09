@@ -12,11 +12,13 @@ const fault = {
   startedAt: 1796716688000,
 }
 
-async function mockMonitor(page: Page, initiallySignedIn = true) {
+async function mockMonitor(page: Page, initiallySignedIn = true, role: 'viewer' | 'admin' = 'viewer') {
   let signedIn = initiallySignedIn
   let favorite = false
   let mixedRevocation = false
   let secondAccount = false
+  let linked = initiallySignedIn
+  let confirmed = false
   async function json(route: Route, value: unknown, status = 200) { await route.fulfill({ json: value, status }) }
   await page.route('**/api/v1/**', async route => {
     const url = new URL(route.request().url())
@@ -24,16 +26,29 @@ async function mockMonitor(page: Page, initiallySignedIn = true) {
     switch (endpoint) {
       case '/auth/me':
         return signedIn
-          ? json(route, secondAccount ? { uuid: 'ccb0a2f5-3e4d-4f86-9c31-f4f62a3960c6', name: 'Beth', role: 'viewer', csrfToken: 'second-token' }
-            : { uuid: machine.machineId, name: 'Alisa', role: 'viewer', csrfToken: 'fixture-token' })
+          ? json(route, secondAccount ? { accountId: 'ccb0a2f5-3e4d-4f86-9c31-f4f62a3960c6', username: 'Beth', role, csrfToken: 'second-token' }
+            : { accountId: 'feb9f13d-434a-487f-b81d-d3e231d88d02', username: 'Alisa', role, csrfToken: 'fixture-token',
+              playerId: linked ? machine.machineId : null, playerName: linked ? 'AlisaMC' : null })
           : json(route, { message: '请登录' }, 401)
-      case '/auth/challenges': return json(route, { code: 'TESTCODE', expiresAt: Date.now() + 300000 }, 201)
-      case '/auth/challenges/complete': {
+      case '/auth/login':
+      case '/auth/register':
+        expect(route.request().method()).toBe('POST')
+        expect(route.request().postDataJSON()).toEqual({ username: secondAccount ? 'Beth' : 'Alisa', password: 'test-password' })
         signedIn = true
-        return json(route, { status: 'signed_in' })
-      }
+        return route.fulfill({ status: 204 })
+      case '/auth/logout':
+        signedIn = false
+        return route.fulfill({ status: 204 })
+      case '/auth/password/reset':
+        expect(route.request().postDataJSON()).toEqual({ username: 'Alisa', code: 'RESETCODE', password: 'test-password' })
+        return route.fulfill({ status: 204 })
+      case '/me/minecraft/challenges':
+        return json(route, { code: 'BINDCODE', expiresAt: Date.now() + 300000 }, 201)
+      case '/me/minecraft/challenges/complete':
+        if (confirmed) linked = true
+        return json(route, { status: confirmed ? 'bound' : 'pending' })
       case '/overview': return json(route, { discovered: 1, loaded: 1, running: 1, faulted: 1, updatedAt: machine.observedAt })
-      case '/machines': return mixedRevocation ? json(route, { message: '请登录' }, 401) : json(route, { items: [machine], total: 1 })
+      case '/machines': return json(route, { items: [machine], total: 1 })
       case '/machines/' + machine.machineId: return json(route, machine)
       case '/machines/' + machine.machineId + '/history':
         return json(route, { buckets: [{ startedAt: machine.observedAt, observedMs: 1000, runningMs: 250 }] })
@@ -46,7 +61,11 @@ async function mockMonitor(page: Page, initiallySignedIn = true) {
           machineRanks: [{ machineId: machine.machineId, name: machine.name, faultCount: 3 }] })
       }
       case '/groups': return json(route, [])
-      case '/me/favorites': return secondAccount ? json(route, { message: '收藏暂不可用' }, 503) : json(route, favorite ? [machine.machineId] : [])
+      case '/silences': return json(route, [])
+      case '/me/qq': return json(route, {})
+      case '/me/favorites':
+        if (mixedRevocation || !signedIn) return json(route, { message: '请登录' }, 401)
+        return secondAccount ? json(route, { message: '收藏暂不可用' }, 503) : json(route, favorite ? [machine.machineId] : [])
       case '/me/favorites/' + machine.machineId:
         expect(route.request().headers()['x-csrf-token']).toBe('fixture-token')
         favorite = route.request().method() === 'PUT'
@@ -55,17 +74,24 @@ async function mockMonitor(page: Page, initiallySignedIn = true) {
     }
   })
   return {
+    confirmGameAccount() { confirmed = true },
     revokeWhileProfileResponds() { mixedRevocation = true },
     nextLoginAsAnotherAccount() { mixedRevocation = false; signedIn = false; secondAccount = true },
   }
 }
 
-test('登录后可搜索、查看详情、收藏，并在刷新后保留选择', async ({ page }) => {
+async function login(page: Page, name: 'Alisa' | 'Beth' = 'Alisa') {
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('用户名').fill(name)
+  await dialog.getByLabel('密码', { exact: true }).fill('test-password')
+  await dialog.getByRole('button', { name: '登录', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  await expect(page.getByRole('button', { name, exact: true })).toBeVisible()
+}
+
+test('访客可搜索和查看实时配方，登录收藏后保留筛选与选择', async ({ page }) => {
   await mockMonitor(page, false)
   await page.goto('/')
-  await expect(page.getByRole('heading', { name: '游戏身份登录' })).toBeVisible()
-  await page.getByRole('button', { name: '生成登录码' }).click()
-  await expect(page.getByText('/gtmon login TESTCODE')).toBeVisible()
   await page.getByRole('searchbox', { name: '搜索机器' }).fill('zhengqi')
   const machineButton = page.getByRole('button', { name: /大型蒸汽研磨机.*运行中/ })
   await expect(machineButton).toBeVisible()
@@ -75,24 +101,75 @@ test('登录后可搜索、查看详情、收藏，并在刷新后保留选择',
   await expect(page.getByRole('region', { name: '本轮待输出' }).getByText('本轮富集铜矿粉')).toBeVisible()
   await expect(page.getByRole('img', { name: '运行率变化趋势' }).locator('canvas').first()).toBeVisible()
   await expect(page.getByText('9,007,199,254,740,993')).toBeVisible()
-  await page.getByRole('button', { name: '收藏 大型蒸汽研磨机', exact: true }).click()
+  const favorite = page.getByRole('button', { name: '收藏 大型蒸汽研磨机', exact: true })
+  await favorite.click()
+  await login(page)
+  await favorite.click()
   await expect(page.getByRole('button', { name: '取消收藏 大型蒸汽研磨机' })).toBeVisible()
   await page.getByRole('button', { name: '刷新', exact: true }).click()
   await expect(machineButton).toHaveAttribute('aria-pressed', 'true')
   await expect(page.getByRole('searchbox', { name: '搜索机器' })).toHaveValue('zhengqi')
 })
 
-test('会话撤销后忽略并发旧响应，换号后不复用上个账号收藏', async ({ page }) => {
+test('会话撤销后保留监控选择，换号后不复用上个账号收藏', async ({ page }) => {
   const account = await mockMonitor(page)
   await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeVisible()
+  const machineButton = page.getByRole('button', { name: /大型蒸汽研磨机.*运行中/ })
+  await machineButton.click()
   await page.getByRole('button', { name: '收藏 大型蒸汽研磨机', exact: true }).click()
   await expect(page.getByRole('button', { name: '取消收藏 大型蒸汽研磨机' })).toBeVisible()
   account.revokeWhileProfileResponds()
   await page.getByRole('button', { name: '刷新', exact: true }).click()
-  await expect(page.getByRole('heading', { name: '游戏身份登录' })).toBeVisible()
-  account.nextLoginAsAnotherAccount()
-  await page.getByRole('button', { name: '生成登录码' }).click()
+  await expect(page.getByRole('button', { name: '登录', exact: true })).toBeVisible()
+  await expect(machineButton).toHaveAttribute('aria-pressed', 'true')
   await expect(page.getByRole('button', { name: '收藏 大型蒸汽研磨机', exact: true })).toBeVisible()
+  account.nextLoginAsAnotherAccount()
+  await page.getByRole('button', { name: '登录', exact: true }).click()
+  await login(page, 'Beth')
+  await expect(machineButton).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: '收藏 大型蒸汽研磨机', exact: true })).toBeVisible()
+})
+
+test('访客浏览机器的请求不等待会话接口返回', async ({ page }) => {
+  await mockMonitor(page, false)
+  let release!: () => void
+  const wait = new Promise<void>(resolve => { release = resolve })
+  await page.route('**/api/v1/auth/me', async route => {
+    await wait
+    await route.fulfill({ status: 401 })
+  })
+  try {
+    await page.goto('/')
+    await expect(page.getByRole('button', { name: /大型蒸汽研磨机.*运行中/ })).toBeVisible({ timeout: 3000 })
+  } finally { release() }
+})
+
+test('找回密码、注册和一次性游戏绑定在网页内完成', async ({ page }) => {
+  const account = await mockMonitor(page, false)
+  await page.goto('/')
+  await page.getByRole('button', { name: '登录', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: '忘记密码' }).click()
+  await dialog.getByLabel('用户名').fill('Alisa')
+  await dialog.getByLabel('重置码').fill('RESETCODE')
+  await dialog.getByLabel('新密码').fill('test-password')
+  await dialog.getByRole('button', { name: '重置密码' }).click()
+  await expect(dialog.getByRole('status')).toHaveText('密码已重置，请用新密码登录。')
+  await dialog.getByRole('button', { name: '注册' }).click()
+  await dialog.getByLabel('密码', { exact: true }).fill('test-password')
+  await dialog.getByRole('button', { name: '注册' }).click()
+  await expect(dialog).toBeHidden()
+
+  await page.getByRole('button', { name: 'Alisa', exact: true }).click()
+  await expect(page.getByText('绑定游戏 ID 后可关联 QQ。')).toBeVisible()
+  await expect(page.getByRole('heading', { name: '运行设置' })).toBeHidden()
+  await expect(page.getByRole('heading', { name: '全服 QQ 告警' })).toBeHidden()
+  await page.getByRole('button', { name: '绑定游戏 ID' }).click()
+  await expect(page.getByText('/gtmon account bind BINDCODE')).toBeVisible()
+  account.confirmGameAccount()
+  await expect(page.getByText('游戏 ID：AlisaMC')).toBeVisible()
+  await expect(page.getByRole('button', { name: '获取绑定码' })).toBeEnabled()
 })
 
 test.describe('历史范围', () => {
@@ -196,7 +273,7 @@ test('既有故障区分首次观测与未知的发生时间', async ({ page }) 
 })
 
 test('故障详情失败保留列表，隐藏旧投递结果，并可重试恢复', async ({ page }) => {
-  await mockMonitor(page)
+  await mockMonitor(page, true, 'admin')
   let outcome: 'failed' | 'empty' | 'sent' | 'pending' = 'failed'
   await page.route('**/api/v1/faults/2', route => {
     if (outcome === 'failed') return route.fulfill({ json: { message: '通知记录暂不可读取' }, status: 503 })
@@ -238,7 +315,7 @@ test('故障详情失败保留列表，隐藏旧投递结果，并可重试恢�
 })
 
 test('故障详情成功时使用最新恢复状态，即使列表刷新失败', async ({ page }) => {
-  await mockMonitor(page)
+  await mockMonitor(page, true, 'admin')
   let recovered = false
   await page.route('**/api/v1/faults?*', route => recovered
     ? route.fulfill({ json: { message: '列表暂不可用' }, status: 503 })
@@ -336,3 +413,130 @@ for (const width of [390, 1024, 1440]) {
     }
   })
 }
+
+test('普通用户可确认故障、维护分组和全服静音，日志保留共享与个人入口', async ({ page }) => {
+  await mockMonitor(page)
+  let acknowledgedAt: number | undefined
+  let groupName = ''
+  let silence: { id: number; kind: string; untilAt: number } | undefined
+  await page.route('**/api/v1/faults/2', route => route.fulfill({ json: { ...fault, acknowledgedAt } }))
+  await page.route('**/api/v1/faults/2/ack', route => {
+    expect(route.request().headers()['x-csrf-token']).toBe('fixture-token')
+    expect(route.request().method()).toBe('POST')
+    acknowledgedAt = Date.now()
+    return route.fulfill({ json: { changed: true } })
+  })
+  await page.route('**/api/v1/groups', route => {
+    if (route.request().method() === 'POST') {
+      expect(route.request().headers()['x-csrf-token']).toBe('fixture-token')
+      groupName = route.request().postDataJSON().name
+      return route.fulfill({ json: { id: 8, name: groupName }, status: 201 })
+    }
+    return route.fulfill({ json: groupName ? [{ id: 8, name: groupName }] : [] })
+  })
+  await page.route('**/api/v1/silences', route => {
+    if (route.request().method() === 'POST') {
+      expect(route.request().headers()['x-csrf-token']).toBe('fixture-token')
+      const request = route.request().postDataJSON()
+      expect(request.machineId).toBeNull()
+      expect(request.kind).toBe('STEAM_SUPPLY_LOSS')
+      silence = { id: 17, kind: request.kind, untilAt: request.until }
+      return route.fulfill({ json: silence, status: 201 })
+    }
+    return route.fulfill({ json: silence ? [silence] : [] })
+  })
+  await page.route('**/api/v1/silences/17', route => {
+    expect(route.request().method()).toBe('DELETE')
+    expect(route.request().headers()['x-csrf-token']).toBe('fixture-token')
+    silence = undefined
+    return route.fulfill({ status: 204 })
+  })
+  await page.route('**/api/v1/audit?*', route => {
+    const scope = new URL(route.request().url()).searchParams.get('scope')
+    return route.fulfill({ json: { items: [scope === 'shared'
+      ? { id: 1, actorName: 'Alisa', occurredAt: 1796716688000, action: 'acknowledge_fault', target: '故障 #2', result: 'done', scope }
+      : { id: 2, actorName: 'Alisa', occurredAt: 1796716688000, action: 'login', target: '', result: 'done', scope },
+    ] } })
+  })
+
+  await page.goto('/')
+  const navigation = page.getByRole('navigation')
+  await navigation.getByRole('button', { name: /当前故障/ }).click()
+  await page.getByRole('button', { name: /蒸汽不足/ }).click()
+  await page.getByRole('button', { name: '确认故障' }).click()
+  await expect(page.getByRole('button', { name: '确认故障' })).toBeHidden()
+  await expect(page.getByRole('heading', { name: 'QQ 投递记录' })).toBeHidden()
+
+  await navigation.getByRole('button', { name: '设置' }).click()
+  await page.getByLabel('分组名称').fill('蒸汽车间')
+  await page.getByRole('button', { name: '创建分组' }).click()
+  await expect(page.getByText('蒸汽车间')).toBeVisible()
+
+  await navigation.getByRole('button', { name: '静音规则' }).click()
+  await page.getByLabel('故障类型').selectOption('STEAM_SUPPLY_LOSS')
+  page.once('dialog', dialog => dialog.dismiss())
+  await page.getByRole('button', { name: '添加静音' }).click()
+  expect(silence).toBeUndefined()
+  page.once('dialog', dialog => dialog.accept())
+  await page.getByRole('button', { name: '添加静音' }).click()
+  await expect(page.getByText('全服 · 蒸汽不足')).toBeVisible()
+  await page.getByRole('button', { name: '取消静音' }).click()
+  await expect(page.getByText('全服 · 蒸汽不足')).toBeHidden()
+
+  await navigation.getByRole('button', { name: '操作日志' }).click()
+  await expect(page.getByText('故障 #2')).toBeVisible()
+  await expect(page.getByRole('button', { name: '管理操作' })).toBeHidden()
+  await page.getByRole('button', { name: '我的操作' }).click()
+  await expect(page.getByRole('listitem').getByText('登录', { exact: true })).toBeVisible()
+})
+
+test('管理员日志可筛选个人操作，撤销角色后清除所见管理日志', async ({ page }) => {
+  await mockMonitor(page, true, 'admin')
+  let admin = true
+  await page.route('**/api/v1/auth/me', route => route.fulfill({
+    json: { accountId: 'a', username: 'Alisa', role: admin ? 'admin' : 'viewer', csrfToken: 'fixture-token' },
+  }))
+  await page.route('**/api/v1/audit?*', route => route.fulfill({ json: { items: [] } }))
+  await page.route('**/api/v1/admin/audit?*', route => {
+    const scope = new URL(route.request().url()).searchParams.get('scope')
+    return route.fulfill({ json: { items: [{
+      id: 1, actorName: 'Beth', occurredAt: 1796716688000, action: scope === 'personal' ? 'change_password' : 'revoke_session',
+      target: scope === 'personal' ? 'Beth的个人记录' : '账号权限', result: 'done', scope,
+    }] } })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: '操作日志' }).click()
+  await page.getByRole('button', { name: '管理操作' }).click()
+  await expect(page.getByText('账号权限')).toBeVisible()
+  await page.getByLabel('管理视图范围').selectOption('personal')
+  await page.getByRole('button', { name: '查询' }).click()
+  await expect(page.getByText('Beth的个人记录')).toBeVisible()
+  admin = false
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(page.getByRole('button', { name: '管理操作' })).toBeHidden()
+  await expect(page.getByText('Beth的个人记录')).toBeHidden()
+  await expect(page.getByRole('heading', { name: '操作日志' })).toBeVisible()
+})
+
+test('管理设置保存全服告警规则并保留其他机器人参数', async ({ page }) => {
+  await mockMonitor(page, true, 'admin')
+  let qq = { enabled: true, cooldownSeconds: 600, aggregateWindowSeconds: 10, sendRecovery: true, allowedFaultKinds: ['STEAM_SUPPLY_LOSS'] }
+  await page.route('**/api/v1/admin/config', route => {
+    if (route.request().method() === 'PATCH') {
+      expect(route.request().headers()['x-csrf-token']).toBe('fixture-token')
+      expect(route.request().postDataJSON()).toEqual({
+        qq: { cooldownSeconds: 420, aggregateWindowSeconds: 10, sendRecovery: true, allowedFaultKinds: ['STEAM_SUPPLY_LOSS', 'ELECTRIC_POWER_LOSS'] },
+      })
+      qq = { ...qq, ...route.request().postDataJSON().qq }
+    }
+    return route.fulfill({ json: { web: { port: 18080, enabled: true }, qq } })
+  })
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: '设置' }).click()
+  await page.getByLabel('同机器同故障的冷却时间（秒）').fill('420')
+  await page.getByRole('checkbox', { name: '电力不足' }).check()
+  await page.getByRole('button', { name: '保存告警设置' }).click()
+  await expect(page.getByText('操作已提交')).toBeVisible()
+  expect(qq.cooldownSeconds).toBe(420)
+  expect(qq.enabled).toBe(true)
+})

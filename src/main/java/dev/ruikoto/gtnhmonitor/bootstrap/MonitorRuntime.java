@@ -43,6 +43,7 @@ import dev.ruikoto.gtnhmonitor.qq.QqFault;
 import dev.ruikoto.gtnhmonitor.qq.QqConfig;
 import dev.ruikoto.gtnhmonitor.qq.QqService;
 import dev.ruikoto.gtnhmonitor.qq.QqStore;
+import dev.ruikoto.gtnhmonitor.storage.ActivityLog;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 import dev.ruikoto.gtnhmonitor.storage.StorageMaintenance;
@@ -75,7 +76,7 @@ final class MonitorRuntime implements AutoCloseable {
     private final QqService qq;
     private volatile MonitorDatabase database;
     private volatile MonitorConfig activeConfig;
-    private volatile DashboardAuth auth;
+    private final DashboardAuth auth;
     private volatile DisplayAssets assets;
     private volatile Set<UUID> online = Collections.emptySet();
     private volatile List<Map<String, Object>> coverage = Collections.emptyList();
@@ -110,6 +111,29 @@ final class MonitorRuntime implements AutoCloseable {
                 closeServices();
             }
         };
+        auth = new DashboardAuth(new DashboardAuth.Storage() {
+            @Override
+            public <T> T read(MonitorDatabase.SqlQuery<T> job) throws IOException {
+                try {
+                    return MonitorRuntime.this.read(job);
+                } catch (RuntimeException | IOException ex) {
+                    throw ex;
+                } catch (Exception ex) {
+                    throw new IOException("读取网站账号失败", ex);
+                }
+            }
+
+            @Override
+            public <T> T write(MonitorDatabase.SqlQuery<T> job) throws IOException {
+                try {
+                    return await(MonitorRuntime.this.write(job));
+                } catch (RuntimeException | IOException ex) {
+                    throw ex;
+                } catch (Exception ex) {
+                    throw new IOException("保存网站账号失败", ex);
+                }
+            }
+        });
         clock = Executors.newSingleThreadScheduledExecutor(job -> daemon(job, "GTNH Monitor Scheduler"));
         qq = new QqService(new QqService.Storage() {
             @Override
@@ -237,44 +261,83 @@ final class MonitorRuntime implements AutoCloseable {
     }
 
     CompletableFuture<String> reload() {
-        return reload(() -> true);
+        return submit(() -> apply(MonitorConfig.load(configFile, serverDir), false));
     }
 
-    CompletableFuture<String> reload(BooleanSupplier authorized) {
-        return submit(() -> {
-            checkPermission(authorized);
-            return apply(MonitorConfig.load(configFile, serverDir), false);
-        });
+    CompletableFuture<String> reload(UUID actor, BooleanSupplier authorized) {
+        return adminOperation(actor, "reload_config", "MOD 配置", authorized,
+            () -> apply(MonitorConfig.load(configFile, serverDir), false));
     }
 
-    CompletableFuture<String> patch(JsonObject value, BooleanSupplier authorized) {
-        return submit(() -> {
-            checkPermission(authorized);
-            return apply(requireConfig().withPatch(configFile, serverDir, value), true);
-        });
+    CompletableFuture<String> patch(JsonObject value, UUID actor, BooleanSupplier authorized) {
+        return adminOperation(actor, "patch_config", "MOD 配置", authorized,
+            () -> apply(requireConfig().withPatch(configFile, serverDir, value), true));
     }
 
-    CompletableFuture<String> setting(String key, JsonElement value, BooleanSupplier authorized) {
-        return submit(() -> {
-            checkPermission(authorized);
-            return apply(requireConfig().withSetting(configFile, serverDir, key, value), true);
-        });
+    CompletableFuture<String> setting(String key, JsonElement value, UUID actor, BooleanSupplier authorized) {
+        return adminOperation(actor, "set_config", key, authorized,
+            () -> apply(requireConfig().withSetting(configFile, serverDir, key, value), true));
     }
 
-    CompletableFuture<Path> backup(BooleanSupplier authorized) {
-        return submit(() -> {
-            checkPermission(authorized);
-            return performBackup(requireDatabase(), requireConfig(), System.currentTimeMillis());
-        });
+    CompletableFuture<Path> backup(UUID actor, BooleanSupplier authorized) {
+        return adminOperation(actor, "backup_storage", "监控数据库", authorized,
+            () -> performBackup(requireDatabase(), requireConfig(), System.currentTimeMillis()));
     }
 
-    CompletableFuture<String> restartWeb(BooleanSupplier authorized) {
-        return submit(() -> {
-            checkPermission(authorized);
+    CompletableFuture<String> restartWeb(UUID actor, BooleanSupplier authorized) {
+        return adminOperation(actor, "restart_web", "网页服务", authorized, () -> {
             MonitorConfig config = requireConfig();
             if (web != null) web.close();
             web = null;
-            return apply(config, false);
+            String result = apply(config, false);
+            if (config.webEnabled && web == null) throw new IOException("网页服务未能恢复监听");
+            return result;
+        });
+    }
+
+    private <T> CompletableFuture<T> adminOperation(UUID actor, String action, String target,
+        BooleanSupplier authorized, Callable<T> job) {
+        return submit(() -> {
+            checkPermission(authorized);
+            MonitorDatabase db = database;
+            if (db == null && actor == null) {
+                // 存储恢复前保留控制台恢复配置的能力，记录在服务器运维日志里。
+                LOG.info("控制台操作 {} 已发起，监控数据库暂不可用", action);
+                try {
+                    T result = job.call();
+                    LOG.info("控制台操作 {} 已完成", action);
+                    return result;
+                } catch (Exception ex) {
+                    LOG.warn("控制台操作 {} 失败", action);
+                    throw ex;
+                }
+            }
+            MonitorDatabase current = requireDatabase();
+            long id = current.execute(sql -> ActivityLog.record(sql, actor, null, System.currentTimeMillis(),
+                "admin", action, target, "pending"));
+            T result;
+            try {
+                result = job.call();
+            } catch (Exception ex) {
+                try {
+                    current.execute(sql -> {
+                        ActivityLog.finish(sql, id, "failed");
+                        return null;
+                    });
+                } catch (Exception auditFailure) {
+                    ex.addSuppressed(auditFailure);
+                }
+                throw ex;
+            }
+            try {
+                current.execute(sql -> {
+                    ActivityLog.finish(sql, id, "done");
+                    return null;
+                });
+            } catch (Exception ex) {
+                LOG.warn("控制台或网页操作已完成，日志结果未能写入，记录 {}", id, ex);
+            }
+            return result;
         });
     }
 
@@ -340,7 +403,6 @@ final class MonitorRuntime implements AutoCloseable {
         if (before != null && !candidate.databasePath.equals(before.databasePath)) {
             throw new IOException("修改数据目录需要离线迁移");
         }
-        if (auth == null) auth = DashboardAuth.open(candidate.databasePath.resolveSibling("auth.json"));
         DisplayAssets candidateAssets;
         try {
             candidateAssets = DisplayAssets.load(candidate.assets);
@@ -438,6 +500,7 @@ final class MonitorRuntime implements AutoCloseable {
                 }
                 generation.incrementAndGet();
                 restoreFaults(MonitorHistory.activeKinds(connection));
+                auth.initialize(connection, candidate.databasePath.resolveSibling("auth.json"));
                 return null;
             });
             database = opened;
@@ -451,6 +514,7 @@ final class MonitorRuntime implements AutoCloseable {
                 LOG.warn("无法检查已有监控备份，稍后重试。", ex);
             }
         } catch (Exception | LinkageError ex) {
+            auth.unavailable();
             if (opened != null) {
                 try {
                     opened.close();
@@ -489,6 +553,7 @@ final class MonitorRuntime implements AutoCloseable {
         try {
             if (database != null && database.isClosed()) {
                 database = null;
+                auth.unavailable();
                 retryStorageAt = now;
             }
             if (database == null) {

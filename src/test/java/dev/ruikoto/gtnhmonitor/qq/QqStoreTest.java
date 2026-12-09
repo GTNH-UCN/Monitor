@@ -7,10 +7,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Properties;
@@ -24,6 +26,7 @@ import org.sqlite.JDBC;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.SendResult;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.Target;
+import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 
 class QqStoreTest {
 
@@ -53,6 +56,21 @@ class QqStoreTest {
                 .contains("无效"));
             assertFalse(QqStore.binding(c, "1234", PLAYER).bound);
             assertTrue(QqStore.binding(c, "1234", other).bound);
+        }
+    }
+
+    @Test
+    void bindingAndCodeConsumptionRollBackWhenTheAuditWriteFails() throws Exception {
+        try (Connection c = database(); var sql = c.createStatement()) {
+            String code = QqStore.newCode(c, "1234", PLAYER, false, START);
+            sql.execute("CREATE TRIGGER reject_qq_audit BEFORE INSERT ON audit_events"
+                + " WHEN NEW.action='qq_bound' BEGIN SELECT RAISE(ABORT,'audit failure'); END");
+            assertThrows(SQLException.class, () -> QqStore.inTransaction(c, db ->
+                QqStore.consume(db, "1234", false, code, "mock_user", START + 1, admin -> false)));
+            assertFalse(QqStore.binding(c, "1234", PLAYER).bound);
+            sql.execute("DROP TRIGGER reject_qq_audit");
+            assertTrue(QqStore.inTransaction(c, db ->
+                QqStore.consume(db, "1234", false, code, "mock_user", START + 2, admin -> false)).contains("已绑定"));
         }
     }
 
@@ -303,9 +321,17 @@ class QqStoreTest {
     }
 
     private Connection database() throws Exception {
-        Connection connection = new JDBC().connect("jdbc:sqlite:" + directory.resolve("test.db"), new Properties());
-        QqStore.initialize(connection);
-        return connection;
+        return openDatabase(directory.resolve("test.db"));
+    }
+
+    static Connection openDatabase(Path file) throws Exception {
+        try (MonitorDatabase monitor = MonitorDatabase.open(file, START)) {
+            monitor.execute(connection -> {
+                QqStore.initialize(connection);
+                return null;
+            });
+        }
+        return new JDBC().connect("jdbc:sqlite:" + file, new Properties());
     }
 
     static QqConfig config(QqConfig.Route route) {

@@ -1,0 +1,146 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { ApiError, message, request, type Page } from './api'
+import { shortTime } from './display'
+
+type Scope = 'shared' | 'personal' | 'admin'
+type Entry = {
+  id: number; actorName?: string; occurredAt: number; action: string; target: string; result: string; scope: Scope
+}
+const props = defineProps<{ admin: boolean }>()
+const emit = defineEmits<{ expired: [] }>()
+const scope = ref<Scope>('shared')
+const adminScope = ref<Scope | 'all'>('admin')
+const rows = ref<Entry[]>([])
+const nextCursor = ref('')
+const pending = ref(false)
+const failure = ref('')
+const from = ref('')
+const to = ref('')
+const action = ref('')
+let activeQuery = ''
+let sequence = 0
+
+const titles: Record<Scope, string> = { shared: '共享操作', personal: '我的操作', admin: '管理操作' }
+const actions: Record<Scope, Record<string, string>> = {
+  shared: {
+    acknowledge_fault: '确认故障', set_labels: '编辑机器标签', create_group: '创建分组', rename_group: '分组改名',
+    delete_group: '删除分组', set_silence: '创建静音', delete_silence: '取消静音',
+  },
+  personal: {
+    register: '注册账号', login: '登录', logout: '退出登录', change_password: '修改密码', reset_password: '重置密码',
+    bind_minecraft: '绑定游戏 ID', qq_binding_code: '申请 QQ 绑定码', qq_bound: '绑定 QQ', qq_unbound: '解除 QQ 绑定',
+    qq_notifications_enabled: '开启 QQ 私聊通知', qq_notifications_disabled: '关闭 QQ 私聊通知',
+    add_favorite: '收藏机器', remove_favorite: '取消收藏',
+  },
+  admin: {
+    grant_admin: '授予管理员权限', revoke_admin: '撤销管理员权限', issue_password_reset: '生成密码重置码',
+    revoke_session: '撤销会话', set_config: '修改配置项', patch_config: '更新配置', reload_config: '重载配置',
+    restart_web: '重启网页服务', backup_storage: '备份监控数据库', qq_unbind: '解除用户 QQ 绑定',
+    qq_group_code: '生成告警群登记码', qq_group_registered: '登记告警群', qq_group_enabled: '启用告警群',
+    qq_group_disabled: '停用告警群', qq_group_removed: '移除告警群', qq_test: '测试 QQ 投递',
+  },
+}
+const results: Record<string, string> = {
+  done: '成功', success: '成功', pending: '待确认', failed: '失败', no_change: '无变更',
+  sent: '已送达', delivery_unknown: '投递结果待确认', rejected: '拒绝投递',
+}
+const scopes = computed<Scope[]>(() => props.admin ? ['shared', 'personal', 'admin'] : ['shared', 'personal'])
+const queryScope = computed(() => scope.value === 'admin' ? adminScope.value : scope.value)
+const actionOptions = computed(() => queryScope.value === 'all'
+  ? { ...actions.shared, ...actions.personal, ...actions.admin }
+  : actions[queryScope.value])
+const validRange = computed(() => {
+  const first = from.value ? Date.parse(from.value) : 0
+  const last = to.value ? Date.parse(to.value) : Number.POSITIVE_INFINITY
+  return first >= 0 && last > first
+})
+
+function apply() {
+  if (!validRange.value) return
+  const query = new URLSearchParams({ limit: '50' })
+  query.set('scope', queryScope.value)
+  if (from.value) query.set('from', String(Date.parse(from.value)))
+  if (to.value) query.set('to', String(Date.parse(to.value)))
+  if (action.value) query.set('action', action.value)
+  activeQuery = query.toString()
+  void load()
+}
+
+async function load(append = false) {
+  if (append && (!nextCursor.value || pending.value)) return
+  const epoch = ++sequence
+  const path = scope.value === 'admin' ? '/admin/audit' : '/audit'
+  const query = new URLSearchParams(activeQuery)
+  if (append) query.set('cursor', nextCursor.value)
+  else {
+    rows.value = []
+    nextCursor.value = ''
+  }
+  pending.value = true
+  failure.value = ''
+  try {
+    const response = await request<Page<Entry>>(path + '?' + query)
+    if (epoch !== sequence) return
+    rows.value = append ? [...rows.value, ...response.items] : response.items
+    nextCursor.value = response.nextCursor ?? ''
+  } catch (ex) {
+    if (epoch !== sequence) return
+    if (ex instanceof ApiError && ex.status === 401) emit('expired')
+    else failure.value = message(ex)
+  } finally {
+    if (epoch === sequence) pending.value = false
+  }
+}
+
+watch(adminScope, () => { action.value = '' })
+watch(scope, () => {
+  from.value = ''
+  to.value = ''
+  action.value = ''
+  apply()
+}, { immediate: true })
+defineExpose({ reload: apply })
+onBeforeUnmount(() => { sequence++ })
+</script>
+
+<template>
+  <section class="panel audit-panel" aria-labelledby="audit-title">
+    <div class="pane-heading"><h1 id="audit-title">操作日志</h1></div>
+    <div class="audit-content">
+      <div class="segmented" aria-label="日志范围">
+        <button v-for="name in scopes" :key="name" :aria-pressed="scope === name" @click="scope = name">{{ titles[name] }}</button>
+      </div>
+      <form class="filter-bar audit-filters" @submit.prevent="apply">
+        <label v-if="scope === 'admin'">管理视图范围<select v-model="adminScope">
+          <option value="admin">管理操作</option><option value="personal">所有人的个人操作</option>
+          <option value="shared">共享操作</option><option value="all">全部记录</option>
+        </select></label>
+        <label>起始时间<input v-model="from" type="datetime-local"></label>
+        <label>结束时间<input v-model="to" type="datetime-local"></label>
+        <label>动作<select v-model="action"><option value="">全部动作</option>
+          <option v-for="(label, key) in actionOptions" :key="key" :value="key">{{ label }}</option>
+        </select></label>
+        <button type="submit" :disabled="!validRange">查询</button>
+      </form>
+      <p v-if="failure" class="warning" role="alert">{{ failure }}</p>
+      <p v-else-if="pending && !rows.length" class="muted" role="status">正在读取日志…</p>
+      <p v-else-if="!rows.length" class="empty">此处没有符合条件的操作。</p>
+      <ul v-if="rows.length" class="audit-rows">
+        <li v-for="row in rows" :key="row.id">
+          <div>
+            <strong>{{ actions[row.scope]?.[row.action] ?? row.action }}</strong>
+            <span v-if="row.target"> · {{ row.target }}</span>
+          </div>
+          <div class="audit-meta">
+            <span>{{ row.actorName ?? '系统' }}</span><time>{{ shortTime(row.occurredAt) }}</time>
+            <span :class="{ 'good-text': ['success', 'done', 'sent'].includes(row.result.toLowerCase()), 'fault-text': row.result === 'failed' }">
+              {{ results[row.result.toLowerCase()] ?? row.result }}
+            </span>
+          </div>
+        </li>
+      </ul>
+      <button v-if="nextCursor" :disabled="pending" @click="load(true)">加载更多</button>
+    </div>
+  </section>
+</template>

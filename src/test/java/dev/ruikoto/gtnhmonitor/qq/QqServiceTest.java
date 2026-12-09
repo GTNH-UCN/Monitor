@@ -16,7 +16,6 @@ import java.sql.SQLTimeoutException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
-import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -27,7 +26,6 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.sqlite.JDBC;
 
 import com.google.gson.JsonObject;
 
@@ -46,7 +44,7 @@ class QqServiceTest {
         QqConfig config = QqStoreTest.config(QqConfig.Route.ONLINE_PRIVATE_FALLBACK_GROUP);
         UUID player = UUID.randomUUID();
         AtomicBoolean issuerIsAdmin = new AtomicBoolean(true);
-        try (Connection c = new JDBC().connect("jdbc:sqlite:" + directory.resolve("module.db"), new Properties())) {
+        try (Connection c = QqStoreTest.openDatabase(directory.resolve("module.db"))) {
             QqService.Storage writer = new QqService.Storage() {
                 @Override
                 public synchronized <T> T execute(QqStore.Transaction<T> task) throws Exception {
@@ -69,20 +67,28 @@ class QqServiceTest {
                 socket.message(frame(2, "GROUP_AT_MESSAGE_CREATE", "group1", "/绑定群 " + group, "mock_group", "member"));
                 assertTrue(transport.waitForMessage().content.contains("群管理员"));
                 assertTrue(service.groups().get(8, TimeUnit.SECONDS).isEmpty());
-                socket.message(frame(3, "GROUP_AT_MESSAGE_CREATE", "group2", "/绑定群 " + group, "mock_group", "admin"));
-                assertTrue(transport.waitForMessage().content.contains("已登记"));
+                socket.message(frame(3, "GROUP_MESSAGE_CREATE", "unmentioned", "/绑定群 " + group, "mock_group", "owner"));
+                socket.message(frame(4, "GROUP_MESSAGE_CREATE", "group2", " <@mock_bot> /绑定群 " + group,
+                    "mock_group", "owner"));
+                socket.message(frame(5, "GROUP_AT_MESSAGE_CREATE", "group2", "/绑定群 " + group, "mock_group", "owner"));
+                Sent groupReply = transport.waitForMessage();
+                assertEquals("group2", groupReply.replyTo);
+                assertTrue(groupReply.content.contains("已登记"));
                 assertEquals(1, service.groups().get(8, TimeUnit.SECONDS).size());
-                socket.message(frame(4, "GROUP_AT_MESSAGE_CREATE", "group3", "/绑定 " + personal, "mock_group", "admin"));
+                socket.message(frame(6, "GROUP_AT_MESSAGE_CREATE", "group3", "/绑定 " + personal, "mock_group", "admin"));
                 assertTrue(transport.waitForMessage().content.contains("私聊"));
                 assertFalse(service.binding(player).get(8, TimeUnit.SECONDS).bound);
-                String dm = frame(5, "C2C_MESSAGE_CREATE", "private1", "/绑定 " + personal, "mock_user", null);
+                String privateId = "ROBOT1.0_mock:private![opaque]";
+                String dm = frame(7, "C2C_MESSAGE_CREATE", privateId, "/绑定 " + personal, "mock_user", null);
                 socket.message(dm);
                 socket.message(dm);
-                assertTrue(transport.waitForMessage().content.contains("已绑定"));
+                Sent privateReply = transport.waitForMessage();
+                assertEquals(privateId, privateReply.replyTo);
+                assertTrue(privateReply.content.contains("已绑定"));
                 assertTrue(service.binding(player).get(8, TimeUnit.SECONDS).bound);
                 String revokedCode = service.groupCode(player).get(8, TimeUnit.SECONDS);
                 issuerIsAdmin.set(false);
-                socket.message(frame(6, "GROUP_AT_MESSAGE_CREATE", "group4", "/绑定群 " + revokedCode, "another_group",
+                socket.message(frame(8, "GROUP_AT_MESSAGE_CREATE", "group4", "/绑定群 " + revokedCode, "another_group",
                     "admin"));
                 assertTrue(transport.waitForMessage().content.contains("签发者已无监控管理权限"));
                 assertEquals(1, service.groups().get(8, TimeUnit.SECONDS).size());
@@ -101,6 +107,32 @@ class QqServiceTest {
                 service.binding(player).get(8, TimeUnit.SECONDS);
                 assertTrue(writer.execute(db -> QqStore.deliveries(db, 100)).stream()
                     .anyMatch(delivery -> "SENT".equals(delivery.status) && delivery.target.startsWith("QQ 私聊")));
+
+                QqStore.Group registered = service.groups().get(8, TimeUnit.SECONDS).get(0);
+                UUID adminAccount = UUID.randomUUID();
+                assertEquals("SENT", service.test(registered.id, () -> true, adminAccount, "admin")
+                    .get(8, TimeUnit.SECONDS).state);
+                assertEquals(Target.Kind.GROUP, transport.waitForMessage().target.kind);
+                assertTrue(service.groupEnabled(registered.id, false, () -> true, adminAccount, "admin")
+                    .get(8, TimeUnit.SECONDS));
+                assertTrue(service.groupEnabled(registered.id, false, () -> true, adminAccount, "admin")
+                    .get(8, TimeUnit.SECONDS));
+                assertTrue(service.removeGroup(registered.id, () -> true, adminAccount, "admin").get(8, TimeUnit.SECONDS));
+                assertFalse(service.preferences(player, false).get(8, TimeUnit.SECONDS).enabled);
+                assertTrue(service.unbind(player).get(8, TimeUnit.SECONDS));
+                writer.execute(db -> {
+                    assertEquals(1L, count(db, "SELECT COUNT(*) FROM audit_events WHERE action='qq_bound' "
+                        + "AND scope='personal' AND target='QQ 私聊' AND actor='" + player + "'"));
+                    assertEquals(1L, count(db, "SELECT COUNT(*) FROM audit_events WHERE action='qq_group_registered' "
+                        + "AND scope='admin' AND actor='" + player + "'"));
+                    assertEquals(1L, count(db, "SELECT COUNT(*) FROM audit_events WHERE action='qq_test' "
+                        + "AND scope='admin' AND result='SENT' AND actor='" + adminAccount + "'"));
+                    assertEquals(2L, count(db, "SELECT COUNT(*) FROM audit_events WHERE scope='admin' "
+                        + "AND action IN ('qq_group_disabled','qq_group_removed')"));
+                    assertEquals(2L, count(db, "SELECT COUNT(*) FROM audit_events WHERE scope='personal' "
+                        + "AND action IN ('qq_notifications_disabled','qq_unbound')"));
+                    return null;
+                });
             }
         }
     }
@@ -116,7 +148,7 @@ class QqServiceTest {
         AtomicBoolean watchCancellation = new AtomicBoolean();
         CountDownLatch committed = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        try (Connection c = new JDBC().connect("jdbc:sqlite:" + directory.resolve("config.db"), new Properties())) {
+        try (Connection c = QqStoreTest.openDatabase(directory.resolve("config.db"))) {
             QqService.Storage writer = new QqService.Storage() {
                 @Override
                 public <T> T execute(QqStore.Transaction<T> task) throws Exception {
@@ -181,7 +213,7 @@ class QqServiceTest {
         QqConfig accountA = QqStoreTest.config(QqConfig.Route.PRIVATE_ONLY);
         QqConfig accountB = new QqConfig(true, "5678", "other_test_secret", "测试服", QqConfig.Route.PRIVATE_ONLY,
             600, 10, true, 20, 10, EnumSet.of(ELECTRIC_POWER_LOSS), 30);
-        try (Connection c = new JDBC().connect("jdbc:sqlite:" + directory.resolve("restart.db"), new Properties())) {
+        try (Connection c = QqStoreTest.openDatabase(directory.resolve("restart.db"))) {
             QqService.Storage writer = serialized(c);
             writer.execute(db -> {
                 QqStore.initialize(db);
@@ -226,7 +258,7 @@ class QqServiceTest {
                 return super.send(target, content, replyTo, at);
             }
         };
-        try (Connection c = new JDBC().connect("jdbc:sqlite:" + directory.resolve("stopping.db"), new Properties())) {
+        try (Connection c = QqStoreTest.openDatabase(directory.resolve("stopping.db"))) {
             QqService.Storage writer = serialized(c);
             try (QqService service = new QqService(writer, () -> Collections.singleton(player),
                 (db, machine, kind, at) -> false, admin -> true, now::get, ignored -> transport)) {
@@ -268,7 +300,7 @@ class QqServiceTest {
         QqConfig config = QqStoreTest.config(QqConfig.Route.PRIVATE_ONLY);
         UUID player = UUID.randomUUID();
         LocalTransport transport = new LocalTransport();
-        try (Connection c = new JDBC().connect("jdbc:sqlite:" + directory.resolve("claim.db"), new Properties())) {
+        try (Connection c = QqStoreTest.openDatabase(directory.resolve("claim.db"))) {
             QqService.Storage serialized = serialized(c);
             QqService.Storage writer = new QqService.Storage() {
                 @Override

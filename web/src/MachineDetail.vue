@@ -9,7 +9,7 @@ const TrendChart = defineAsyncComponent(() => import('./TrendChart.vue'))
 const props = defineProps<{
   machine: Machine; history: History | null; historyError: string; editing: boolean; groups: Group[]
 }>()
-const emit = defineEmits<{ save: [label: { alias: string; groupId: string | null; notes: string }] }>()
+const emit = defineEmits<{ save: [label: { alias: string; groupId: string | null; notes: string }]; login: [] }>()
 const editingLabels = ref(false)
 const draft = ref({ alias: '', groupId: '', notes: '' })
 const copied = ref(false)
@@ -53,9 +53,10 @@ const points = computed<[number, number | null][]>(() => {
 })
 
 function beginEditing() {
+  if (!props.editing) { emit('login'); return }
   draft.value = {
     alias: props.machine.alias ?? '',
-    groupId: props.machine.groupId ?? '',
+    groupId: String(props.machine.groupId ?? ''),
     notes: props.machine.notes ?? props.machine.remark ?? '',
   }
   editingLabels.value = true
@@ -147,8 +148,8 @@ async function copy() {
       </ul>
     </section>
 
-    <section v-if="editing || machine.notes || machine.remark" class="detail-section">
-      <div class="section-line"><h3>标签与备注</h3><button v-if="editing && !editingLabels" class="small quiet" @click="beginEditing">编辑</button></div>
+    <section class="detail-section">
+      <div class="section-line"><h3>标签与备注</h3><button v-if="!editingLabels" class="small quiet" @click="beginEditing">编辑</button></div>
       <form v-if="editingLabels" class="form-stack" @submit.prevent="submit">
         <label>别名<input v-model.trim="draft.alias" maxlength="64"></label>
         <label>分组<select v-model="draft.groupId"><option value="">未分组</option><option v-for="g in groups" :key="g.id" :value="String(g.id)">{{ g.name }}</option></select></label>

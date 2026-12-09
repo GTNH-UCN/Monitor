@@ -22,6 +22,7 @@ import java.util.function.Predicate;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.SendResult;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.Target;
+import dev.ruikoto.gtnhmonitor.storage.ActivityLog;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 
 /** QQ 业务表及事务操作。由监控数据库的单写线程执行。 */
@@ -247,6 +248,13 @@ public final class QqStore {
         return result;
     }
 
+    static Group group(Connection connection, String app, String id) throws SQLException {
+        try (PreparedStatement query = query(connection, "SELECT alias,enabled,available FROM qq_groups"
+            + " WHERE app=? AND id=?", app, id); ResultSet row = query.executeQuery()) {
+            return row.next() ? new Group(id, row.getString(1), row.getBoolean(2), row.getBoolean(3)) : null;
+        }
+    }
+
     static boolean groupEnabled(Connection connection, String app, String id, boolean enabled) throws SQLException {
         return execute(connection, "UPDATE qq_groups SET enabled=? WHERE app=? AND id=?", enabled, app, id) == 1;
     }
@@ -262,8 +270,9 @@ public final class QqStore {
         String owner = string(connection, "SELECT owner FROM qq_challenges"
             + " WHERE app=? AND scope=? AND digest=? AND expires>?", app, scope, hash, now);
         if (owner == null) return "绑定码无效或已过期，请重新申请";
+        UUID issuer = UUID.fromString(owner);
         if (group) {
-            if (!groupCodeIssuer.test(UUID.fromString(owner))) {
+            if (!groupCodeIssuer.test(issuer)) {
                 execute(connection, "DELETE FROM qq_challenges WHERE app=? AND scope=? AND digest=?", app, scope, hash);
                 return "群登记码签发者已无监控管理权限，请重新申请";
             }
@@ -285,6 +294,9 @@ public final class QqStore {
                 setAvailability(connection, app, new Target(Target.Kind.GROUP, openId), true);
             }
             execute(connection, "DELETE FROM qq_challenges WHERE app=? AND scope=? AND digest=?", app, scope, hash);
+            boolean console = QqService.CONSOLE_OWNER.equals(issuer);
+            ActivityLog.record(connection, console ? null : issuer, console ? "服务器控制台" : null, now, "admin",
+                "qq_group_registered", existing, "done");
             return "群通知目标已登记：" + existing + "。请在 QQ 中允许机器人主动发送消息";
         }
         String oldOwner = string(connection, "SELECT player FROM qq_bindings WHERE app=? AND openid=?", app, openId);
@@ -295,6 +307,7 @@ public final class QqStore {
         execute(connection, "INSERT INTO qq_bindings(app,player,openid) VALUES(?,?,?)"
             + " ON CONFLICT(app,player) DO UPDATE SET available=1", app, owner, openId);
         execute(connection, "DELETE FROM qq_challenges WHERE app=? AND scope=? AND digest=?", app, scope, hash);
+        ActivityLog.record(connection, issuer, null, now, "personal", "qq_bound", "QQ 私聊", "done");
         return "已绑定游戏身份，可以在监控网页查看当前状态";
     }
 

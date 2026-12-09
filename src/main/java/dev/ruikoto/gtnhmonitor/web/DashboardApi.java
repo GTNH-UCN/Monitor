@@ -34,7 +34,6 @@ final class DashboardApi {
     private static final Logger LOG = LogManager.getLogger("GTNH Monitor HTTP");
     private static final Gson GSON = new GsonBuilder().setStrictness(Strictness.STRICT).create();
     private static final String API = "/api/v1";
-    private static final String CHALLENGE_COOKIE = "gtmon_challenge";
     private static final String SESSION_COOKIE = "gtmon_session";
     private static final int BODY_LIMIT = 16 * 1024;
     private final DashboardAuth auth;
@@ -52,6 +51,8 @@ final class DashboardApi {
         Response response;
         try {
             response = route(exchange);
+        } catch (DashboardAuth.Failure ex) {
+            response = error(ex.status, ex.code, ex.getMessage());
         } catch (BadRequest ex) {
             response = error(400, "invalid_request", ex.getMessage());
         } catch (IOException ex) {
@@ -101,35 +102,64 @@ final class DashboardApi {
         boolean secure = expectedOrigin.startsWith("https://")
             || matchesPublicOrigin(single(exchange, "Origin"), publicOrigin);
         String authCookie = cookie(exchange, SESSION_COOKIE);
-        if (path.equals("/auth/challenges") || path.equals("/auth/challenges/complete")) {
+        if (path.equals("/auth/register") || path.equals("/auth/login") || path.equals("/auth/password/reset")) {
             if (!method.equals("POST")) return method(exchange, "POST");
-            boolean newChallenge = path.equals("/auth/challenges");
-            if (!allowAuth(exchange, newChallenge)) return error(429, "rate_limited", "请求过于频繁");
-            return newChallenge ? createChallenge(exchange, secure) : claimChallenge(exchange, secure);
+            if (!allowAuth(exchange, true)) return error(429, "rate_limited", "请求过于频繁");
+            JsonObject data = body(exchange);
+            String username = field(data, "username");
+            String password = field(data, "password");
+            if (path.equals("/auth/password/reset")) {
+                auth.resetPassword(username, field(data, "code"), password);
+                setCookie(exchange, SESSION_COOKIE, "", 0, secure);
+            } else {
+                String token = path.equals("/auth/register")
+                    ? auth.register(username, password) : auth.login(username, password);
+                setCookie(exchange, SESSION_COOKIE, token, DashboardAuth.SESSION_LIFETIME, secure);
+            }
+            return new Response(204, null);
         }
 
+        if (!supportedPath(path)) return error(404, "not_found", "接口不存在");
         DashboardAuth.Principal player = auth.authenticate(authCookie);
-        if (player == null) return error(401, "login_required", "请先使用游戏身份登录");
+        if (player == null && !guestRead(method, path)) return error(401, "login_required", "请先登录网站");
         if (writes && !auth.acceptsCsrf(player, single(exchange, "X-CSRF-Token"))) {
             return error(403, "csrf_failed", "请求凭据已失效，请刷新页面");
         }
-        if (requiresAdmin(method, path) && !auth.isAdmin(player.playerId)) {
-            return error(403, "admin_required", "需要独立监控管理员权限");
+        if (path.startsWith("/admin/") && !player.admin) {
+            return error(403, "admin_required", "需要监控管理员权限");
         }
         if (path.equals("/auth/me")) {
             if (!method.equals("GET")) return method(exchange, "GET");
             JsonObject model = new JsonObject();
-            model.addProperty("uuid", player.playerId.toString());
-            model.addProperty("name", player.playerName);
+            model.addProperty("accountId", player.accountId.toString());
+            model.addProperty("username", player.username);
+            if (player.playerId != null) {
+                model.addProperty("playerId", player.playerId.toString());
+                model.addProperty("playerName", player.playerName);
+            }
             model.addProperty("role", player.admin ? "admin" : "viewer");
             model.addProperty("csrfToken", player.csrfToken);
             return Response.ok(model);
         }
-        if (path.equals("/auth/logout")) {
-            if (!method.equals("POST")) return method(exchange, "POST");
-            auth.revokeSession(player.sessionId);
+        if (path.equals("/auth/logout") || path.equals("/me/password")) {
+            if (path.equals("/auth/logout")) {
+                if (!method.equals("POST")) return method(exchange, "POST");
+                auth.logout(player);
+            } else {
+                if (!method.equals("PATCH")) return method(exchange, "PATCH");
+                if (!allowAuth(exchange, true)) return error(429, "rate_limited", "请求过于频繁");
+                JsonObject data = body(exchange);
+                auth.changePassword(player, field(data, "currentPassword"), field(data, "password"));
+            }
             setCookie(exchange, SESSION_COOKIE, "", 0, secure);
             return new Response(204, null);
+        }
+        if (path.equals("/me/minecraft/challenges") || path.equals("/me/minecraft/challenges/complete")) {
+            if (!method.equals("POST")) return method(exchange, "POST");
+            boolean create = path.equals("/me/minecraft/challenges");
+            if (!allowAuth(exchange, create)) return error(429, "rate_limited", "请求过于频繁");
+            return create ? new Response(201, auth.createChallenge(player))
+                : Response.ok(Collections.singletonMap("status", auth.claim(player)));
         }
         if (path.equals("/admin/sessions")) {
             if (!method.equals("GET")) return method(exchange, "GET");
@@ -138,14 +168,9 @@ final class DashboardApi {
         if (path.startsWith("/admin/sessions/")) {
             if (!method.equals("DELETE")) return method(exchange, "DELETE");
             UUID session = uuid(path.substring("/admin/sessions/".length()));
-            switch (auth.revokeSessionAs(player, session)) {
-                case REVOKED: return new Response(204, null);
-                case NO_SESSION: return error(401, "login_required", "会话已失效，请重新登录");
-                case NOT_ADMIN: return error(403, "admin_required", "需要独立监控管理员权限");
-                default: return error(404, "not_found", "会话不存在");
-            }
+            return auth.revokeSessionAs(player, session) ? new Response(204, null)
+                : error(404, "not_found", "会话不存在");
         }
-        if (!supportedPath(path)) return error(404, "not_found", "接口不存在");
         if (path.matches("/resources/[0-9a-f]{64}")) {
             if (!method.equals("GET")) return method(exchange, "GET");
             DisplayAssets assets = backend.assets();
@@ -168,27 +193,11 @@ final class DashboardApi {
         return error(503, "module_unavailable", "对应的监控模块尚未就绪");
     }
 
-    private Response createChallenge(HttpExchange exchange, boolean secure) {
-        DashboardAuth.ChallengeView view = auth.createChallenge(cookie(exchange, CHALLENGE_COOKIE));
-        if (view == null) return error(429, "challenge_limit", "等待登录的人数已达上限");
-        setCookie(exchange, CHALLENGE_COOKIE, view.browserToken, 300, secure);
-        JsonObject result = new JsonObject();
-        result.addProperty("code", view.code);
-        result.addProperty("expiresAt", view.expiresAt);
-        return new Response(201, result);
-    }
-
-    private Response claimChallenge(HttpExchange exchange, boolean secure) throws IOException {
-        DashboardAuth.Claim claim = auth.claim(cookie(exchange, CHALLENGE_COOKIE));
-        if (claim.status == DashboardAuth.ClaimStatus.EXPIRED) {
-            setCookie(exchange, CHALLENGE_COOKIE, "", 0, secure);
-            return error(410, "challenge_expired", "登录码已失效，请生成新登录码");
+    private static String field(JsonObject object, String key) throws BadRequest {
+        if (!object.has(key) || !object.get(key).isJsonPrimitive() || !object.getAsJsonPrimitive(key).isString()) {
+            throw new BadRequest("缺少有效的 " + key);
         }
-        if (claim.status == DashboardAuth.ClaimStatus.FULL) return error(429, "session_limit", "会话数已达上限");
-        if (claim.status == DashboardAuth.ClaimStatus.PENDING) return Response.ok(Collections.singletonMap("status", "pending"));
-        setCookie(exchange, CHALLENGE_COOKIE, "", 0, secure);
-        setCookie(exchange, SESSION_COOKIE, claim.sessionToken, DashboardAuth.SESSION_LIFETIME, secure);
-        return Response.ok(Collections.singletonMap("status", "signed_in"));
+        return object.get(key).getAsString();
     }
 
     private synchronized boolean allowAuth(HttpExchange exchange, boolean create) {
@@ -256,14 +265,14 @@ final class DashboardApi {
             + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" + maxAge + (secure ? "; Secure" : ""));
     }
 
-    private static boolean requiresAdmin(String method, String path) {
-        if (path.equals("/silences") || path.startsWith("/silences/") || path.startsWith("/admin/")) return true;
-        return !method.equals("GET") && (path.matches("/machines/[^/]+/labels") || path.matches("/faults/[^/]+/ack")
-            || path.equals("/groups") || path.startsWith("/groups/"));
+    private static boolean guestRead(String method, String path) {
+        return method.equals("GET") && path.matches("/overview|/statistics|/faults(?:/[^/]+)?|"
+            + "/machines(?:/[^/]+(?:/history)?)?|/resources/[0-9a-f]{64}|/groups|/silences");
     }
 
     private static boolean supportedPath(String path) {
-        return path.matches("/overview|/statistics|/faults(?:/[^/]+(?:/ack)?)?|"
+        return path.matches("/auth/(?:me|logout)|/me/password|/me/minecraft/challenges(?:/complete)?|"
+            + "/admin/sessions(?:/[^/]+)?|/audit|/admin/audit|/overview|/statistics|/faults(?:/[^/]+(?:/ack)?)?|"
             + "/machines(?:/[^/]+(?:/history|/labels)?)?|/resources/[^/]+|"
             + "/groups(?:/[^/]+)?|/silences(?:/[^/]+)?|/me/favorites(?:/[^/]+)?|"
             + "/me/qq(?:/preferences|/challenges)?|/admin/config(?:/reload)?|/admin/health|/admin/coverage|"
