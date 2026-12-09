@@ -7,7 +7,7 @@ import java.sql.Statement;
 
 final class StorageSchema {
 
-    static final int VERSION = 4;
+    static final int VERSION = 5;
 
     private StorageSchema() {}
 
@@ -33,9 +33,19 @@ final class StorageSchema {
                 if (version < 2) versionTwo(sql);
                 if (version < 3) versionThree(sql);
                 if (version < 4) versionFour(sql);
+                if (version < 5) versionFive(sql);
                 sql.execute("PRAGMA user_version=" + VERSION);
             });
         }
+    }
+
+    private static void versionFive(Statement sql) throws SQLException {
+        sql.execute("CREATE TABLE alert_rule_targets ("
+            + "rule_id INTEGER NOT NULL REFERENCES alert_rules(id) ON DELETE CASCADE,"
+            + " target_key TEXT NOT NULL, target_label TEXT, PRIMARY KEY(rule_id, target_key))");
+        sql.execute("CREATE INDEX alert_rule_targets_key ON alert_rule_targets(target_key)");
+        sql.execute("INSERT OR IGNORE INTO alert_rule_targets(rule_id, target_key, target_label)"
+            + " SELECT id, target_key, target_label FROM alert_rules");
     }
 
     private static void versionFour(Statement sql) throws SQLException {

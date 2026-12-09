@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -160,6 +161,66 @@ class CustomAlertEvaluatorTest {
         assertEquals(2, restoredEvents.size());
         assertEquals(ebf, restoredEvents.get(1).machineId);
         assertEquals(Change.RECOVERED, restoredEvents.get(1).change);
+    }
+
+    @Test
+    void multiModelRuleMatchesMultipleTiersIndependentlyAndSilentlyClosesRemovedTarget() throws Exception {
+        UUID world = UUID.randomUUID();
+        UUID lvPump = UUID.randomUUID();
+        UUID mvPump = UUID.randomUUID();
+        UUID hvPump = UUID.randomUUID();
+        UUID unrelated = UUID.randomUUID();
+        UUID actor = UUID.randomUUID();
+        MonitorHistory.AlertRule multiModelRule;
+        MonitorHistory.AlertRule narrowedRule;
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("multi-model.db"), 1_000)) {
+            multiModelRule = db.execute(c -> MonitorHistory.createAlertRule(c, "各阶段电动泵停机", "MODEL",
+                Arrays.asList(
+                    new MonitorHistory.AlertRuleTarget("meta:1140", "LV 电动泵"),
+                    new MonitorHistory.AlertRuleTarget("meta:1141", "MV 电动泵"),
+                    new MonitorHistory.AlertRuleTarget("meta:1142", "HV 电动泵")),
+                "STOPPED_RUNNING", 10, null, true, true, actor, 1_000));
+            assertEquals(3, multiModelRule.targets.size());
+            assertEquals("meta:1140", multiModelRule.targetKey);
+            narrowedRule = db.execute(c -> MonitorHistory.updateAlertRule(c, multiModelRule.id, "仅保留 LV/MV", "MODEL",
+                Arrays.asList(
+                    new MonitorHistory.AlertRuleTarget("meta:1140", "LV 电动泵"),
+                    new MonitorHistory.AlertRuleTarget("meta:1141", "MV 电动泵")),
+                "STOPPED_RUNNING", 10, null, true, true, actor, 2_000));
+            assertEquals(2, narrowedRule.targets.size());
+        }
+
+        CustomAlertEvaluator evaluator = new CustomAlertEvaluator();
+        List<FaultObservation> events = new ArrayList<>();
+        Map<UUID, MachineSnapshot> live = new LinkedHashMap<>();
+        live.put(lvPump, snap(lvPump, world, 1140, Availability.LOADED, Activity.RUNNING, 32L, 1_000));
+        live.put(mvPump, snap(mvPump, world, 1141, Availability.LOADED, Activity.RUNNING, 128L, 1_000));
+        live.put(hvPump, snap(hvPump, world, 1142, Availability.LOADED, Activity.RUNNING, 512L, 1_000));
+        live.put(unrelated, snap(unrelated, world, 9999, Availability.LOADED, Activity.RUNNING, 32L, 1_000));
+        evaluator.evaluate(Collections.singletonList(multiModelRule), live, 1_000, (m, r, e) -> events.add(e));
+
+        // LV 与 HV 停机、MV 继续运行、无关型号停机
+        live.put(lvPump, snap(lvPump, world, 1140, Availability.LOADED, Activity.IDLE, 0L, 2_000));
+        live.put(hvPump, snap(hvPump, world, 1142, Availability.LOADED, Activity.IDLE, 0L, 2_000));
+        live.put(unrelated, snap(unrelated, world, 9999, Availability.LOADED, Activity.IDLE, 0L, 2_000));
+        evaluator.evaluate(Collections.singletonList(multiModelRule), live, 2_000, (m, r, e) -> events.add(e));
+        evaluator.evaluate(Collections.singletonList(multiModelRule), live, 12_000, (m, r, e) -> events.add(e));
+        assertEquals(2, events.size());
+        assertTrue(events.stream().anyMatch(e -> e.machineId.equals(lvPump) && e.change == Change.STARTED));
+        assertTrue(events.stream().anyMatch(e -> e.machineId.equals(hvPump) && e.change == Change.STARTED));
+
+        // 从规则中移除 HV 型号后，HV 告警静默收敛为 REMOVED，LV 保持激活
+        evaluator.evaluate(Collections.singletonList(narrowedRule), live, 15_000, (m, r, e) -> events.add(e));
+        assertEquals(3, events.size());
+        assertEquals(hvPump, events.get(2).machineId);
+        assertEquals(Change.REMOVED, events.get(2).change);
+
+        // LV 恢复运行后正常发出 RECOVERED
+        live.put(lvPump, snap(lvPump, world, 1140, Availability.LOADED, Activity.RUNNING, 32L, 16_000));
+        evaluator.evaluate(Collections.singletonList(narrowedRule), live, 16_000, (m, r, e) -> events.add(e));
+        assertEquals(4, events.size());
+        assertEquals(lvPump, events.get(3).machineId);
+        assertEquals(Change.RECOVERED, events.get(3).change);
     }
 
     private static MachineSnapshot snap(UUID id, UUID world, int metaId, Availability avail, Activity act, Long eut, long at) {

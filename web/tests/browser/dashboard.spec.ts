@@ -320,7 +320,8 @@ test('故障分组从服务端首页筛选，并提示其他筛选只匹配已�
   await expect(page.getByText('筛选仅匹配已载入记录。')).toBeVisible()
   await page.getByRole('button', { name: '加载更多' }).click()
   await expect(page.getByText('筛选仅匹配已载入记录。')).toBeHidden()
-  await page.getByLabel('故障分组').selectOption('9')
+  await page.getByRole('combobox', { name: '故障分组' }).click()
+  await page.getByRole('option', { name: '蒸汽车间' }).click()
   await expect(page.getByRole('button', { name: /车间机器/ })).toBeVisible()
   await expect(page.getByText('筛选仅匹配已载入记录。')).toBeHidden()
 })
@@ -543,13 +544,15 @@ test('普通用户可确认故障、维护分组和全服静音，日志保留�
   await expect(page.getByText('蒸汽车间')).toBeVisible()
 
   await navigation.getByRole('button', { name: '静音规则' }).click()
-  await page.getByLabel('故障类型').selectOption('STEAM_SUPPLY_LOSS')
+  await page.getByRole('combobox', { name: '静音故障类型' }).click()
+  await page.getByRole('option', { name: '蒸汽不足' }).click()
   page.once('dialog', dialog => dialog.dismiss())
   await page.getByRole('button', { name: '添加静音' }).click()
   expect(silence).toBeUndefined()
   page.once('dialog', dialog => dialog.accept())
   await page.getByRole('button', { name: '添加静音' }).click()
   await expect(page.getByText('全服 · 蒸汽不足')).toBeVisible()
+  page.once('dialog', dialog => dialog.accept())
   await page.getByRole('button', { name: '取消静音' }).click()
   await expect(page.getByText('全服 · 蒸汽不足')).toBeHidden()
 
@@ -729,7 +732,9 @@ test('普通用户可管理自定义报警规则，且从当前和历史故障�
 
   // 普通用户可在「报警规则」创建、停用并删除规则
   await page.getByRole('navigation').getByRole('button', { name: '报警规则' }).click()
-  await page.getByLabel(/目标机器/).selectOption(machineB.machineId)
+  await page.getByRole('combobox', { name: '目标机器' }).click()
+  await page.getByRole('option', { name: /大型蒸汽研磨机/ }).click()
+  await page.keyboard.press('Escape')
   await page.getByRole('button', { name: '添加报警规则' }).click()
   await expect(page.getByText('大型蒸汽研磨机 停止运行报警')).toBeVisible()
   page.once('dialog', dialog => dialog.accept())
@@ -795,4 +800,173 @@ test('KPI 区块未加载与自定义故障筛选准确，报警规则编辑切�
   await page.getByRole('button', { name: /有故障.*1/ }).click()
   await expect(listRegion.getByRole('button', { name: /油泵一号.*停止运行/ })).toBeVisible()
   await expect(listRegion.getByRole('button', { name: /远端采矿机.*区块未加载/ })).toBeHidden()
+})
+
+test('报警规则支持拼音搜索多选多个型号（如 LV/MV/HV 电动泵）并回显编辑', async ({ page }) => {
+  await mockMonitor(page, true, 'viewer')
+  const pumps = [
+    { ...machine, machineId: '11111111-1111-4111-8111-000000000101', metaId: 1140, name: 'LV 电动泵' },
+    { ...machine, machineId: '11111111-1111-4111-8111-000000000102', metaId: 1141, name: 'MV 电动泵' },
+    { ...machine, machineId: '11111111-1111-4111-8111-000000000103', metaId: 1142, name: 'HV 电动泵' },
+    { ...machine, machineId: '11111111-1111-4111-8111-000000000104', metaId: 362, name: '进阶离心机' },
+  ]
+  let rules: Array<Record<string, unknown>> = []
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: pumps } }))
+  await page.route('**/api/v1/alert-rules', route => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON()
+      expect(body.scope).toBe('MODEL')
+      expect(body.targets).toHaveLength(3)
+      const created = { id: 10, ...body }
+      rules = [created]
+      return route.fulfill({ json: created, status: 201 })
+    }
+    return route.fulfill({ json: rules })
+  })
+
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: '报警规则' }).click()
+  await page.getByRole('button', { name: /同型号机器/ }).click()
+  await page.getByRole('combobox', { name: '目标机器型号' }).click()
+  await page.getByRole('searchbox', { name: '搜索目标机器型号' }).fill('ddb')
+  await expect(page.getByRole('option', { name: /LV 电动泵/ })).toBeVisible()
+  await expect(page.getByRole('option', { name: /进阶离心机/ })).toBeHidden()
+  await page.getByRole('button', { name: /全选结果 \(3\)/ }).click()
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: '添加报警规则' }).click()
+  await expect(page.getByText('共匹配 3 台')).toBeVisible()
+  await expect(page.getByText('LV 电动泵', { exact: true })).toBeVisible()
+  await expect(page.getByText('MV 电动泵', { exact: true })).toBeVisible()
+  await expect(page.getByText('HV 电动泵', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '编辑', exact: true }).click()
+  await expect(page.getByText('已选 3 种 · 当前 3 台')).toBeVisible()
+})
+
+test('设置页瀑布流隐藏下拉过滤已隐藏项，且 QQ 路由停用时提示警示并保护未保存草稿', async ({ page }) => {
+  await mockMonitor(page, true, 'admin')
+  const fleet = [
+    { ...machine, machineId: '22222222-2222-4222-8222-000000000001', metaId: 51, name: '输入仓 (LV)' },
+    { ...machine, machineId: '22222222-2222-4222-8222-000000000002', metaId: 52, name: '输出仓 (LV)' },
+    { ...machine, machineId: '22222222-2222-4222-8222-000000000003', metaId: 362, name: '进阶离心机' },
+  ]
+  const hidden: { globalModels: Array<{ modelKey: string; displayName: string }>; personal: Array<Record<string, unknown>> } = {
+    globalModels: [{ modelKey: 'meta:51', displayName: '输入仓 (LV)' }],
+    personal: [],
+  }
+  let qqConfig = {
+    enabled: true, route: 'disabled', cooldownSeconds: 600, aggregateWindowSeconds: 10,
+    sendRecovery: true, allowedFaultKinds: ['ELECTRIC_POWER_LOSS'],
+  }
+
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: fleet } }))
+  await page.route('**/api/v1/hidden', route => route.fulfill({ json: hidden }))
+  await page.route('**/api/v1/admin/hidden/models*', route => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON()
+      hidden.globalModels.push({ modelKey: body.modelKey, displayName: body.displayName })
+      return route.fulfill({ json: body, status: 201 })
+    }
+    return route.fulfill({ status: 204 })
+  })
+  await page.route('**/api/v1/admin/config', route => {
+    if (route.request().method() === 'PATCH') {
+      qqConfig = { ...qqConfig, ...route.request().postDataJSON().qq }
+    }
+    return route.fulfill({ json: { web: { enabled: true, port: 18080 }, qq: qqConfig } })
+  })
+  await page.route('**/api/v1/admin/health', route => route.fulfill({
+    json: { status: 'ok', storageReady: true, qq: { enabled: true, gatewayReady: true, route: qqConfig.route, notificationsEnabled: qqConfig.route !== 'disabled' } },
+  }))
+  await page.route('**/api/v1/admin/qq/groups', route => route.fulfill({
+    json: [{ id: 'g1', alias: 'GTNH', enabled: true }],
+  }))
+  await page.route('**/api/v1/admin/qq/test', route => route.fulfill({
+    json: { state: 'SENT', platformCode: null, traceId: 't1' },
+  }))
+  await page.route('**/api/v1/admin/sessions', route => route.fulfill({ json: [] }))
+  await page.route('**/api/v1/admin/qq/bindings', route => route.fulfill({ json: [] }))
+
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: '设置' }).click()
+
+  // 全局隐藏下拉框中不应再出现已隐藏的「输入仓 (LV)」
+  await page.getByRole('combobox', { name: '全局隐藏机器类型' }).click()
+  await expect(page.getByRole('option', { name: /输入仓 \(LV\)/ })).toHaveCount(0)
+  await expect(page.getByRole('option', { name: /输出仓 \(LV\)/ })).toBeVisible()
+  await page.getByRole('option', { name: /输出仓 \(LV\)/ }).click()
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: '全局隐藏', exact: true }).click()
+  await expect(page.getByText('已添加全局隐藏类型')).toBeVisible()
+
+  // 路由停用时告警群组展示明确警示；修改下拉草稿后点测试不会覆盖草稿且提示真实回执
+  await expect(page.getByText('当前全服推送路由已设为「停用推送」')).toBeVisible()
+  await page.getByLabel('推送路由策略').selectOption('group_only')
+  await expect(page.getByText('有未保存更改')).toBeVisible()
+  await page.getByRole('button', { name: '测试', exact: true }).click()
+  await expect(page.getByText(/测试消息已送达「GTNH」.*停用/)).toBeVisible()
+  await expect(page.getByLabel('推送路由策略')).toHaveValue('group_only')
+
+  // 点击一键启用推荐推送路由立即生效并消除警示
+  await page.getByRole('button', { name: '一键启用推荐推送路由' }).click()
+  await expect(page.getByText('当前全服推送路由已设为「停用推送」')).toBeHidden()
+  expect(qqConfig.route).toBe('online_private_fallback_group')
+})
+
+test('机器详情页支持勾选查看故障记录并打开完整历史模态框分页加载', async ({ page }) => {
+  await mockMonitor(page, false)
+  const centrifuge = {
+    ...machine, machineId: '33333333-3333-4333-8333-000000000001', metaId: 362,
+    name: '进阶离心机', availability: 'LOADED', activity: 'RUNNING',
+  }
+  const now = Date.now()
+  const stateEvents = Array.from({ length: 18 }, (_, i) => ({
+    id: 100 - i, observedAt: now - i * 60_000, availability: 'LOADED', activity: i % 2 === 0 ? 'RUNNING' : 'IDLE',
+  }))
+  const faultPage1 = Array.from({ length: 3 }, (_, i) => ({
+    id: 50 - i, machineId: centrifuge.machineId, kind: 'ELECTRIC_POWER_LOSS', gtReason: 'drainEnergyForProcess',
+    startedAt: now - (i + 1) * 300_000, endedAt: now - (i + 1) * 300_000 + 8_000,
+  }))
+  const faultPage2 = [{
+    id: 40, machineId: centrifuge.machineId, kind: 'MAINTENANCE_FAILURE', gtReason: 'maintenance_required',
+    startedAt: now - 7_200_000, endedAt: now - 7_190_000,
+  }]
+
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: [centrifuge] } }))
+  await page.route('**/api/v1/machines/' + centrifuge.machineId, route => route.fulfill({ json: centrifuge }))
+  await page.route('**/api/v1/machines/' + centrifuge.machineId + '/history*', route => route.fulfill({
+    json: { buckets: [{ startedAt: now - 60_000, observedMs: 60_000, runningMs: 30_000 }], events: stateEvents, nextCursor: null },
+  }))
+  await page.route('**/api/v1/faults?*', route => {
+    const params = new URL(route.request().url()).searchParams
+    if (params.get('state') === 'all' && params.get('machineId') === centrifuge.machineId) {
+      if (params.get('cursor') === 'more-faults') return route.fulfill({ json: { items: faultPage2, nextCursor: null } })
+      return route.fulfill({ json: { items: faultPage1, nextCursor: 'more-faults' } })
+    }
+    return route.fulfill({ json: { items: faultPage1 } })
+  })
+
+  await page.goto('/')
+  await page.getByRole('button', { name: /进阶离心机.*运行中/ }).click()
+  const detail = page.getByRole('region', { name: '机器详情' })
+  await expect(detail.getByText('drainEnergyForProcess').first()).toBeVisible()
+
+  // 点击「仅看故障」只展示故障记录，隐藏状态变更
+  await detail.getByRole('button', { name: '仅看故障' }).click()
+  await expect(detail.locator('.timeline-row.is-state')).toHaveCount(0)
+  await expect(detail.locator('.timeline-row.is-fault-resolved')).toHaveCount(3)
+
+  // 打开完整记录模态框，加载下一页更早故障，并验证弹窗内的 SearchableSelect 可正常打开和筛选
+  await detail.getByRole('button', { name: '查看完整记录' }).click()
+  const modal = page.getByRole('dialog')
+  await expect(modal.getByRole('heading', { name: /进阶离心机.*完整运行与故障记录/ })).toBeVisible()
+  await expect(modal.getByText('drainEnergyForProcess').first()).toBeVisible()
+  await modal.getByRole('button', { name: '加载更多更早记录' }).click()
+  await expect(modal.getByText('maintenance_required')).toBeVisible()
+  await modal.getByRole('combobox', { name: '筛选故障类型' }).click()
+  await modal.getByRole('searchbox', { name: '搜索筛选故障类型' }).fill('wh')
+  await modal.getByRole('option', { name: '维护故障' }).click()
+  await expect(modal.getByText('maintenance_required')).toBeVisible()
+  await expect(modal.getByText('drainEnergyForProcess')).toHaveCount(0)
+  await modal.getByRole('button', { name: '关闭', exact: true }).click()
+  await expect(modal).toBeHidden()
 })

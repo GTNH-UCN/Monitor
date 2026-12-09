@@ -26,7 +26,7 @@ defineEmits<{
 const state = computed(() => machineState(props.machine))
 const hasFault = computed(() => machineHasFault(props.machine))
 const alertBadge = computed(() => {
-  if (!hasFault.value || state.value === 'faulted' || !props.machine.faultKind) return ''
+  if (!hasFault.value || !props.machine.faultKind) return ''
   return faultKindName(props.machine.faultKind)
 })
 const title = computed(() => machineName(props.machine))

@@ -51,15 +51,19 @@ public final class QqService implements AutoCloseable {
 
         public final boolean enabled;
         public final boolean gatewayReady;
+        public final String route;
+        public final boolean notificationsEnabled;
         public final long queued;
         public final long droppedFaults;
         public final long unknownDeliveries;
         public final String state;
 
-        private Health(boolean enabled, boolean gatewayReady, long queued, long droppedFaults, long unknownDeliveries,
-            String state) {
+        private Health(boolean enabled, boolean gatewayReady, String route, boolean notificationsEnabled, long queued,
+            long droppedFaults, long unknownDeliveries, String state) {
             this.enabled = enabled;
             this.gatewayReady = gatewayReady;
+            this.route = route;
+            this.notificationsEnabled = notificationsEnabled;
             this.queued = queued;
             this.droppedFaults = droppedFaults;
             this.unknownDeliveries = unknownDeliveries;
@@ -97,7 +101,7 @@ public final class QqService implements AutoCloseable {
     private volatile long configurationVersion;
     private boolean cancelNotifications;
     private volatile boolean faultSendingEnabled;
-    private volatile Health health = new Health(false, false, 0, 0, 0, "QQ 已停用");
+    private volatile Health health = new Health(false, false, "disabled", false, 0, 0, 0, "QQ 已停用");
     private volatile boolean closing;
     private QqTransport transport;
     private QqGateway gateway;
@@ -559,8 +563,9 @@ public final class QqService implements AutoCloseable {
         String state = error == null
             ? gateway == null ? config.enabled ? "等待 QQ 网关连接" : "QQ 已停用" : gateway.status()
             : error;
-        health = new Health(config.enabled, gateway != null && gateway.ready(), pending, droppedFaults.get(), unknown,
-            state);
+        health = new Health(config.enabled, gateway != null && gateway.ready(),
+            config.route.name().toLowerCase(java.util.Locale.ROOT), config.notificationsEnabled(),
+            pending, droppedFaults.get(), unknown, state);
     }
 
     private <T> T write(QqStore.Transaction<T> task) throws Exception {

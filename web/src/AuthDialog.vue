@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { message, request, type User } from './api'
 import UiIcon from './components/UiIcon.vue'
 
+const props = defineProps<{ notice?: string }>()
 const emit = defineEmits<{ close: []; signedIn: [user: User] }>()
 const dialog = ref<HTMLDialogElement>()
 type Mode = 'login' | 'register' | 'reset'
@@ -13,7 +14,7 @@ const password = ref('')
 const code = ref('')
 const busy = ref(false)
 const failure = ref('')
-const feedback = ref('')
+const feedback = ref(props.notice ?? '')
 const title = computed(() => titles[mode.value])
 
 onMounted(() => dialog.value?.showModal())

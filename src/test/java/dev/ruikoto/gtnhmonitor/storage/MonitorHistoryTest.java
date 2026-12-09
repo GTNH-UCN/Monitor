@@ -345,6 +345,55 @@ class MonitorHistoryTest {
         }
     }
 
+    @Test
+    void multiTargetRulePrunesOnlyPurgedMachineAndFaultsAllStateReturnsOpenAndClosed() throws Exception {
+        long day = SnapshotHistory.DAY;
+        UUID secondMachine = UUID.randomUUID();
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("v5-multi.db"), 0)) {
+            db.recordSnapshot(snapshot(1, 1_000, RUNNING, null));
+            db.recordSnapshot(new MachineSnapshot(secondMachine, world, 0, 5, 60, 0, 44, "离心机", "GtMachine",
+                LOADED, RUNNING, true, null, MachineSnapshot.EnergyKind.EU, 1_000, 1, 1, 0, 0, 30L, null));
+            MonitorHistory.AlertRule created = db.execute(c -> MonitorHistory.createAlertRule(c, "关键设备监控", "MACHINE",
+                java.util.Arrays.asList(
+                    new MonitorHistory.AlertRuleTarget(machine.toString(), "研磨机"),
+                    new MonitorHistory.AlertRuleTarget(secondMachine.toString(), "离心机"),
+                    new MonitorHistory.AlertRuleTarget(machine.toString(), "重复去重")),
+                "STOPPED_RUNNING", 30, null, true, true, player, 1_100));
+            assertEquals(2, created.targets.size());
+            assertTrue(created.hasTargetKey(machine.toString()));
+            assertTrue(created.hasTargetKey(secondMachine.toString()));
+
+            // 更新为不存在的机器 UUID 必须抛出 IllegalArgumentException（对应 HTTP 400）
+            UUID nonexistent = UUID.randomUUID();
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () ->
+                db.execute(c -> MonitorHistory.updateAlertRule(c, created.id, "无效更新", "MACHINE",
+                    Collections.singletonList(new MonitorHistory.AlertRuleTarget(nonexistent.toString(), "未知")),
+                    "STOPPED_RUNNING", 15, null, true, true, player, 1_200)));
+            // 静音不存在的机器也应抛出 IllegalArgumentException（对应 HTTP 400 而非 503）
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () ->
+                db.execute(c -> MonitorHistory.setSilence(c, nonexistent, ELECTRIC_POWER_LOSS, 9_999_999L, player, 1_200)));
+
+            // 同时记录一条已恢复故障和一条进行中故障，验证 open=null 可同时查询
+            db.record(new FaultObservation(secondMachine, 2, 2, 1_500, STARTED, ELECTRIC_POWER_LOSS, "drainEnergyForProcess"));
+            db.record(new FaultObservation(secondMachine, 3, 3, 1_600, RECOVERED, ELECTRIC_POWER_LOSS, null));
+            db.record(new FaultObservation(secondMachine, 4, 4, 1_700, STARTED, FaultObservation.Kind.MAINTENANCE_FAILURE, "maintenance"));
+            MonitorHistory.Page<MonitorHistory.Fault> allFaults = db.read(c ->
+                MonitorHistory.faults(c, secondMachine, null, 0, 5_000, 50, null, null, null));
+            assertEquals(2, allFaults.items.size());
+            assertNull(allFaults.items.get(0).endedAt);
+            assertNotNull(allFaults.items.get(1).endedAt);
+
+            // 移除并清理第一台机器后，多机规则应仅剔除第一台机器而保留第二台
+            db.recordSnapshot(snapshot(2, 2_000, IDLE, null).withAvailability(MachineSnapshot.Availability.REMOVED, 2_000, 2, 2));
+            db.maintenance(2_000 + day + 1_000L, 30, 180, 512 * 1024 * 1024L);
+            java.util.List<MonitorHistory.AlertRule> remainingRules = db.read(MonitorHistory::alertRules);
+            assertEquals(1, remainingRules.size());
+            assertEquals(1, remainingRules.get(0).targets.size());
+            assertEquals(secondMachine.toString(), remainingRules.get(0).targetKey);
+            assertEquals(secondMachine.toString(), remainingRules.get(0).targets.get(0).targetKey);
+        }
+    }
+
     private MachineSnapshot snapshot(long seq, long at, MachineSnapshot.Activity activity, RecipeSnapshot recipe) {
         return new MachineSnapshot(machine, world, 0, 3, 60, 0, 43, "研磨机", "GtMachine", LOADED, activity, true, null,
             MachineSnapshot.EnergyKind.EU, at, seq, seq, 0, recipe == null ? 0 : 10, 30L, recipe);

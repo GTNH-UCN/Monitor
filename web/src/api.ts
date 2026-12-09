@@ -154,12 +154,18 @@ export interface HiddenConfig {
 
 export type AlertRuleType = 'STOPPED_RUNNING' | 'CHUNK_UNLOADED' | 'PROLONGED_IDLE' | 'LOW_ENERGY_DRAW' | 'MACHINE_REMOVED'
 
+export interface AlertRuleTarget {
+  targetKey: string
+  targetLabel?: string | null
+}
+
 export interface AlertRule {
   id: number
   name: string
   scope: 'MACHINE' | 'MODEL'
   targetKey: string
   targetLabel?: string | null
+  targets?: AlertRuleTarget[]
   ruleType: AlertRuleType
   graceSeconds: number
   threshold?: number | null
@@ -168,11 +174,18 @@ export interface AlertRule {
   updatedAt?: number
 }
 export interface ChartPoint {
+  id?: number
   observedAt?: number
   startedAt?: number
   at?: number
   activity?: string
   availability?: string
+  enabled?: boolean | null
+  formed?: boolean | null
+  energyKind?: string
+  recipeId?: string | null
+  groupId?: number | null
+  groupName?: string | null
   runningMs?: number
   observedMs?: number
   energyPerTick?: number | string

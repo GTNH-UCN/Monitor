@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import type { Machine } from '../src/api'
-import { machineState, matchesMachine, progressPercent, quantity, validTheme } from '../src/display'
+import { machineModelOptions, machineState, matchesMachine, matchesSearchText, progressPercent, quantity, validTheme } from '../src/display'
 import { computeTrimTransform } from '../src/utils/iconTrim'
 
 const machine: Machine = {
@@ -19,9 +19,26 @@ test('未加载状态优先于上次运行状态，支持中文、拼音与坐�
 
 test('设置别名后仍可按原英文名、中文名和中文拼音查询', () => {
   const located = { ...machine, alias: '矿场一号', name: 'Large Steam Macerator', display: { name: '大型蒸汽研磨机' } }
-  for (const query of ['矿场一号', 'steam macerator', '蒸汽研磨机', 'zhengqiyanmoji']) {
+  for (const query of ['矿场一号', 'steam macerator', '蒸汽研磨机', 'zhengqiyanmoji', 'dxzqymj', 'kcyh']) {
     expect(matchesMachine(located, query)).toBe(true)
   }
+})
+
+test('通用搜索支持全拼、首字母缩写与多词组合，并能按型号聚合并排序', () => {
+  expect(matchesSearchText('LV 电动泵 meta:1140', 'ddb')).toBe(true)
+  expect(matchesSearchText('LV 电动泵 meta:1140', 'lv ddb')).toBe(true)
+  expect(matchesSearchText('进阶离心机 meta:362', 'jjlxj')).toBe(true)
+  expect(matchesSearchText('进阶离心机 meta:362', 'hv ddb')).toBe(false)
+
+  const models = machineModelOptions([
+    { ...machine, machineId: '1', metaId: 1140, name: 'LV 电动泵', availability: 'LOADED' },
+    { ...machine, machineId: '2', metaId: 1140, name: 'LV 电动泵', availability: 'LOADED' },
+    { ...machine, machineId: '3', metaId: 1141, name: 'MV 电动泵', availability: 'REMOVED' },
+    { ...machine, machineId: '4', metaId: 362, name: '进阶离心机', availability: 'LOADED' },
+  ])
+  expect(models).toHaveLength(2)
+  expect(models.find(m => m.key === 'meta:1140')?.count).toBe(2)
+  expect(models.find(m => m.key === 'meta:1141')).toBeUndefined()
 })
 
 test('大整数保持精度，自定义配色拒绝不可读组合', () => {

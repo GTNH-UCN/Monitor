@@ -30,6 +30,7 @@ defineEmits<{
   closeMobile: []
   retryDetail: [id: string]
   openMachine: [machineId: string]
+  openSettings: []
   ack: [id: string]
   silence: [fault: Fault]
   startResize: [event: PointerEvent]
@@ -106,7 +107,12 @@ function deliveryClass(status: string) {
 
       <article v-if="selectedFault" class="detail-content">
         <div class="detail-hero">
-          <span class="fault-symbol" style="width: 44px; height: 44px; border-radius: 10px" aria-hidden="true">
+          <span
+            class="fault-symbol"
+            :class="{ resolved: !!selectedFault.endedAt }"
+            style="width: 44px; height: 44px; border-radius: 10px"
+            aria-hidden="true"
+          >
             <UiIcon :name="selectedFault.endedAt ? 'check' : 'alert'" :size="22" />
           </span>
           <div class="detail-hero-info">
@@ -159,7 +165,17 @@ function deliveryClass(status: string) {
           </div>
           <div v-if="user?.role === 'admin' && faultDetail && !selectedFault.deliveries?.length" class="span-2">
             <dt>通知</dt>
-            <dd>{{ selectedFault.notification ?? '暂无投递记录' }}</dd>
+            <dd class="fault-notice-row">
+              <span>{{ selectedFault.notification ?? '暂无投递记录' }}</span>
+              <button
+                v-if="selectedFault.notification?.includes('停用')"
+                type="button"
+                class="small subtle-btn"
+                @click="$emit('openSettings')"
+              >
+                前往设置开启
+              </button>
+            </dd>
           </div>
         </dl>
 
@@ -179,7 +195,7 @@ function deliveryClass(status: string) {
             <li v-for="delivery in selectedFault.deliveries" :key="delivery.id">
               <span>{{ delivery.target }} · {{ lower(delivery.kind) === 'recovery' ? '恢复' : '故障' }}</span>
               <span class="tag-chip" :class="deliveryClass(delivery.status)" :title="delivery.platformCode ?? ''">
-                {{ deliveryName(delivery.status) }}<template v-if="delivery.platformCode && delivery.status !== 'SENT'"> · {{ deliveryReason(delivery.platformCode) }}</template>
+                {{ deliveryName(delivery.status) }}<template v-if="delivery.platformCode && lower(delivery.status) !== 'sent'"> · {{ deliveryReason(delivery.platformCode) }}</template>
               </span>
               <time v-if="delivery.attemptedAt != null">{{ shortTime(delivery.attemptedAt) }}</time>
             </li>

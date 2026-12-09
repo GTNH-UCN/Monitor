@@ -267,8 +267,9 @@ final class RuntimeDashboard implements DashboardBackend {
             Boolean open;
             if (state.equals("current")) open = true;
             else if (state.equals("history")) open = false;
+            else if (state.equals("all")) open = null;
             else throw new IllegalArgumentException("未知故障状态筛选");
-            long[] range = range(request, now, open ? now : TimeUnit.DAYS.toMillis(7));
+            long[] range = range(request, now, Boolean.TRUE.equals(open) ? now : TimeUnit.DAYS.toMillis(7));
             Long[] cursor = cursor(request.query.get("cursor"));
             String id = request.query.get("machineId");
             String group = request.query.get("groupId");
@@ -392,15 +393,18 @@ final class RuntimeDashboard implements DashboardBackend {
                 String id = string(request.body, "machineId", null);
                 String kind = string(request.body, "kind", null);
                 Long until = optionalLong(request.body, "until");
-                if (until == null || until <= now || until > now + TimeUnit.DAYS.toMillis(30)) {
+                if (until == null || until <= now || until > now + TimeUnit.DAYS.toMillis(30) + 60_000L) {
                     return error(400, "invalid_time", "静音截止时间必须在未来 30 天内");
                 }
-                return new Response(201, sharedWrite(request, sql -> {
+                MonitorHistory.Silence created = sharedWrite(request, sql -> {
                     requireBoundAccount(sql, request);
                     return MonitorHistory.setSilence(sql,
                         id == null ? null : parseUuid(id), kind == null ? null : Kind.valueOf(kind.toUpperCase(Locale.ROOT)),
                         until, user, now);
-                }));
+                });
+                JsonObject view = JSON.toJsonTree(created).getAsJsonObject();
+                view.remove("actor");
+                return new Response(201, view);
             }
             return method("GET, POST");
         }
@@ -563,8 +567,7 @@ final class RuntimeDashboard implements DashboardBackend {
                         sql,
                         string(request.body, "name", ""),
                         string(request.body, "scope", ""),
-                        string(request.body, "targetKey", ""),
-                        string(request.body, "targetLabel", null),
+                        parseAlertTargets(request.body, null),
                         string(request.body, "ruleType", ""),
                         optionalInt(request.body, "graceSeconds", 15),
                         optionalLong(request.body, "threshold"),
@@ -585,10 +588,9 @@ final class RuntimeDashboard implements DashboardBackend {
                     if (existing == null) return null;
                     String nextName = request.body.has("name") ? string(request.body, "name", "") : existing.name;
                     String nextScope = request.body.has("scope") ? string(request.body, "scope", "") : existing.scope;
-                    String nextTargetKey = request.body.has("targetKey")
-                        ? string(request.body, "targetKey", "") : existing.targetKey;
-                    String nextTargetLabel = request.body.has("targetLabel")
-                        ? string(request.body, "targetLabel", null) : existing.targetLabel;
+                    List<MonitorHistory.AlertRuleTarget> nextTargets =
+                        (request.body.has("targets") || request.body.has("targetKey"))
+                            ? parseAlertTargets(request.body, existing) : existing.targets;
                     String nextRuleType = request.body.has("ruleType")
                         ? string(request.body, "ruleType", "") : existing.ruleType;
                     int nextGrace = request.body.has("graceSeconds")
@@ -600,7 +602,7 @@ final class RuntimeDashboard implements DashboardBackend {
                     boolean nextNotifyQq = request.body.has("notifyQq")
                         ? optionalBool(request.body, "notifyQq", existing.notifyQq) : existing.notifyQq;
                     return MonitorHistory.updateAlertRule(
-                        sql, id, nextName, nextScope, nextTargetKey, nextTargetLabel, nextRuleType,
+                        sql, id, nextName, nextScope, nextTargets, nextRuleType,
                         nextGrace, nextThreshold, nextEnabled, nextNotifyQq, actor, now);
                 });
                 if (updated == null) return error(404, "not_found", "报警规则不存在");
@@ -616,6 +618,36 @@ final class RuntimeDashboard implements DashboardBackend {
             return method("PATCH, DELETE");
         }
         return error(404, "not_found", "接口不存在");
+    }
+
+    private static List<MonitorHistory.AlertRuleTarget> parseAlertTargets(JsonObject body, MonitorHistory.AlertRule existing) {
+        if (body.has("targets")) {
+            JsonElement raw = body.get("targets");
+            if (raw == null || !raw.isJsonArray()) {
+                throw new IllegalArgumentException("targets 必须是数组");
+            }
+            JsonArray arr = raw.getAsJsonArray();
+            List<MonitorHistory.AlertRuleTarget> list = new ArrayList<>(arr.size());
+            for (JsonElement element : arr) {
+                if (element == null || element.isJsonNull()) continue;
+                if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isString()) {
+                    list.add(new MonitorHistory.AlertRuleTarget(element.getAsString(), null));
+                } else if (element.isJsonObject()) {
+                    JsonObject obj = element.getAsJsonObject();
+                    list.add(new MonitorHistory.AlertRuleTarget(
+                        string(obj, "targetKey", ""),
+                        string(obj, "targetLabel", null)));
+                } else {
+                    throw new IllegalArgumentException("监控目标格式无效");
+                }
+            }
+            return list;
+        }
+        String singleKey = string(body, "targetKey", "");
+        String inheritedLabel = existing != null && existing.targets.size() == 1 && existing.targetKey.equals(singleKey)
+            ? existing.targetLabel : null;
+        String singleLabel = body.has("targetLabel") ? string(body, "targetLabel", null) : inheritedLabel;
+        return Collections.singletonList(new MonitorHistory.AlertRuleTarget(singleKey, singleLabel));
     }
 
     private static int optionalInt(JsonObject object, String key, int fallback) {

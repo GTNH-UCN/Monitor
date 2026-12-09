@@ -5,7 +5,7 @@ export type IconName =
   | 'sun' | 'moon' | 'refresh' | 'bolt' | 'flame' | 'layers' | 'grid' | 'list'
   | 'chevron-down' | 'chevron-right' | 'chevron-left' | 'close' | 'check'
   | 'shield' | 'folder' | 'edit' | 'trash' | 'plus' | 'droplet' | 'cube'
-  | 'clock' | 'activity' | 'user' | 'sliders' | 'eye' | 'eye-off' | 'bell'
+  | 'clock' | 'activity' | 'user' | 'sliders' | 'eye' | 'eye-off' | 'bell' | 'expand' | 'filter'
 
 withDefaults(defineProps<{ name: IconName; size?: number; spin?: boolean }>(), { size: 15, spin: false })
 </script>
@@ -169,6 +169,12 @@ withDefaults(defineProps<{ name: IconName; size?: number; spin?: boolean }>(), {
     </template>
     <template v-else-if="name === 'bell'">
       <path d="M7.5 15.5a2.5 2.5 0 0 0 5 0M15.5 13.5H4.5c.9-1 1.4-2.3 1.4-4.3a4.1 4.1 0 1 1 8.2 0c0 2 .5 3.3 1.4 4.3Z" />
+    </template>
+    <template v-else-if="name === 'expand'">
+      <path d="M12.5 3.5h4v4M7.5 16.5h-4v-4M16.5 3.5l-5 5M3.5 16.5l5-5" />
+    </template>
+    <template v-else-if="name === 'filter'">
+      <path d="M3 4.5h14l-5.2 6.2v4.6l-3.6 1.5v-6.1L3 4.5Z" />
     </template>
   </svg>
 </template>

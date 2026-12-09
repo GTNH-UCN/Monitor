@@ -6,13 +6,14 @@ import {
 } from './api'
 import {
   coordinates, dimensionName, faultId, faultName, isAccountBound, lightSurface, lower,
-  machineHasFault, machineModelKey, machineName, machineOptionLabel, machineState,
-  matchesMachine, missingBindingsText, resourceIcon, shortTime, stateName, validTheme,
+  machineHasFault, machineModelKey, machineModelOptions, machineName, machineOptionLabel, machineState,
+  matchesMachine, matchesSearchText, missingBindingsText, resourceIcon, shortTime, stateName, validTheme,
   type ThemeColors,
 } from './display'
 import AssetIcon from './components/AssetIcon.vue'
 import FaultWorkspace from './components/FaultWorkspace.vue'
 import MachineCard from './components/MachineCard.vue'
+import SearchableSelect, { type SelectOption } from './components/SearchableSelect.vue'
 import TimeRangeBar, { type TimeRange } from './components/TimeRangeBar.vue'
 import UiIcon, { type IconName } from './components/UiIcon.vue'
 import AlertsPage, { type AlertDraftSeed } from './AlertsPage.vue'
@@ -86,7 +87,7 @@ watch(split, value => save('split', String(value)))
 
 function syncBodyBackground() {
   if (typeof document === 'undefined') return
-  if (theme.value === 'light') document.body.style.background = '#f1f3f6'
+  if (theme.value === 'light') document.body.style.background = '#f3f5f8'
   else if (theme.value === 'custom') document.body.style.background = palette.value.background
   else document.body.style.background = '#0d0f12'
 }
@@ -104,8 +105,10 @@ function applyTheme(value: Theme, custom?: ThemeColors) {
 
 const user = ref<User | null>(null)
 const loginOpen = ref(false)
+const loginNotice = ref('')
 const silences = ref<Silence[]>([])
 const silencePending = ref(false)
+const silenceResetToken = ref(0)
 const hiddenConfig = ref<HiddenConfig>({ globalModels: [], personal: [] })
 const showHidden = ref(false)
 const alertRules = ref<AlertRule[]>([])
@@ -141,6 +144,9 @@ const faultDetailError = ref('')
 const faultDetailLoading = ref(false)
 const detail = ref<Machine | null>(null)
 const history = ref<History | null>(null)
+const historyLoading = ref(false)
+const machineFaults = ref<Fault[]>([])
+const machineFaultsCursor = ref('')
 const mobileDetail = ref(false)
 const search = ref('')
 const status = ref('')
@@ -227,7 +233,25 @@ const unloadedCount = computed(() => {
   return Math.max(0, overview.value.discovered - overview.value.loaded)
 })
 const browserDimensions = computed(() => [...new Set(machines.value.map(machine => machine.dimension))].sort((a, b) => a - b))
-const browserTypes = computed(() => [...new Set(machines.value.map(machine => machine.machineClass).filter(Boolean) as string[])].sort())
+const browserModels = computed(() => machineModelOptions(machines.value))
+const dimensionSelectOptions = computed<SelectOption[]>(() => [
+  { value: '', label: '所有维度' },
+  ...browserDimensions.value.map(dim => ({ value: String(dim), label: dimensionName(dim), sublabel: `DIM ${dim}` })),
+])
+const groupSelectOptions = computed<SelectOption[]>(() => [
+  { value: '', label: '所有分组' },
+  ...groups.value.map(item => ({ value: String(item.id), label: item.name })),
+])
+const modelFilterSelectOptions = computed<SelectOption[]>(() => [
+  { value: '', label: '所有机器型号' },
+  ...browserModels.value.map(item => ({
+    value: item.key,
+    label: item.label,
+    sublabel: item.key,
+    badge: `${item.count} 台`,
+    searchText: `${item.label} ${item.key}`,
+  })),
+])
 const machineMap = computed(() => new Map(machines.value.map(machine => [machine.machineId, machine])))
 const selected = computed(() => detail.value?.machineId === selectedId.value ? detail.value : machineMap.value.get(selectedId.value))
 const activeMachineFilters = computed(() =>
@@ -255,19 +279,35 @@ const activeFaultCursor = computed(() => tab.value === 'history' ? pastFaultCurs
 const hasLocalFaultFilter = computed(() => Boolean(faultText.value.trim() || acknowledged.value || faultKind.value
   || faultDimension.value || faultSilence.value))
 const selectedFault = computed(() => {
-  const active = faultList.value.find(fault => faultId(fault) === selectedFaultId.value)
-  if (!active) return undefined
-  return faultDetail.value && faultId(faultDetail.value) === selectedFaultId.value
-    ? faultDetail.value
-    : active
+  if (faultDetail.value && faultId(faultDetail.value) === selectedFaultId.value) return faultDetail.value
+  return faultList.value.find(fault => faultId(fault) === selectedFaultId.value)
 })
 const faultKinds = computed(() => [...new Set([faultKind.value,
   ...faultList.value.map(row => row.faultKind ?? row.kind)].filter((kind): kind is string => !!kind))])
+const faultKindSelectOptions = computed<SelectOption[]>(() => [
+  { value: '', label: '所有故障类型' },
+  ...faultKinds.value.map(kind => {
+    const label = faultName({ machineId: '', kind, startedAt: 0 })
+    return { value: kind, label, searchText: `${label} ${kind}` }
+  }),
+])
+const activeFaultFilters = computed(() =>
+  [faultText.value.trim(), faultDimension.value, faultGroup.value, faultKind.value, acknowledged.value, faultSilence.value]
+    .filter(Boolean).length,
+)
+function resetFaultFilters() {
+  faultText.value = ''
+  faultDimension.value = ''
+  faultGroup.value = ''
+  faultKind.value = ''
+  acknowledged.value = ''
+  faultSilence.value = ''
+}
 const visibleFaults = computed(() => faultList.value.filter(fault => {
   const machine = machineMap.value.get(fault.machineId)
   const text = [fault.machineName, fault.name, faultName(fault), machine?.alias, machine?.display?.name,
-    machine?.name, fault.gtReason].join(' ')
-  return (!faultText.value || text.toLocaleLowerCase().includes(faultText.value.toLocaleLowerCase().trim()))
+    machine?.name, fault.gtReason].filter(Boolean).join(' ')
+  return (!faultText.value || matchesSearchText(text, faultText.value))
     && (!acknowledged.value || (!!fault.acknowledgedAt === (acknowledged.value === 'yes')))
     && (!faultKind.value || (fault.faultKind ?? fault.kind) === faultKind.value)
     && (!faultDimension.value || String(fault.dimension ?? machine?.dimension) === faultDimension.value)
@@ -281,7 +321,7 @@ const visibleMachines = computed(() => {
     && (!status.value || (status.value === 'faulted' ? machineHasFault(machine) : machineState(machine) === status.value))
     && (!dimension.value || String(machine.dimension) === dimension.value)
     && (!group.value || String(machine.groupId) === group.value)
-    && (!machineType.value || machine.machineClass === machineType.value)
+    && (!machineType.value || machineModelKey(machine) === machineType.value)
     && (!energy.value || lower(machine.energyKind) === energy.value)
     && (!favoritesOnly.value || favorites.value.has(machine.machineId)))
   return rows.sort((left, right) => {
@@ -380,7 +420,6 @@ function applyRange(next: number | TimeRange | null) {
   if (typeof next === 'number') editingRange.value = false
   resetFaultList(true)
   detailEpoch++
-  history.value = null
   statistics.value = null
   void refresh()
 }
@@ -499,6 +538,7 @@ function updateUser(next: User | null) {
 
 function signedIn(next: User) {
   loginOpen.value = false
+  loginNotice.value = ''
   sessionChecked = true
   updateUser(next)
   void refresh()
@@ -512,6 +552,13 @@ function signedOut() {
 
 function loginAfterExpiry() {
   signedOut()
+  loginNotice.value = ''
+  loginOpen.value = true
+}
+
+function onPasswordChanged() {
+  signedOut()
+  loginNotice.value = '密码已修改，请使用新密码重新登录。'
   loginOpen.value = true
 }
 
@@ -592,7 +639,7 @@ async function refresh() {
     void refresh()
     return
   }
-  if (page === 'machines' && selectedId.value) await loadDetail(time)
+  if (page === 'machines' && selectedId.value) await loadDetail(time, true)
   if ((page === 'faults' || page === 'history') && selectedFaultId.value) await loadFault(selectedFaultId.value)
   if (epoch === refreshEpoch) {
     pollTimer = setTimeout(refresh, document.visibilityState === 'hidden' ? 10000 : 2000)
@@ -613,21 +660,27 @@ function rangeQuery([from, to]: TimeRange) {
   return '?from=' + from + '&to=' + to + '&limit=100'
 }
 
-async function loadDetail(time = buildRange()) {
+async function loadDetail(time = buildRange(), silent = false) {
   const id = selectedId.value
   if (!id) return
   const epoch = ++detailEpoch
+  if (!silent || !history.value) historyLoading.value = true
+  const faultUrl = `/faults?state=all&machineId=${encodeURIComponent(id)}&from=${time[0]}&to=${time[1]}&limit=100`
   const results = await Promise.allSettled([
     request<Machine>('/machines/' + id),
     request<History>('/machines/' + id + '/history' + rangeQuery(time)),
+    request<Page<Fault> | Fault[]>(faultUrl),
   ] as const)
   if (epoch !== detailEpoch || id !== selectedId.value) return
-  const [detailResult, historyResult] = results
+  historyLoading.value = false
+  const [detailResult, historyResult, faultsResult] = results
   if (detailResult.status === 'fulfilled') detail.value = detailResult.value
   else if (detailResult.reason instanceof ApiError && detailResult.reason.status === 404) {
     selectedId.value = ''
     detail.value = null
     history.value = null
+    machineFaults.value = []
+    machineFaultsCursor.value = ''
     detailError.value = ''
     mobileDetail.value = false
     error.value = '该机器已被移除并永久清理。'
@@ -635,13 +688,45 @@ async function loadDetail(time = buildRange()) {
   } else noteFailure(detailResult.reason)
   detailError.value = historyResult.status === 'rejected' ? message(historyResult.reason) : ''
   if (historyResult.status === 'fulfilled') history.value = historyResult.value
+  if (faultsResult.status === 'fulfilled') {
+    const val = faultsResult.value
+    machineFaults.value = items(val)
+    machineFaultsCursor.value = Array.isArray(val) ? '' : (val.nextCursor ?? '')
+  }
 }
 
 function choose(id: string) {
-  if (selectedId.value !== id) { detail.value = null; history.value = null; detailError.value = '' }
+  if (selectedId.value !== id) {
+    detail.value = null
+    history.value = null
+    machineFaults.value = []
+    machineFaultsCursor.value = ''
+    detailError.value = ''
+  }
   selectedId.value = id
   mobileDetail.value = true
   void loadDetail()
+}
+
+function openFaultFromMachine(fault: Fault) {
+  const id = faultId(fault)
+  if (!id) return
+  const targetTab: Tab = fault.endedAt ? 'history' : 'faults'
+  resetFaultFilters()
+  const listRef = fault.endedAt ? pastFaults : currentFaults
+  if (!listRef.value.some(row => faultId(row) === id)) {
+    listRef.value = [fault, ...listRef.value]
+  }
+  selectedFaultId.value = id
+  faultDetail.value = fault
+  faultDetailError.value = ''
+  lastMonitorTab = targetTab
+  tab.value = targetTab
+  mobileDetail.value = true
+  ++detailEpoch
+  historyLoading.value = false
+  void loadFault(id)
+  void refresh()
 }
 
 function revealMachine(target: Machine) {
@@ -653,7 +738,7 @@ function revealMachine(target: Machine) {
   }
   if (dimension.value && String(target.dimension) !== dimension.value) dimension.value = ''
   if (group.value && String(target.groupId) !== group.value) group.value = ''
-  if (machineType.value && target.machineClass !== machineType.value) machineType.value = ''
+  if (machineType.value && machineModelKey(target) !== machineType.value) machineType.value = ''
   if (energy.value && lower(target.energyKind) !== energy.value) energy.value = ''
   if (favoritesOnly.value && !favorites.value.has(target.machineId)) favoritesOnly.value = false
   if (groupByModel.value) {
@@ -670,6 +755,8 @@ async function openMachine(machineId: string) {
   if (selectedId.value !== machineId) {
     detail.value = null
     history.value = null
+    machineFaults.value = []
+    machineFaultsCursor.value = ''
     detailError.value = ''
   }
   selectedId.value = machineId
@@ -681,7 +768,8 @@ async function openMachine(machineId: string) {
   const resolved = machineMap.value.get(machineId)
   if (resolved) revealMachine(resolved)
   void nextTick(() => {
-    document.querySelector(`[data-machine-id="${machineId}"]`)?.scrollIntoView({ block: 'nearest' })
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(machineId) : machineId
+    document.querySelector(`[data-machine-id="${escaped}"]`)?.scrollIntoView({ block: 'nearest' })
   })
 }
 
@@ -760,7 +848,10 @@ function go(next: Tab) {
   if (next === 'machines' || next === 'faults' || next === 'history' || next === 'silences') lastMonitorTab = next
   tab.value = next
   mobileDetail.value = false
-  if (next !== 'machines') ++detailEpoch
+  if (next !== 'machines') {
+    ++detailEpoch
+    historyLoading.value = false
+  }
   if (next !== 'faults' && next !== 'history') ++faultEpoch
   void refresh()
 }
@@ -785,11 +876,12 @@ async function mutation(path: string, method: string, data?: unknown) {
   }
 }
 
-async function changeSilence(path: string, method: string, data?: unknown) {
+async function changeSilence(path: string, method: string, data?: unknown, resetOnSuccess = false) {
   if (silencePending.value) return
   silencePending.value = true
   try {
-    await mutation(path, method, data)
+    const ok = await mutation(path, method, data)
+    if (ok && resetOnSuccess) silenceResetToken.value++
   } finally { silencePending.value = false }
 }
 
@@ -831,7 +923,7 @@ function onKeydown(event: KeyboardEvent) {
       event.preventDefault()
       faultSearchInput.value.focus()
     }
-  } else if (event.key === 'Escape' && mobileDetail.value) {
+  } else if (event.key === 'Escape' && !event.defaultPrevented && mobileDetail.value && !document.querySelector('dialog[open]')) {
     mobileDetail.value = false
   }
 }
@@ -931,7 +1023,12 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <AuthDialog v-if="loginOpen" @close="loginOpen = false" @signed-in="signedIn" />
+    <AuthDialog
+      v-if="loginOpen"
+      :notice="loginNotice"
+      @close="loginOpen = false; loginNotice = ''"
+      @signed-in="signedIn"
+    />
 
     <main class="main-view">
       <section v-if="tab === 'machines' || tab === 'faults' || tab === 'history'" class="kpi-strip" aria-label="机器总览">
@@ -1079,22 +1176,37 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="toolbar-facets">
-            <select v-model="dimension" aria-label="维度">
-              <option value="">所有维度</option>
-              <option v-for="dim in browserDimensions" :key="dim" :value="String(dim)">{{ dimensionName(dim) }}</option>
-            </select>
+            <SearchableSelect
+              v-model="dimension"
+              compact
+              clearable
+              :options="dimensionSelectOptions"
+              aria-label="维度"
+              placeholder="所有维度"
+              search-placeholder="搜索维度…"
+            />
             <select v-model="status" aria-label="状态">
               <option value="">所有状态</option>
               <option v-for="value in stateOptions" :key="value" :value="value">{{ stateName(value) }}</option>
             </select>
-            <select v-model="group" aria-label="分组">
-              <option value="">所有分组</option>
-              <option v-for="item in groups" :key="item.id" :value="String(item.id)">{{ item.name }}</option>
-            </select>
-            <select v-model="machineType" aria-label="机器类型">
-              <option value="">机器类型</option>
-              <option v-for="type in browserTypes" :key="type" :value="type">{{ type.split('.').at(-1) }}</option>
-            </select>
+            <SearchableSelect
+              v-model="group"
+              compact
+              clearable
+              :options="groupSelectOptions"
+              aria-label="分组"
+              placeholder="所有分组"
+              search-placeholder="搜索分组…"
+            />
+            <SearchableSelect
+              v-model="machineType"
+              compact
+              clearable
+              :options="modelFilterSelectOptions"
+              aria-label="机器类型"
+              placeholder="机器型号"
+              search-placeholder="搜索机器型号、拼音或首字母…"
+            />
             <select v-model="energy" aria-label="供能类型">
               <option value="">供能类型</option>
               <option value="eu">电力</option>
@@ -1240,6 +1352,9 @@ onBeforeUnmount(() => {
               :machine="selected"
               :history="history"
               :history-error="detailError"
+              :history-loading="historyLoading"
+              :machine-faults="machineFaults"
+              :machine-faults-cursor="machineFaultsCursor"
               :user="user"
               :groups="groups"
               :icon-pack="iconPack"
@@ -1261,6 +1376,7 @@ onBeforeUnmount(() => {
               @update:custom-to="customTo = $event"
               @toggle-hide="togglePersonalHide"
               @create-alert="createAlertForMachine"
+              @open-fault="openFaultFromMachine"
             />
             <div v-else class="empty">
               <UiIcon name="cpu" :size="30" />
@@ -1343,18 +1459,33 @@ onBeforeUnmount(() => {
               <span v-else class="search-kbd" aria-hidden="true">/</span>
             </div>
             <div class="toolbar-facets" style="border-top: 0; padding-top: 0">
-              <select v-model="faultDimension" aria-label="故障维度">
-                <option value="">所有维度</option>
-                <option v-for="dim in browserDimensions" :key="dim" :value="String(dim)">{{ dimensionName(dim) }}</option>
-              </select>
-              <select v-model="faultGroup" aria-label="故障分组">
-                <option value="">所有分组</option>
-                <option v-for="item in groups" :key="item.id" :value="String(item.id)">{{ item.name }}</option>
-              </select>
-              <select v-model="faultKind" aria-label="故障类型">
-                <option value="">所有故障类型</option>
-                <option v-for="kind in faultKinds" :key="kind" :value="kind">{{ faultName({ machineId: '', kind, startedAt: 0 }) }}</option>
-              </select>
+              <SearchableSelect
+                v-model="faultDimension"
+                compact
+                clearable
+                :options="dimensionSelectOptions"
+                aria-label="故障维度"
+                placeholder="所有维度"
+                search-placeholder="搜索维度…"
+              />
+              <SearchableSelect
+                v-model="faultGroup"
+                compact
+                clearable
+                :options="groupSelectOptions"
+                aria-label="故障分组"
+                placeholder="所有分组"
+                search-placeholder="搜索分组…"
+              />
+              <SearchableSelect
+                v-model="faultKind"
+                compact
+                clearable
+                :options="faultKindSelectOptions"
+                aria-label="故障类型"
+                placeholder="所有故障类型"
+                search-placeholder="搜索故障类型或拼音…"
+              />
               <select v-model="acknowledged" aria-label="确认状态">
                 <option value="">全部确认状态</option>
                 <option value="no">未确认</option>
@@ -1365,6 +1496,10 @@ onBeforeUnmount(() => {
                 <option value="no">未静音</option>
                 <option value="yes">已静音</option>
               </select>
+              <button v-if="activeFaultFilters" type="button" class="small quiet" @click="resetFaultFilters">
+                <UiIcon name="close" :size="12" />
+                清除筛选 ({{ activeFaultFilters }})
+              </button>
             </div>
           </div>
         </section>
@@ -1393,6 +1528,7 @@ onBeforeUnmount(() => {
           @close-mobile="mobileDetail = false"
           @retry-detail="loadFault"
           @open-machine="openMachine"
+          @open-settings="go('settings')"
           @ack="id => mutation('/faults/' + id + '/ack', 'POST')"
           @silence="fault => mutation('/silences', 'POST', { machineId: fault.machineId, kind: fault.faultKind ?? fault.kind, until: Date.now() + 1800000 })"
           @start-resize="startSplitResize"
@@ -1419,7 +1555,8 @@ onBeforeUnmount(() => {
         :can-write="accountBound"
         :now="now"
         :pending="silencePending"
-        @create="data => changeSilence('/silences', 'POST', data)"
+        :reset-token="silenceResetToken"
+        @create="data => changeSilence('/silences', 'POST', data, true)"
         @remove="id => changeSilence('/silences/' + id, 'DELETE')"
         @login="loginOpen = true"
         @bind="go('settings')"
@@ -1448,6 +1585,7 @@ onBeforeUnmount(() => {
         @login="loginOpen = true"
         @logout="logout"
         @expired="signedOut"
+        @password-changed="onPasswordChanged"
         @refresh="refresh"
       />
     </main>

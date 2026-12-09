@@ -35,7 +35,7 @@ final class DashboardApi {
     private static final Gson GSON = new GsonBuilder().setStrictness(Strictness.STRICT).create();
     private static final String API = "/api/v1";
     private static final String SESSION_COOKIE = "gtmon_session";
-    private static final int BODY_LIMIT = 16 * 1024;
+    private static final int BODY_LIMIT = 64 * 1024;
     private final DashboardAuth auth;
     private final DashboardBackend backend;
     private final MachineQueries machines;

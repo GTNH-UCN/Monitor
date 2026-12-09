@@ -130,21 +130,51 @@ export function duration(milliseconds: number) {
   const minutes = Math.floor((total % 3600) / 60)
   return hours ? `${hours} 小时 ${minutes} 分钟` : `${minutes} 分钟`
 }
-const pinyinCache = new Map<string, string>()
-export function matchesMachine(machine: Machine, input: string) {
-  const term = input.toLocaleLowerCase().trim()
-  if (!term) return true
-  const names = [machine.alias, machine.display?.name, machine.name].filter(Boolean).join(' ') || '未知机器'
-  const text = `${names} ${machine.machineClass ?? ''} ${coordinates(machine)} ${dimensionName(machine.dimension)}`
-    .toLocaleLowerCase()
-  if (text.includes(term) || text.replaceAll(' ', '').includes(term.replaceAll(' ', ''))) return true
-  let alternative = pinyinCache.get(names)
-  if (alternative === undefined) {
-    alternative = pinyin(names, { toneType: 'none', nonZh: 'consecutive' }).toLowerCase().replaceAll(' ', '')
-    if (pinyinCache.size >= 4096) pinyinCache.clear()
-    pinyinCache.set(names, alternative)
+export function machineModelOptions(machines: Machine[]) {
+  const map = new Map<string, { key: string; label: string; count: number }>()
+  for (const machine of machines) {
+    if (lower(machine.availability) === 'removed') continue
+    const key = machineModelKey(machine)
+    if (!key) continue
+    const existing = map.get(key)
+    if (existing) existing.count++
+    else map.set(key, { key, label: machineModelLabel(machine), count: 1 })
   }
-  return alternative.includes(term.replaceAll(' ', ''))
+  return [...map.values()].sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
+}
+const pinyinCache = new Map<string, { full: string; initials: string }>()
+function pinyinForms(text: string) {
+  let cached = pinyinCache.get(text)
+  if (cached === undefined) {
+    const full = pinyin(text, { toneType: 'none', nonZh: 'consecutive' }).toLowerCase().replaceAll(' ', '')
+    const initials = pinyin(text, { pattern: 'first', toneType: 'none', nonZh: 'consecutive' }).toLowerCase().replaceAll(' ', '')
+    cached = { full, initials }
+    if (pinyinCache.size >= 4096) pinyinCache.clear()
+    pinyinCache.set(text, cached)
+  }
+  return cached
+}
+/** 支持中英文子串、去空格、多词空格组合，以及中文全拼与拼音首字母缩写搜索。 */
+export function matchesSearchText(haystack: string, input: string) {
+  const raw = input.toLocaleLowerCase().trim()
+  if (!raw) return true
+  const tokens = raw.split(/\s+/).filter(Boolean)
+  const lowerText = haystack.toLocaleLowerCase()
+  const compactText = lowerText.replaceAll(' ', '')
+  let forms: { full: string; initials: string } | null = null
+  for (const token of tokens) {
+    if (lowerText.includes(token) || compactText.includes(token)) continue
+    if (forms === null) forms = pinyinForms(haystack)
+    if (!forms.full.includes(token) && !forms.initials.includes(token)) return false
+  }
+  return true
+}
+export function matchesMachine(machine: Machine, input: string) {
+  if (!input.trim()) return true
+  const names = [machine.alias, machine.display?.name, machine.name].filter(Boolean).join(' ') || '未知机器'
+  const meta = machine.metaId != null ? `meta:${machine.metaId} gt#${machine.metaId}` : ''
+  const text = `${names} ${machine.machineClass ?? ''} ${meta} ${coordinates(machine)} ${dimensionName(machine.dimension)}`
+  return matchesSearchText(text, input)
 }
 
 export interface ThemeColors { background: string; panel: string; text: string; accent: string }

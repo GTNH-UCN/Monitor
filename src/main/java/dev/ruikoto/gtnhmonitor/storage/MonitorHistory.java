@@ -8,7 +8,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -456,6 +458,7 @@ public final class MonitorHistory {
         }
         Silence[] result = new Silence[1];
         MonitorDatabase.transaction(connection, () -> {
+            if (machineId != null) requireMachineExists(connection, machineId.toString());
             try (PreparedStatement sql = connection.prepareStatement(
                 "INSERT INTO silences(machine_id,kind,until_at,actor,created_at) VALUES(?,?,?,?,?) RETURNING *")) {
                 sql.setString(1, machineId == null ? null : machineId.toString());
@@ -615,43 +618,75 @@ public final class MonitorHistory {
         });
     }
 
+    private static final int MAX_RULE_TARGETS = 100;
+
     public static List<AlertRule> alertRules(Connection connection) throws SQLException {
+        List<AlertRuleRow> rowsList = new ArrayList<>();
         try (Statement sql = connection.createStatement();
             ResultSet rows = sql.executeQuery(
                 "SELECT id,name,scope,target_key,target_label,rule_type,grace_seconds,threshold,enabled,notify_qq,"
                     + "updated_at FROM alert_rules ORDER BY enabled DESC,id DESC LIMIT 500")) {
-            List<AlertRule> result = new ArrayList<>();
-            while (rows.next()) result.add(new AlertRule(rows));
-            return result;
+            while (rows.next()) rowsList.add(new AlertRuleRow(rows));
         }
+        if (rowsList.isEmpty()) return Collections.emptyList();
+        Map<Long, List<AlertRuleTarget>> targetMap = loadAlertRuleTargets(connection);
+        List<AlertRule> result = new ArrayList<>(rowsList.size());
+        for (AlertRuleRow row : rowsList) {
+            List<AlertRuleTarget> targets = targetMap.get(row.id);
+            if (targets == null || targets.isEmpty()) {
+                targets = Collections.singletonList(new AlertRuleTarget(row.targetKey, row.targetLabel));
+            }
+            result.add(new AlertRule(row, targets));
+        }
+        return result;
     }
 
     public static AlertRule alertRule(Connection connection, long id) throws SQLException {
+        AlertRuleRow rowData;
         try (PreparedStatement sql = connection.prepareStatement(
             "SELECT id,name,scope,target_key,target_label,rule_type,grace_seconds,threshold,enabled,notify_qq,"
                 + "updated_at FROM alert_rules WHERE id=?")) {
             sql.setLong(1, id);
             try (ResultSet row = sql.executeQuery()) {
-                return row.next() ? new AlertRule(row) : null;
+                if (!row.next()) return null;
+                rowData = new AlertRuleRow(row);
             }
         }
+        List<AlertRuleTarget> targets = loadAlertRuleTargets(connection, id);
+        if (targets.isEmpty()) {
+            targets = Collections.singletonList(new AlertRuleTarget(rowData.targetKey, rowData.targetLabel));
+        }
+        return new AlertRule(rowData, targets);
     }
 
     public static AlertRule createAlertRule(Connection connection, String name, String scope, String targetKey,
         String targetLabel, String ruleType, int graceSeconds, Long threshold, boolean enabled, boolean notifyQq,
         UUID actor, long now) throws SQLException {
+        return createAlertRule(connection, name, scope,
+            Collections.singletonList(new AlertRuleTarget(targetKey, targetLabel)),
+            ruleType, graceSeconds, threshold, enabled, notifyQq, actor, now);
+    }
+
+    public static AlertRule createAlertRule(Connection connection, String name, String scope,
+        List<AlertRuleTarget> targets, String ruleType, int graceSeconds, Long threshold, boolean enabled,
+        boolean notifyQq, UUID actor, long now) throws SQLException {
         String cleanName = cleanText(name, 80, true);
         String cleanScope = cleanScope(scope);
-        String cleanKey = "MACHINE".equals(cleanScope) ? cleanMachineKey(targetKey) : cleanModelKey(targetKey);
-        String cleanLabel = cleanText(targetLabel, 128, false);
+        List<AlertRuleTarget> cleanTargets = cleanAlertTargets(cleanScope, targets);
         String cleanType = cleanRuleType(ruleType);
-        validateRuleParams(cleanType, graceSeconds, threshold);
+        int effectiveGrace = "MACHINE_REMOVED".equals(cleanType) ? 0 : graceSeconds;
+        validateRuleParams(cleanType, effectiveGrace, threshold);
+        String primaryKey = cleanTargets.get(0).targetKey;
+        String summaryLabel = summarizeTargets(cleanTargets);
         AlertRule[] created = new AlertRule[1];
         MonitorDatabase.transaction(connection, () -> {
-            if ("MACHINE".equals(cleanScope)) requireMachineExists(connection, cleanKey);
+            if ("MACHINE".equals(cleanScope)) {
+                for (AlertRuleTarget target : cleanTargets) requireMachineExists(connection, target.targetKey);
+            }
             if (countRows(connection, "SELECT COUNT(*) FROM alert_rules", null) >= 500) {
                 throw new IllegalArgumentException("自定义报警规则最多创建 500 条");
             }
+            AlertRuleRow inserted;
             try (PreparedStatement sql = connection.prepareStatement(
                 "INSERT INTO alert_rules(name,scope,target_key,target_label,rule_type,grace_seconds,threshold,"
                     + "enabled,notify_qq,created_by,updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
@@ -659,10 +694,10 @@ public final class MonitorHistory {
                     + "notify_qq,updated_at")) {
                 sql.setString(1, cleanName);
                 sql.setString(2, cleanScope);
-                sql.setString(3, cleanKey);
-                sql.setString(4, cleanLabel);
+                sql.setString(3, primaryKey);
+                sql.setString(4, summaryLabel);
                 sql.setString(5, cleanType);
-                sql.setInt(6, graceSeconds);
+                sql.setInt(6, effectiveGrace);
                 SnapshotHistory.setLong(sql, 7, "LOW_ENERGY_DRAW".equals(cleanType) ? threshold : null);
                 sql.setBoolean(8, enabled);
                 sql.setBoolean(9, notifyQq);
@@ -671,9 +706,11 @@ public final class MonitorHistory {
                 sql.setLong(12, now);
                 try (ResultSet row = sql.executeQuery()) {
                     if (!row.next()) throw new SQLException("无法创建报警规则");
-                    created[0] = new AlertRule(row);
+                    inserted = new AlertRuleRow(row);
                 }
             }
+            replaceAlertRuleTargets(connection, inserted.id, cleanTargets);
+            created[0] = new AlertRule(inserted, cleanTargets);
             audit(connection, actor, now, "create_alert_rule", cleanName);
         });
         return created[0];
@@ -682,14 +719,35 @@ public final class MonitorHistory {
     public static AlertRule updateAlertRule(Connection connection, long id, String name, String scope, String targetKey,
         String targetLabel, String ruleType, int graceSeconds, Long threshold, boolean enabled, boolean notifyQq,
         UUID actor, long now) throws SQLException {
+        return updateAlertRule(connection, id, name, scope,
+            Collections.singletonList(new AlertRuleTarget(targetKey, targetLabel)),
+            ruleType, graceSeconds, threshold, enabled, notifyQq, actor, now);
+    }
+
+    public static AlertRule updateAlertRule(Connection connection, long id, String name, String scope,
+        List<AlertRuleTarget> targets, String ruleType, int graceSeconds, Long threshold, boolean enabled,
+        boolean notifyQq, UUID actor, long now) throws SQLException {
         String cleanName = cleanText(name, 80, true);
         String cleanScope = cleanScope(scope);
-        String cleanKey = "MACHINE".equals(cleanScope) ? cleanMachineKey(targetKey) : cleanModelKey(targetKey);
-        String cleanLabel = cleanText(targetLabel, 128, false);
+        List<AlertRuleTarget> cleanTargets = cleanAlertTargets(cleanScope, targets);
         String cleanType = cleanRuleType(ruleType);
-        validateRuleParams(cleanType, graceSeconds, threshold);
+        int effectiveGrace = "MACHINE_REMOVED".equals(cleanType) ? 0 : graceSeconds;
+        validateRuleParams(cleanType, effectiveGrace, threshold);
+        String primaryKey = cleanTargets.get(0).targetKey;
+        String summaryLabel = summarizeTargets(cleanTargets);
         AlertRule[] updated = new AlertRule[1];
         MonitorDatabase.transaction(connection, () -> {
+            AlertRule existing = alertRule(connection, id);
+            if (existing == null) return;
+            if ("MACHINE".equals(cleanScope)) {
+                Set<String> alreadyBound = "MACHINE".equals(existing.scope) ? existing.targetKeys : Collections.emptySet();
+                for (AlertRuleTarget target : cleanTargets) {
+                    if (!alreadyBound.contains(target.targetKey)) {
+                        requireMachineExists(connection, target.targetKey);
+                    }
+                }
+            }
+            AlertRuleRow saved;
             try (PreparedStatement sql = connection.prepareStatement(
                 "UPDATE alert_rules SET name=?,scope=?,target_key=?,target_label=?,rule_type=?,grace_seconds=?,"
                     + "threshold=?,enabled=?,notify_qq=?,updated_by=?,updated_at=? WHERE id=?"
@@ -697,10 +755,10 @@ public final class MonitorHistory {
                     + "notify_qq,updated_at")) {
                 sql.setString(1, cleanName);
                 sql.setString(2, cleanScope);
-                sql.setString(3, cleanKey);
-                sql.setString(4, cleanLabel);
+                sql.setString(3, primaryKey);
+                sql.setString(4, summaryLabel);
                 sql.setString(5, cleanType);
-                sql.setInt(6, graceSeconds);
+                sql.setInt(6, effectiveGrace);
                 SnapshotHistory.setLong(sql, 7, "LOW_ENERGY_DRAW".equals(cleanType) ? threshold : null);
                 sql.setBoolean(8, enabled);
                 sql.setBoolean(9, notifyQq);
@@ -708,10 +766,13 @@ public final class MonitorHistory {
                 sql.setLong(11, now);
                 sql.setLong(12, id);
                 try (ResultSet row = sql.executeQuery()) {
-                    if (row.next()) updated[0] = new AlertRule(row);
+                    if (!row.next()) return;
+                    saved = new AlertRuleRow(row);
                 }
             }
-            if (updated[0] != null) audit(connection, actor, now, "update_alert_rule", cleanName);
+            replaceAlertRuleTargets(connection, id, cleanTargets);
+            updated[0] = new AlertRule(saved, cleanTargets);
+            audit(connection, actor, now, "update_alert_rule", cleanName);
         });
         return updated[0];
     }
@@ -719,6 +780,81 @@ public final class MonitorHistory {
     public static boolean deleteAlertRule(Connection connection, long id, UUID actor, long now) throws SQLException {
         return deleteAndAudit(connection, "DELETE FROM alert_rules WHERE id=? RETURNING name", id, actor, now,
             "delete_alert_rule");
+    }
+
+    private static List<AlertRuleTarget> cleanAlertTargets(String scope, List<AlertRuleTarget> rawTargets) {
+        if (rawTargets == null || rawTargets.isEmpty()) {
+            throw new IllegalArgumentException("请至少选择一个监控目标");
+        }
+        Map<String, AlertRuleTarget> deduped = new LinkedHashMap<>();
+        for (AlertRuleTarget item : rawTargets) {
+            if (item == null) continue;
+            String key = "MACHINE".equals(scope) ? cleanMachineKey(item.targetKey) : cleanModelKey(item.targetKey);
+            String label = cleanText(item.targetLabel, 128, false);
+            if (!deduped.containsKey(key)) {
+                if (deduped.size() >= MAX_RULE_TARGETS) {
+                    throw new IllegalArgumentException("单条规则最多选择 " + MAX_RULE_TARGETS + " 个目标");
+                }
+                deduped.put(key, new AlertRuleTarget(key, label));
+            }
+        }
+        if (deduped.isEmpty()) {
+            throw new IllegalArgumentException("请至少选择一个监控目标");
+        }
+        return Collections.unmodifiableList(new ArrayList<>(deduped.values()));
+    }
+
+    static String summarizeTargets(List<AlertRuleTarget> targets) {
+        if (targets.isEmpty()) return null;
+        AlertRuleTarget first = targets.get(0);
+        String base = first.targetLabel != null && !first.targetLabel.isEmpty() ? first.targetLabel : first.targetKey;
+        if (targets.size() == 1) return first.targetLabel;
+        String summary = base + " 等 " + targets.size() + " 项";
+        return summary.length() <= 128 ? summary : summary.substring(0, 128);
+    }
+
+    private static Map<Long, List<AlertRuleTarget>> loadAlertRuleTargets(Connection connection) throws SQLException {
+        Map<Long, List<AlertRuleTarget>> result = new LinkedHashMap<>();
+        try (Statement sql = connection.createStatement();
+            ResultSet rows = sql.executeQuery(
+                "SELECT rule_id,target_key,target_label FROM alert_rule_targets ORDER BY rule_id,rowid")) {
+            while (rows.next()) {
+                long ruleId = rows.getLong(1);
+                result.computeIfAbsent(ruleId, ignored -> new ArrayList<>())
+                    .add(new AlertRuleTarget(rows.getString(2), rows.getString(3)));
+            }
+        }
+        return result;
+    }
+
+    private static List<AlertRuleTarget> loadAlertRuleTargets(Connection connection, long ruleId) throws SQLException {
+        List<AlertRuleTarget> result = new ArrayList<>();
+        try (PreparedStatement sql = connection.prepareStatement(
+            "SELECT target_key,target_label FROM alert_rule_targets WHERE rule_id=? ORDER BY rowid")) {
+            sql.setLong(1, ruleId);
+            try (ResultSet rows = sql.executeQuery()) {
+                while (rows.next()) result.add(new AlertRuleTarget(rows.getString(1), rows.getString(2)));
+            }
+        }
+        return result;
+    }
+
+    private static void replaceAlertRuleTargets(Connection connection, long ruleId, List<AlertRuleTarget> targets)
+        throws SQLException {
+        try (PreparedStatement delete = connection.prepareStatement("DELETE FROM alert_rule_targets WHERE rule_id=?")) {
+            delete.setLong(1, ruleId);
+            delete.executeUpdate();
+        }
+        try (PreparedStatement insert = connection.prepareStatement(
+            "INSERT INTO alert_rule_targets(rule_id,target_key,target_label) VALUES(?,?,?)")) {
+            for (AlertRuleTarget target : targets) {
+                insert.setLong(1, ruleId);
+                insert.setString(2, target.targetKey);
+                insert.setString(3, target.targetLabel);
+                insert.addBatch();
+            }
+            insert.executeBatch();
+        }
     }
 
     private static String cleanScope(String scope) {
@@ -1159,21 +1295,32 @@ public final class MonitorHistory {
         }
     }
 
-    public static final class AlertRule {
+    public static final class AlertRuleTarget {
 
-        public final long id;
-        public final String name;
-        public final String scope;
         public final String targetKey;
         public final String targetLabel;
-        public final String ruleType;
-        public final int graceSeconds;
-        public final Long threshold;
-        public final boolean enabled;
-        public final boolean notifyQq;
-        public final long updatedAt;
 
-        private AlertRule(ResultSet row) throws SQLException {
+        public AlertRuleTarget(String targetKey, String targetLabel) {
+            this.targetKey = targetKey;
+            this.targetLabel = targetLabel;
+        }
+    }
+
+    private static final class AlertRuleRow {
+
+        final long id;
+        final String name;
+        final String scope;
+        final String targetKey;
+        final String targetLabel;
+        final String ruleType;
+        final int graceSeconds;
+        final Long threshold;
+        final boolean enabled;
+        final boolean notifyQq;
+        final long updatedAt;
+
+        AlertRuleRow(ResultSet row) throws SQLException {
             id = row.getLong("id");
             name = row.getString("name");
             scope = row.getString("scope");
@@ -1185,6 +1332,45 @@ public final class MonitorHistory {
             enabled = row.getBoolean("enabled");
             notifyQq = row.getBoolean("notify_qq");
             updatedAt = row.getLong("updated_at");
+        }
+    }
+
+    public static final class AlertRule {
+
+        public final long id;
+        public final String name;
+        public final String scope;
+        public final String targetKey;
+        public final String targetLabel;
+        public final List<AlertRuleTarget> targets;
+        public final String ruleType;
+        public final int graceSeconds;
+        public final Long threshold;
+        public final boolean enabled;
+        public final boolean notifyQq;
+        public final long updatedAt;
+        private final transient Set<String> targetKeys;
+
+        private AlertRule(AlertRuleRow row, List<AlertRuleTarget> targets) {
+            this.id = row.id;
+            this.name = row.name;
+            this.scope = row.scope;
+            this.targets = Collections.unmodifiableList(new ArrayList<>(targets));
+            this.targetKey = this.targets.isEmpty() ? row.targetKey : this.targets.get(0).targetKey;
+            this.targetLabel = row.targetLabel;
+            this.ruleType = row.ruleType;
+            this.graceSeconds = row.graceSeconds;
+            this.threshold = row.threshold;
+            this.enabled = row.enabled;
+            this.notifyQq = row.notifyQq;
+            this.updatedAt = row.updatedAt;
+            Set<String> keys = new HashSet<>(this.targets.size() * 2);
+            for (AlertRuleTarget item : this.targets) keys.add(item.targetKey);
+            this.targetKeys = Collections.unmodifiableSet(keys);
+        }
+
+        public boolean hasTargetKey(String key) {
+            return key != null && targetKeys.contains(key);
         }
     }
 }

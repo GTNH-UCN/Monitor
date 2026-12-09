@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { AlertRule, AlertRuleType, Machine } from './api'
+import type { AlertRule, AlertRuleTarget, AlertRuleType, Machine } from './api'
 import {
-  alertRuleTypeOptions, duration, lower, machineModelKey, machineModelLabel,
-  machineName, machineOptionLabel,
+  alertRuleTypeOptions, coordinates, dimensionName, duration, lower, machineModelKey,
+  machineModelOptions, machineName, machineOptionLabel,
 } from './display'
+import SearchableSelect, { type SelectOption } from './components/SearchableSelect.vue'
 import UiIcon from './components/UiIcon.vue'
 
 export interface AlertDraftSeed {
@@ -37,68 +38,166 @@ const gracePresets = [
 ]
 
 const editingId = ref<number | null>(null)
-const editingTargetLabel = ref('')
+const editingTargetLabels = ref<Record<string, string>>({})
 const name = ref('')
 const scope = ref<'MACHINE' | 'MODEL'>('MACHINE')
-const targetKey = ref('')
+const selectedTargets = ref<string[]>([])
 const ruleType = ref<AlertRuleType>('STOPPED_RUNNING')
 const graceSeconds = ref(15)
 const threshold = ref<number>(100)
 const enabled = ref(true)
 const notifyQq = ref(true)
+const editingNotice = ref('')
+
+const machineMap = computed(() => new Map(props.machines.map(m => [m.machineId, m])))
 
 const orderedMachines = computed(() =>
   props.machines
     .filter(m => lower(m.availability) !== 'removed')
-    .sort((a, b) => machineName(a).localeCompare(machineName(b), 'zh-CN'))
-    .map(m => ({ id: m.machineId, label: machineOptionLabel(m) })),
+    .sort((a, b) => machineName(a).localeCompare(machineName(b), 'zh-CN')),
 )
 
-const orderedModels = computed(() => {
-  const map = new Map<string, { key: string; label: string; count: number }>()
-  for (const m of props.machines) {
-    if (lower(m.availability) === 'removed') continue
-    const key = machineModelKey(m)
-    if (!key) continue
-    const existing = map.get(key)
-    if (existing) existing.count++
-    else map.set(key, { key, label: machineModelLabel(m), count: 1 })
+const orderedModels = computed(() => machineModelOptions(props.machines))
+const modelMap = computed(() => new Map(orderedModels.value.map(m => [m.key, m])))
+
+const machineOptions = computed<SelectOption[]>(() => {
+  const list: SelectOption[] = []
+  const seen = new Set<string>()
+  for (const m of orderedMachines.value) {
+    seen.add(m.machineId)
+    list.push({
+      value: m.machineId,
+      label: machineName(m),
+      sublabel: `${dimensionName(m.dimension)} · ${coordinates(m)}`,
+      badge: m.metaId != null ? `GT #${m.metaId}` : undefined,
+      searchText: `${machineName(m)} ${m.alias ?? ''} ${m.display?.name ?? ''} ${m.name} ${dimensionName(m.dimension)} ${coordinates(m)} ${machineModelKey(m)}`,
+    })
   }
-  return [...map.values()].sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
+  if (scope.value === 'MACHINE') {
+    for (const key of selectedTargets.value) {
+      if (seen.has(key)) continue
+      const existing = machineMap.value.get(key)
+      const statusText = existing && lower(existing.availability) === 'removed' ? '已移除' : '未追踪'
+      const baseLabel = existing ? machineName(existing) : (editingTargetLabels.value[key] || key.slice(0, 8))
+      list.unshift({
+        value: key,
+        label: `${baseLabel}（${statusText}）`,
+        sublabel: existing ? `${dimensionName(existing.dimension)} · ${coordinates(existing)}` : key,
+        badge: statusText,
+      })
+    }
+  }
+  return list
 })
 
-const currentTypeInfo = computed(() => alertRuleTypeOptions.find(opt => opt.value === ruleType.value) ?? alertRuleTypeOptions[0])
-
-const missingEditingMachine = computed(() =>
-  editingId.value != null && scope.value === 'MACHINE' && Boolean(targetKey.value)
-  && !orderedMachines.value.some(m => m.id === targetKey.value),
-)
-
-const missingEditingModel = computed(() =>
-  editingId.value != null && scope.value === 'MODEL' && Boolean(targetKey.value)
-  && !orderedModels.value.some(m => m.key === targetKey.value),
-)
-
-const resolvedTargetLabel = computed(() => {
-  if (scope.value === 'MACHINE') {
-    const found = props.machines.find(m => m.machineId === targetKey.value)
-    return found ? machineName(found) : (editingTargetLabel.value || targetKey.value)
+const modelOptions = computed<SelectOption[]>(() => {
+  const list: SelectOption[] = []
+  const seen = new Set<string>()
+  for (const item of orderedModels.value) {
+    seen.add(item.key)
+    list.push({
+      value: item.key,
+      label: item.label,
+      sublabel: item.key,
+      badge: `${item.count} 台`,
+      searchText: `${item.label} ${item.key}`,
+    })
   }
-  const found = orderedModels.value.find(m => m.key === targetKey.value)
-  return found ? found.label : (editingTargetLabel.value || targetKey.value)
+  if (scope.value === 'MODEL') {
+    for (const key of selectedTargets.value) {
+      if (seen.has(key)) continue
+      const baseLabel = editingTargetLabels.value[key] || key
+      list.unshift({
+        value: key,
+        label: `${baseLabel}（当前无存活实例）`,
+        sublabel: key,
+        badge: '0 台',
+      })
+    }
+  }
+  return list
 })
 
-const validTarget = computed(() => {
-  const key = targetKey.value.trim()
-  if (!key) return false
-  if (scope.value === 'MACHINE') {
-    return orderedMachines.value.some(m => m.id === key) || missingEditingMachine.value
+const currentTypeInfo = computed(() =>
+  alertRuleTypeOptions.find(opt => opt.value === ruleType.value) ?? alertRuleTypeOptions[0],
+)
+
+function normalizedTargets(rule: AlertRule): AlertRuleTarget[] {
+  if (rule.targets && rule.targets.length > 0) return rule.targets
+  return rule.targetKey ? [{ targetKey: rule.targetKey, targetLabel: rule.targetLabel ?? null }] : []
+}
+
+function labelForTarget(ruleScope: 'MACHINE' | 'MODEL', key: string, storedLabel?: string | null) {
+  if (ruleScope === 'MACHINE') {
+    const found = machineMap.value.get(key)
+    if (found) {
+      const removed = lower(found.availability) === 'removed'
+      return removed ? `${machineName(found)}（已移除）` : machineName(found)
+    }
+    return `${storedLabel || key.slice(0, 8)}（未追踪）`
   }
-  return orderedModels.value.some(m => m.key === key) || missingEditingModel.value
+  const found = modelMap.value.get(key)
+  return found ? found.label : (storedLabel || key)
+}
+
+function detailLabelForTarget(ruleScope: 'MACHINE' | 'MODEL', key: string, storedLabel?: string | null) {
+  if (ruleScope === 'MACHINE') {
+    const found = machineMap.value.get(key)
+    if (found) return machineOptionLabel(found)
+    return `${storedLabel || key.slice(0, 8)}（未追踪）`
+  }
+  const found = modelMap.value.get(key)
+  return found ? `${found.label}（${found.count} 台）` : (storedLabel || key)
+}
+
+function matchedModelMachineCount(rule: AlertRule) {
+  if (rule.scope !== 'MODEL') return 0
+  let total = 0
+  for (const t of normalizedTargets(rule)) {
+    total += modelMap.value.get(t.targetKey)?.count ?? 0
+  }
+  return total
+}
+
+function ruleTargetChips(rule: AlertRule) {
+  const list = normalizedTargets(rule).map(t => ({
+    key: t.targetKey,
+    short: labelForTarget(rule.scope, t.targetKey, t.targetLabel),
+    full: detailLabelForTarget(rule.scope, t.targetKey, t.targetLabel),
+  }))
+  return {
+    visible: list.slice(0, 4),
+    overflow: list.slice(4),
+    total: list.length,
+  }
+}
+
+const resolvedTargetEntries = computed<AlertRuleTarget[]>(() =>
+  selectedTargets.value.map(key => {
+    if (scope.value === 'MACHINE') {
+      const found = machineMap.value.get(key)
+      return { targetKey: key, targetLabel: found ? machineName(found) : (editingTargetLabels.value[key] || null) }
+    }
+    const found = modelMap.value.get(key)
+    return { targetKey: key, targetLabel: found ? found.label : (editingTargetLabels.value[key] || null) }
+  }),
+)
+
+const autoTargetSummary = computed(() => {
+  const entries = resolvedTargetEntries.value
+  if (!entries.length) return ''
+  const first = entries[0].targetLabel || entries[0].targetKey
+  return entries.length === 1 ? first : `${first} 等 ${entries.length} 项`
+})
+
+const selectedModelTotalMachines = computed(() => {
+  if (scope.value !== 'MODEL') return 0
+  return selectedTargets.value.reduce((sum, key) => sum + (modelMap.value.get(key)?.count ?? 0), 0)
 })
 
 const valid = computed(() =>
-  validTarget.value
+  selectedTargets.value.length > 0
+  && selectedTargets.value.length <= 100
   && (ruleType.value === 'MACHINE_REMOVED'
     || (Number.isInteger(graceSeconds.value) && graceSeconds.value >= 0 && graceSeconds.value <= 86400))
   && (ruleType.value !== 'LOW_ENERGY_DRAW'
@@ -108,9 +207,10 @@ const valid = computed(() =>
 watch(() => props.seed, seed => {
   if (!seed) return
   editingId.value = null
-  editingTargetLabel.value = seed.targetLabel
+  editingNotice.value = ''
+  editingTargetLabels.value = { [seed.targetKey]: seed.targetLabel }
   scope.value = seed.scope
-  targetKey.value = seed.targetKey
+  selectedTargets.value = [seed.targetKey]
   ruleType.value = 'STOPPED_RUNNING'
   graceSeconds.value = 15
   enabled.value = true
@@ -123,11 +223,26 @@ watch(() => props.resetToken, (next, prev) => {
   if (next != null && next !== prev) resetForm()
 })
 
+// 轮询同步：若正在编辑的规则被他人删除，自动退出编辑态避免提交 404
+watch(() => props.rules, rules => {
+  if (editingId.value != null && !rules.some(r => r.id === editingId.value)) {
+    resetForm()
+    editingNotice.value = '原编辑的报警规则已被删除，已重置表单。'
+  }
+})
+
+// 切换触发条件离开「机器移除报警」时，若防抖仍为 0 秒则恢复更安全的 15 秒默认防抖
+watch(ruleType, (next, prev) => {
+  if (prev === 'MACHINE_REMOVED' && next !== 'MACHINE_REMOVED' && graceSeconds.value === 0) {
+    graceSeconds.value = 15
+  }
+})
+
 function changeScope(next: 'MACHINE' | 'MODEL') {
   if (scope.value === next) return
   scope.value = next
-  targetKey.value = ''
-  editingTargetLabel.value = ''
+  selectedTargets.value = []
+  editingTargetLabels.value = {}
 }
 
 function ruleTypeLabel(type: string) {
@@ -141,21 +256,18 @@ function describeRule(rule: AlertRule) {
   return base + extra + grace
 }
 
-function displayTarget(rule: AlertRule) {
-  if (rule.scope === 'MACHINE') {
-    const found = props.machines.find(m => m.machineId === rule.targetKey)
-    return found ? machineOptionLabel(found) : `${rule.targetLabel || rule.targetKey.slice(0, 8)}（未追踪）`
-  }
-  const found = orderedModels.value.find(m => m.key === rule.targetKey)
-  return found ? `${found.label} (${found.count} 台)` : (rule.targetLabel || rule.targetKey)
-}
-
 function startEdit(rule: AlertRule) {
+  editingNotice.value = ''
   editingId.value = rule.id
-  editingTargetLabel.value = rule.targetLabel ?? ''
+  const targets = normalizedTargets(rule)
+  const labels: Record<string, string> = {}
+  for (const t of targets) {
+    if (t.targetLabel) labels[t.targetKey] = t.targetLabel
+  }
+  editingTargetLabels.value = labels
   name.value = rule.name
   scope.value = rule.scope
-  targetKey.value = rule.targetKey
+  selectedTargets.value = targets.map(t => t.targetKey)
   ruleType.value = rule.ruleType
   graceSeconds.value = rule.graceSeconds
   threshold.value = rule.threshold ?? 100
@@ -165,9 +277,11 @@ function startEdit(rule: AlertRule) {
 
 function resetForm() {
   editingId.value = null
-  editingTargetLabel.value = ''
+  editingNotice.value = ''
+  editingTargetLabels.value = {}
   name.value = ''
-  targetKey.value = ''
+  scope.value = 'MACHINE'
+  selectedTargets.value = []
   ruleType.value = 'STOPPED_RUNNING'
   graceSeconds.value = 15
   threshold.value = 100
@@ -184,11 +298,13 @@ function removeRule(rule: AlertRule) {
 
 function toggleEnabled(rule: AlertRule) {
   if (props.pending) return
+  const targets = normalizedTargets(rule)
   emit('update', rule.id, {
     name: rule.name,
     scope: rule.scope,
-    targetKey: rule.targetKey,
+    targetKey: targets[0]?.targetKey ?? rule.targetKey,
     targetLabel: rule.targetLabel ?? null,
+    targets,
     ruleType: rule.ruleType,
     graceSeconds: rule.graceSeconds,
     threshold: rule.threshold ?? null,
@@ -197,14 +313,25 @@ function toggleEnabled(rule: AlertRule) {
   }, false)
 }
 
+function buildAutoRuleName(summary: string, suffix: string) {
+  const tail = ` ${suffix}`
+  const maxPrefix = Math.max(1, 80 - [...tail].length)
+  const chars = [...summary]
+  const head = chars.length > maxPrefix ? chars.slice(0, maxPrefix).join('').trim() : summary
+  return (head + tail).trim()
+}
+
 function submit() {
   if (!valid.value || props.pending) return
-  const finalName = name.value.trim() || `${resolvedTargetLabel.value} ${currentTypeInfo.value.label}`
+  const targets = resolvedTargetEntries.value
+  const summary = autoTargetSummary.value
+  const finalName = name.value.trim() || buildAutoRuleName(summary, currentTypeInfo.value.label)
   const payload: Omit<AlertRule, 'id' | 'updatedAt'> = {
     name: finalName,
     scope: scope.value,
-    targetKey: targetKey.value,
-    targetLabel: resolvedTargetLabel.value || null,
+    targetKey: targets[0].targetKey,
+    targetLabel: summary || null,
+    targets,
     ruleType: ruleType.value,
     graceSeconds: ruleType.value === 'MACHINE_REMOVED' ? 0 : graceSeconds.value,
     threshold: ruleType.value === 'LOW_ENERGY_DRAW' ? threshold.value : null,
@@ -224,10 +351,12 @@ function submit() {
     <div class="page-header">
       <div>
         <h1>自定义报警规则</h1>
-        <p class="page-header-sub">所有登录用户均可查看和编辑。触发后将记录到故障列表，并按规则设置推送 QQ（遵循在线私聊优先、无人收到回退群聊）。</p>
+        <p class="page-header-sub">完成 Minecraft 游戏账号与 QQ 双重绑定的成员均可查看和编辑。每条规则支持同时选择多个机器实例或多个机器型号。</p>
       </div>
       <span class="count-chip">{{ rules.length }} 条规则</span>
     </div>
+
+    <p v-if="editingNotice" class="inline-warning" role="status">{{ editingNotice }}</p>
 
     <div class="two-col-page">
       <article class="panel">
@@ -242,23 +371,49 @@ function submit() {
         <div v-if="!rules.length" class="empty">
           <UiIcon name="bell" :size="26" />
           <p>当前还没有自定义报警规则。</p>
-          <span class="empty-sub">可以在右侧为油泵、采矿机等关键设备添加「停止运行报警」或「区块卸载报警」。</span>
+          <span class="empty-sub">可以在右侧将 LV / MV / HV 电动泵等多个型号或指定多台设备加入同一条规则进行监测。</span>
         </div>
 
         <ul v-else class="silence-cards">
-          <li v-for="rule in rules" :key="rule.id" class="silence-item" :style="{ opacity: rule.enabled ? 1 : 0.62 }">
+          <li
+            v-for="rule in rules"
+            :key="rule.id"
+            class="silence-item alert-rule-item"
+            :class="{ editing: editingId === rule.id, disabled: !rule.enabled }"
+          >
             <div class="silence-info">
               <div class="silence-title">
                 <span class="tag-chip" :class="rule.scope === 'MODEL' ? 'accent' : ''">
-                  {{ rule.scope === 'MODEL' ? '同型号全部' : '单台机器' }}
+                  {{ rule.scope === 'MODEL' ? '多型号监测' : '指定实例' }}
                 </span>
                 <strong>{{ rule.name }}</strong>
+                <span v-if="editingId === rule.id" class="tag-chip accent">编辑中</span>
                 <span v-if="rule.notifyQq" class="tag-chip good">QQ 推送</span>
                 <span v-else class="tag-chip">仅网页记录</span>
               </div>
+
+              <div class="rule-targets-row">
+                <span
+                  v-for="chip in ruleTargetChips(rule).visible"
+                  :key="chip.key"
+                  class="rule-target-chip"
+                  :title="chip.full"
+                >
+                  {{ chip.short }}
+                </span>
+                <span
+                  v-if="ruleTargetChips(rule).overflow.length"
+                  class="rule-target-chip more"
+                  :title="ruleTargetChips(rule).overflow.map(c => c.full).join('、')"
+                >
+                  +{{ ruleTargetChips(rule).overflow.length }} 项
+                </span>
+                <span v-if="rule.scope === 'MODEL'" class="rule-target-count">
+                  共匹配 {{ matchedModelMachineCount(rule) }} 台
+                </span>
+              </div>
+
               <div class="silence-time">
-                <span>目标：{{ displayTarget(rule) }}</span>
-                <span class="subtle">·</span>
                 <span>{{ describeRule(rule) }}</span>
               </div>
             </div>
@@ -290,34 +445,47 @@ function submit() {
 
         <form class="form-stack" @submit.prevent="submit">
           <label>规则名称（可选，留空自动生成）
-            <input v-model.trim="name" maxlength="80" placeholder="例如：采矿机停止运行监测">
+            <input v-model.trim="name" maxlength="80" placeholder="例如：各阶段电动泵停止运行监测">
           </label>
 
           <div>
             <span class="muted" style="font-size: 12px; display: block; margin-bottom: 5px">作用范围</span>
             <div class="segmented" role="group" aria-label="规则作用范围">
-              <button type="button" :aria-pressed="scope === 'MACHINE'" @click="changeScope('MACHINE')">单台机器实例</button>
-              <button type="button" :aria-pressed="scope === 'MODEL'" @click="changeScope('MODEL')">同型号全部实例</button>
+              <button type="button" :aria-pressed="scope === 'MACHINE'" @click="changeScope('MACHINE')">指定机器实例（可多选）</button>
+              <button type="button" :aria-pressed="scope === 'MODEL'" @click="changeScope('MODEL')">同型号机器（可多选）</button>
             </div>
           </div>
 
-          <label v-if="scope === 'MACHINE'">目标机器（也可在机器详情页直接点击「配置报警」）
-            <select v-model="targetKey" required>
-              <option value="" disabled>选择一台机器…</option>
-              <option v-if="missingEditingMachine" :value="targetKey">{{ editingTargetLabel || targetKey }}（当前未追踪）</option>
-              <option v-for="item in orderedMachines" :key="item.id" :value="item.id">{{ item.label }}</option>
-            </select>
-          </label>
+          <div v-if="scope === 'MACHINE'" class="form-field">
+            <span class="form-field-label">目标机器（可多选；也可在机器详情页直接点击「配置报警」）</span>
+            <SearchableSelect
+              v-model="selectedTargets"
+              multiple
+              :options="machineOptions"
+              aria-label="目标机器"
+              placeholder="搜索并选择一台或多台机器实例…"
+              search-placeholder="搜索名称、拼音、首字母、维度或坐标…"
+              empty-text="未找到匹配的机器实例"
+            />
+          </div>
 
-          <label v-else>目标机器型号
-            <select v-model="targetKey" required>
-              <option value="" disabled>选择一种机器型号…</option>
-              <option v-if="missingEditingModel" :value="targetKey">{{ editingTargetLabel || targetKey }}（当前未追踪）</option>
-              <option v-for="item in orderedModels" :key="item.key" :value="item.key">
-                {{ item.label }}（当前 {{ item.count }} 台）
-              </option>
-            </select>
-          </label>
+          <div v-else class="form-field">
+            <div class="form-field-head">
+              <span class="form-field-label">目标机器型号（支持同时添加 LV / MV / HV 等多种型号）</span>
+              <span v-if="selectedTargets.length" class="subtle mono" style="font-size: 11.5px">
+                已选 {{ selectedTargets.length }} 种 · 当前 {{ selectedModelTotalMachines }} 台
+              </span>
+            </div>
+            <SearchableSelect
+              v-model="selectedTargets"
+              multiple
+              :options="modelOptions"
+              aria-label="目标机器型号"
+              placeholder="搜索并选择一种或多种机器型号…"
+              search-placeholder="搜索型号名称、拼音、首字母（如 ddb）或 meta…"
+              empty-text="未找到匹配的机器型号"
+            />
+          </div>
 
           <label>触发条件
             <select v-model="ruleType">

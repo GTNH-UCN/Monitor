@@ -188,10 +188,10 @@ final class CustomAlertEvaluator {
 
     static boolean matches(AlertRule rule, MachineSnapshot machine) {
         if ("MACHINE".equals(rule.scope)) {
-            return rule.targetKey.equals(machine.machineId.toString());
+            return rule.hasTargetKey(machine.machineId.toString());
         }
-        return rule.targetKey.equals("meta:" + machine.metaId)
-            || (machine.machineClass != null && rule.targetKey.equals("class:" + machine.machineClass));
+        return rule.hasTargetKey("meta:" + machine.metaId)
+            || (machine.machineClass != null && rule.hasTargetKey("class:" + machine.machineClass));
     }
 
     private static boolean conditionHolds(AlertRule rule, MachineSnapshot machine, MachineTrack track) {

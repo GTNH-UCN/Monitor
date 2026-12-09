@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ApiError, items, message, request, type Group, type HiddenConfig, type IconPack,
   type Machine, type Page, type User,
 } from './api'
 import {
-  builtinFaultKindOptions, isAccountBound, lower, machineModelKey, machineModelLabel,
-  machineName, machineOptionLabel, missingBindingsText, qqRouteOptions, shortTime,
-  validTheme, type ThemeColors,
+  builtinFaultKindOptions, coordinates, deliveryName, deliveryReason, dimensionName,
+  isAccountBound, lower, machineModelKey, machineModelOptions, machineName,
+  machineOptionLabel, missingBindingsText, qqRouteOptions, shortTime, validTheme,
+  type ThemeColors,
 } from './display'
+import SearchableSelect, { type SelectOption } from './components/SearchableSelect.vue'
 import UiIcon from './components/UiIcon.vue'
 
 type Theme = 'dark' | 'light' | 'custom'
@@ -16,8 +18,9 @@ type Session = { id: string; username: string; createdAt: number; expiresAt: num
 type QQBinding = { botEnabled?: boolean; available?: boolean; enabled?: boolean; bound?: boolean; maskedOpenId?: string; nickname?: string; playerId?: string }
 type QQGroup = { id: string; name?: string; alias?: string; enabled?: boolean; maskedOpenId?: string }
 type Challenge = { code: string; expiresAt?: number }
-type AlertConfig = { route?: string; cooldownSeconds: number; aggregateWindowSeconds: number; sendRecovery: boolean; allowedFaultKinds: string[] }
+type AlertConfig = { enabled?: boolean; route?: string; cooldownSeconds: number; aggregateWindowSeconds: number; sendRecovery: boolean; allowedFaultKinds: string[] }
 type RuntimeConfig = { web?: { enabled?: boolean; port?: number }; webEnabled?: boolean; webPort?: number; qq?: AlertConfig }
+type TestResult = { state?: string; platformCode?: string | null; traceId?: string | null }
 type HealthSummary = {
   status?: string
   storageReady?: boolean
@@ -25,7 +28,7 @@ type HealthSummary = {
   droppedFaults?: number
   qqConfigState?: string
   displayAssets?: { gtnh?: string; icons?: number; resources?: number }
-  qq?: { enabled?: boolean; connected?: boolean }
+  qq?: { enabled?: boolean; gatewayReady?: boolean; route?: string; notificationsEnabled?: boolean; state?: string }
 }
 
 const props = defineProps<{
@@ -45,9 +48,11 @@ const emit = defineEmits<{
   login: []
   logout: []
   expired: []
+  passwordChanged: []
   refresh: []
 }>()
 
+const gridEl = ref<HTMLElement | null>(null)
 const colors = ref<ThemeColors>({ ...props.palette })
 const feedback = ref('')
 const failure = ref('')
@@ -63,6 +68,9 @@ const currentPassword = ref('')
 const newPassword = ref('')
 const passwordPending = ref(false)
 const gamePending = ref(false)
+const hidePending = ref(false)
+const testingGroupId = ref('')
+const routeQuickPending = ref(false)
 let gameTimer: ReturnType<typeof setTimeout> | undefined
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let active = true
@@ -77,31 +85,82 @@ const qqGroupName = ref('')
 const port = ref<number | null>(null)
 const webEnabled = ref(true)
 const alerts = ref<AlertConfig | null>(null)
-const globalHideModel = ref('')
+const globalHideModels = ref<string[]>([])
 const personalHideScope = ref<'MACHINE' | 'MODEL'>('MACHINE')
-const personalHideTarget = ref('')
+const personalHideTargets = ref<string[]>([])
 
 const accountBound = computed(() => isAccountBound(props.user))
 
-const knownModels = computed(() => {
-  const map = new Map<string, { key: string; label: string; count: number }>()
-  for (const m of props.machines) {
-    if (lower(m.availability) === 'removed') continue
-    const key = machineModelKey(m)
-    if (!key) continue
-    const existing = map.get(key)
-    if (existing) existing.count++
-    else map.set(key, { key, label: machineModelLabel(m), count: 1 })
-  }
-  return [...map.values()].sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
-})
+const knownModels = computed(() => machineModelOptions(props.machines))
 
 const knownMachines = computed(() =>
   props.machines
     .filter(m => lower(m.availability) !== 'removed')
-    .sort((a, b) => machineName(a).localeCompare(machineName(b), 'zh-CN'))
-    .map(m => ({ id: m.machineId, label: machineOptionLabel(m) })),
+    .sort((a, b) => machineName(a).localeCompare(machineName(b), 'zh-CN')),
 )
+
+const globalHiddenModelSet = computed(() => new Set(props.hidden.globalModels.map(m => m.modelKey)))
+const personalHiddenMachineSet = computed(() =>
+  new Set(props.hidden.personal.filter(i => i.scope === 'MACHINE').map(i => i.targetKey)),
+)
+const personalHiddenModelSet = computed(() =>
+  new Set(props.hidden.personal.filter(i => i.scope === 'MODEL').map(i => i.targetKey)),
+)
+
+const availablePersonalMachineOptions = computed<SelectOption[]>(() =>
+  knownMachines.value
+    .filter(m => {
+      const modelKey = machineModelKey(m)
+      return !personalHiddenMachineSet.value.has(m.machineId)
+        && (!modelKey || (!personalHiddenModelSet.value.has(modelKey) && !globalHiddenModelSet.value.has(modelKey)))
+    })
+    .map(m => ({
+      value: m.machineId,
+      label: machineName(m),
+      sublabel: `${dimensionName(m.dimension)} · ${coordinates(m)}`,
+      badge: m.metaId != null ? `GT #${m.metaId}` : undefined,
+      searchText: `${machineName(m)} ${m.alias ?? ''} ${m.display?.name ?? ''} ${m.name} ${dimensionName(m.dimension)} ${coordinates(m)} ${machineModelKey(m)}`,
+    })),
+)
+
+const availablePersonalModelOptions = computed<SelectOption[]>(() =>
+  knownModels.value
+    .filter(m => !personalHiddenModelSet.value.has(m.key) && !globalHiddenModelSet.value.has(m.key))
+    .map(m => ({
+      value: m.key,
+      label: m.label,
+      sublabel: m.key,
+      badge: `${m.count} 台`,
+      searchText: `${m.label} ${m.key}`,
+    })),
+)
+
+const availableGlobalModelOptions = computed<SelectOption[]>(() =>
+  knownModels.value
+    .filter(m => !globalHiddenModelSet.value.has(m.key))
+    .map(m => ({
+      value: m.key,
+      label: m.label,
+      sublabel: m.key,
+      badge: `${m.count} 台`,
+      searchText: `${m.label} ${m.key}`,
+    })),
+)
+
+watch([availablePersonalMachineOptions, availablePersonalModelOptions, personalHideScope], () => {
+  const allowed = new Set(
+    (personalHideScope.value === 'MACHINE' ? availablePersonalMachineOptions.value : availablePersonalModelOptions.value)
+      .map(opt => opt.value),
+  )
+  const next = personalHideTargets.value.filter(v => allowed.has(v))
+  if (next.length !== personalHideTargets.value.length) personalHideTargets.value = next
+})
+
+watch(availableGlobalModelOptions, options => {
+  const allowed = new Set(options.map(opt => opt.value))
+  const next = globalHideModels.value.filter(v => allowed.has(v))
+  if (next.length !== globalHideModels.value.length) globalHideModels.value = next
+})
 
 function personalHiddenLabel(item: HiddenConfig['personal'][number]) {
   if (item.scope === 'MACHINE') {
@@ -112,17 +171,123 @@ function personalHiddenLabel(item: HiddenConfig['personal'][number]) {
   return found ? found.label : (item.label ?? item.targetKey)
 }
 
+const validPort = computed(() =>
+  port.value != null && Number.isInteger(port.value) && port.value >= 1024 && port.value <= 65535,
+)
+
 const validAlerts = computed(() => {
   const value = alerts.value
-  return value && Number.isInteger(value.cooldownSeconds) && value.cooldownSeconds >= 1 && value.cooldownSeconds <= 86400
-    && Number.isInteger(value.aggregateWindowSeconds) && value.aggregateWindowSeconds >= 0 && value.aggregateWindowSeconds <= 120
+  return Boolean(
+    value
+    && Number.isInteger(value.cooldownSeconds) && value.cooldownSeconds >= 1 && value.cooldownSeconds <= 86400
+    && Number.isInteger(value.aggregateWindowSeconds) && value.aggregateWindowSeconds >= 0 && value.aggregateWindowSeconds <= 120,
+  )
 })
 
 const parsedHealth = computed<HealthSummary | null>(() =>
   health.value && typeof health.value === 'object' ? (health.value as HealthSummary) : null,
 )
 
+const alertsDirty = computed(() => {
+  const saved = config.value?.qq
+  const draft = alerts.value
+  if (!saved || !draft) return false
+  if ((saved.route ?? '') !== (draft.route ?? '')) return true
+  if (saved.cooldownSeconds !== draft.cooldownSeconds) return true
+  if (saved.aggregateWindowSeconds !== draft.aggregateWindowSeconds) return true
+  if (saved.sendRecovery !== draft.sendRecovery) return true
+  const a = [...saved.allowedFaultKinds].sort()
+  const b = [...draft.allowedFaultKinds].sort()
+  return a.length !== b.length || a.some((val, idx) => val !== b[idx])
+})
+
+const runtimeDirty = computed(() => {
+  if (!config.value) return false
+  const savedPort = config.value.web?.port ?? config.value.webPort ?? null
+  const savedEnabled = config.value.web?.enabled ?? config.value.webEnabled ?? true
+  return savedPort !== port.value || savedEnabled !== webEnabled.value
+})
+
+const effectiveQqEnabled = computed<boolean | null>(() => {
+  if (typeof config.value?.qq?.enabled === 'boolean') return config.value.qq.enabled
+  if (typeof parsedHealth.value?.qq?.enabled === 'boolean') return parsedHealth.value.qq.enabled
+  return null
+})
+
+const effectiveQqRoute = computed<string>(() =>
+  lower(config.value?.qq?.route ?? parsedHealth.value?.qq?.route ?? ''),
+)
+
+const qqBotDisabled = computed(() => effectiveQqEnabled.value === false)
+const qqRouteDisabled = computed(() => !qqBotDisabled.value && effectiveQqRoute.value === 'disabled')
+
+const qqHealthTile = computed(() => {
+  const q = parsedHealth.value?.qq
+  if (q) {
+    if (q.enabled === false) return { text: '未启用', cls: 'muted' }
+    if (lower(q.route) === 'disabled' || effectiveQqRoute.value === 'disabled') {
+      return { text: q.gatewayReady ? '已连接 · 推送停用' : '推送已停用', cls: 'accent-text' }
+    }
+    if (q.gatewayReady) return { text: '网关就绪', cls: 'good-text' }
+    return { text: q.state || '连接中', cls: 'accent-text' }
+  }
+  if (qqRouteDisabled.value) return { text: '推送已停用', cls: 'accent-text' }
+  return { text: parsedHealth.value?.qqConfigState || '未知', cls: '' }
+})
+
 watch(() => props.palette, value => { colors.value = { ...value } })
+
+// 真瀑布流布局：用 CSS Grid 细粒度行高 + ResizeObserver 动态跨行，消除双列卡片高低差空白
+const MASONRY_ROW = 2
+const MASONRY_GAP = 14
+let masonryResizeObserver: ResizeObserver | null = null
+let masonryMutationObserver: MutationObserver | null = null
+let masonryRaf = 0
+
+function layoutMasonry() {
+  const container = gridEl.value
+  if (!container) return
+  const cards = Array.from(container.children).filter((el): el is HTMLElement => el.classList.contains('settings-card'))
+  const stacked = window.innerWidth <= 1024 || cards.length <= 1
+  for (const card of cards) {
+    const next = stacked
+      ? ''
+      : `span ${Math.max(1, Math.ceil((card.getBoundingClientRect().height + MASONRY_GAP) / MASONRY_ROW))}`
+    if (card.style.gridRowEnd !== next) card.style.gridRowEnd = next
+  }
+}
+
+function scheduleMasonry() {
+  if (masonryRaf) cancelAnimationFrame(masonryRaf)
+  masonryRaf = requestAnimationFrame(() => {
+    masonryRaf = 0
+    layoutMasonry()
+  })
+}
+
+function observeMasonryCards() {
+  const container = gridEl.value
+  if (!container || !masonryResizeObserver) return
+  masonryResizeObserver.disconnect()
+  for (const child of Array.from(container.children)) {
+    if (child.classList.contains('settings-card')) {
+      masonryResizeObserver.observe(child)
+    }
+  }
+  scheduleMasonry()
+}
+
+onMounted(() => {
+  if (typeof ResizeObserver !== 'undefined') {
+    masonryResizeObserver = new ResizeObserver(scheduleMasonry)
+  }
+  if (gridEl.value && typeof MutationObserver !== 'undefined') {
+    masonryMutationObserver = new MutationObserver(observeMasonryCards)
+    masonryMutationObserver.observe(gridEl.value, { childList: true })
+  }
+  observeMasonryCards()
+  window.addEventListener('resize', scheduleMasonry)
+})
 
 async function copyCode(key: string, text: string) {
   try {
@@ -136,11 +301,15 @@ async function copyCode(key: string, text: string) {
   }
 }
 
-async function load() {
+type FormRefreshMode = 'none' | 'runtime' | 'alerts' | 'all'
+
+async function load(refreshMode: FormRefreshMode = 'none') {
   const user = props.user
   if (!user) return
   const epoch = ++loadSequence
   const qqRevision = qqPreferencePending.value ? null : qqPreferenceRevision
+  const preserveAlerts = refreshMode !== 'alerts' && refreshMode !== 'all' && alertsDirty.value
+  const preserveRuntime = refreshMode !== 'runtime' && refreshMode !== 'all' && runtimeDirty.value
   const data = await Promise.allSettled([
     qqRevision === null || !user.playerId ? Promise.resolve(null) : request<QQBinding>('/me/qq'),
     user.role === 'admin' ? request<QQGroup[] | Page<QQGroup>>('/admin/qq/groups') : Promise.resolve([]),
@@ -155,15 +324,23 @@ async function load() {
     return
   }
   const [personal, groupList, sessionResult, settings, status, known] = data
-  if (qqRevision === qqPreferenceRevision) qq.value = personal.status === 'fulfilled' ? personal.value : null
+  if (qqRevision === qqPreferenceRevision) {
+    qq.value = personal.status === 'fulfilled' ? personal.value : null
+    if (qq.value?.bound) qqCode.value = null
+  }
   qqGroups.value = groupList.status === 'fulfilled' ? items(groupList.value) : []
   sessions.value = sessionResult.status === 'fulfilled' ? sessionResult.value : []
   config.value = settings.status === 'fulfilled' ? settings.value : null
-  port.value = config.value?.web?.port ?? config.value?.webPort ?? null
-  webEnabled.value = config.value?.web?.enabled ?? config.value?.webEnabled ?? true
-  alerts.value = config.value?.qq ? { ...config.value.qq, allowedFaultKinds: [...config.value.qq.allowedFaultKinds] } : null
+  if (!preserveRuntime) {
+    port.value = config.value?.web?.port ?? config.value?.webPort ?? null
+    webEnabled.value = config.value?.web?.enabled ?? config.value?.webEnabled ?? true
+  }
+  if (!preserveAlerts) {
+    alerts.value = config.value?.qq ? { ...config.value.qq, allowedFaultKinds: [...config.value.qq.allowedFaultKinds] } : null
+  }
   health.value = status.status === 'fulfilled' ? status.value : null
   bindings.value = known.status === 'fulfilled' ? items(known.value) : []
+  nextTick(observeMasonryCards)
 }
 
 function showFailure(ex: unknown) {
@@ -172,7 +349,7 @@ function showFailure(ex: unknown) {
   else failure.value = message(ex)
 }
 
-async function act<T>(path: string, method: string, data?: unknown, readBack = true) {
+async function act<T>(path: string, method: string, data?: unknown, readBack = true, refreshMode: FormRefreshMode = 'none') {
   const token = props.user?.csrfToken
   if (!token) return null
   feedback.value = ''
@@ -182,7 +359,7 @@ async function act<T>(path: string, method: string, data?: unknown, readBack = t
     if (!active) return null
     feedback.value = '操作已提交'
     if (readBack) {
-      await load()
+      await load(refreshMode)
       if (active) emit('refresh')
     }
     return result
@@ -239,7 +416,7 @@ async function changePassword() {
     await request('/me/password', 'PATCH', token, { currentPassword: currentPassword.value, password: newPassword.value })
     currentPassword.value = ''
     newPassword.value = ''
-    if (active) emit('expired')
+    if (active) emit('passwordChanged')
   } catch (ex) { showFailure(ex) }
   finally { passwordPending.value = false }
 }
@@ -304,6 +481,57 @@ async function removeQqGroup(row: QQGroup) {
   await act('/admin/qq/groups/' + row.id, 'DELETE')
 }
 
+async function testQqGroup(row: QQGroup) {
+  const token = props.user?.csrfToken
+  if (!token || testingGroupId.value) return
+  testingGroupId.value = row.id
+  feedback.value = ''
+  failure.value = ''
+  try {
+    const res = await request<TestResult>('/admin/qq/test', 'POST', token, { groupId: row.id })
+    if (!active) return
+    const state = lower(res?.state)
+    const groupLabel = row.alias ?? row.name ?? 'QQ群'
+    if (state === 'sent') {
+      feedback.value = qqRouteDisabled.value
+        ? `测试消息已送达「${groupLabel}」（注意：当前推送路由仍设为停用，实际故障不会推送）`
+        : `测试消息已送达「${groupLabel}」`
+    } else {
+      const reason = deliveryReason(res?.platformCode)
+      failure.value = `测试发送至「${groupLabel}」未成功：${deliveryName(res?.state ?? 'unknown')}${reason ? `（${reason}）` : ''}`
+    }
+  } catch (ex) {
+    showFailure(ex)
+  } finally {
+    testingGroupId.value = ''
+  }
+}
+
+async function enableRecommendedRoute() {
+  if (routeQuickPending.value) return
+  routeQuickPending.value = true
+  try {
+    await act('/admin/config', 'PATCH', { qq: { route: 'online_private_fallback_group' } }, true, 'alerts')
+    if (active && !failure.value) {
+      feedback.value = '已启用默认推送路由（在线私聊优先，无人收到时回退群聊）'
+    }
+  } finally {
+    routeQuickPending.value = false
+  }
+}
+
+async function revokeSession(session: Session) {
+  const selfHint = session.username === props.user?.username ? '（如果撤销当前正在使用的会话，你需要重新登录）' : ''
+  if (!window.confirm(`确定撤销「${session.username}」的登录会话？${selfHint}`)) return
+  await act('/admin/sessions/' + session.id, 'DELETE')
+}
+
+async function adminUnbindQq(binding: QQBinding) {
+  if (!binding.playerId) return
+  if (!window.confirm(`确定解除玩家 ${binding.playerId} 的 QQ 绑定？`)) return
+  await act('/admin/qq/bindings/' + binding.playerId, 'DELETE')
+}
+
 async function saveGroup() {
   if (!groupName.value) return
   const path = editGroup.value ? '/groups/' + editGroup.value.id : '/groups'
@@ -311,19 +539,59 @@ async function saveGroup() {
   if (!failure.value) { groupName.value = ''; editGroup.value = null }
 }
 
+async function saveRuntimeConfig() {
+  if (!validPort.value) return
+  await act('/admin/config', 'PATCH', { web: { enabled: webEnabled.value, port: port.value } }, true, 'runtime')
+}
+
+async function reloadConfig() {
+  await act('/admin/config/reload', 'POST', undefined, true, 'all')
+}
+
 async function saveAlerts() {
   if (!alerts.value || !validAlerts.value) return
   const { route, cooldownSeconds, aggregateWindowSeconds, sendRecovery, allowedFaultKinds } = alerts.value
   const payload: Record<string, unknown> = { cooldownSeconds, aggregateWindowSeconds, sendRecovery, allowedFaultKinds }
   if (route) payload.route = route
-  await act('/admin/config', 'PATCH', { qq: payload })
+  await act('/admin/config', 'PATCH', { qq: payload }, true, 'alerts')
 }
 
 async function addGlobalHidden() {
-  if (!globalHideModel.value) return
-  const model = knownModels.value.find(m => m.key === globalHideModel.value)
-  await act('/admin/hidden/models', 'POST', { modelKey: globalHideModel.value, displayName: model?.label ?? globalHideModel.value })
-  if (!failure.value) globalHideModel.value = ''
+  const token = props.user?.csrfToken
+  if (!token || !globalHideModels.value.length || hidePending.value) return
+  hidePending.value = true
+  feedback.value = ''
+  failure.value = ''
+  const selected = [...globalHideModels.value]
+  let ok = 0
+  const failedKeys: string[] = []
+  const failedReasons: string[] = []
+  try {
+    for (const key of selected) {
+      const model = knownModels.value.find(m => m.key === key)
+      try {
+        await request('/admin/hidden/models', 'POST', token, { modelKey: key, displayName: model?.label ?? key })
+        ok++
+      } catch (ex) {
+        if (ex instanceof ApiError && ex.status === 401) { emit('expired'); return }
+        failedKeys.push(key)
+        failedReasons.push(`${model?.label ?? key}：${message(ex)}`)
+      }
+    }
+    if (!active) return
+    globalHideModels.value = failedKeys
+    if (ok > 0) {
+      feedback.value = ok === 1 ? '已添加全局隐藏类型' : `已全局隐藏 ${ok} 种机器类型`
+      emit('refresh')
+    }
+    if (failedReasons.length) {
+      failure.value = failedReasons.length === 1
+        ? failedReasons[0]
+        : `${failedReasons[0]}（共 ${failedReasons.length} 项失败）`
+    }
+  } finally {
+    hidePending.value = false
+  }
 }
 
 async function removeGlobalHidden(modelKey: string) {
@@ -331,23 +599,62 @@ async function removeGlobalHidden(modelKey: string) {
 }
 
 async function addPersonalHidden() {
-  if (!personalHideTarget.value) return
-  const label = personalHideScope.value === 'MACHINE'
-    ? knownMachines.value.find(m => m.id === personalHideTarget.value)?.label ?? personalHideTarget.value
-    : knownModels.value.find(m => m.key === personalHideTarget.value)?.label ?? personalHideTarget.value
-  await act('/me/hidden', 'POST', { scope: personalHideScope.value, targetKey: personalHideTarget.value, label })
-  if (!failure.value) personalHideTarget.value = ''
+  const token = props.user?.csrfToken
+  if (!token || !personalHideTargets.value.length || hidePending.value) return
+  hidePending.value = true
+  feedback.value = ''
+  failure.value = ''
+  const scope = personalHideScope.value
+  const selected = [...personalHideTargets.value]
+  let ok = 0
+  const failedKeys: string[] = []
+  const failedReasons: string[] = []
+  try {
+    for (const key of selected) {
+      const label = scope === 'MACHINE'
+        ? (() => {
+            const found = knownMachines.value.find(m => m.machineId === key)
+            return found ? machineOptionLabel(found) : key
+          })()
+        : knownModels.value.find(m => m.key === key)?.label ?? key
+      try {
+        await request('/me/hidden', 'POST', token, { scope, targetKey: key, label })
+        ok++
+      } catch (ex) {
+        if (ex instanceof ApiError && ex.status === 401) { emit('expired'); return }
+        failedKeys.push(key)
+        failedReasons.push(`${label}：${message(ex)}`)
+      }
+    }
+    if (!active) return
+    personalHideTargets.value = failedKeys
+    if (ok > 0) {
+      feedback.value = ok === 1 ? '已添加到个人隐藏' : `已添加 ${ok} 项到个人隐藏`
+      emit('refresh')
+    }
+    if (failedReasons.length) {
+      failure.value = failedReasons.length === 1
+        ? failedReasons[0]
+        : `${failedReasons[0]}（共 ${failedReasons.length} 项失败）`
+    }
+  } finally {
+    hidePending.value = false
+  }
 }
 
 async function removePersonalHidden(id: number) {
   await act('/me/hidden/' + id, 'DELETE')
 }
 
-watch(() => props.user?.playerId, load, { immediate: true })
+watch(() => [props.user?.playerId, props.user?.qqBound, props.user?.role], () => load(), { immediate: true })
 onBeforeUnmount(() => {
   active = false
   clearTimeout(gameTimer)
   clearTimeout(copyTimer)
+  if (masonryRaf) cancelAnimationFrame(masonryRaf)
+  masonryResizeObserver?.disconnect()
+  masonryMutationObserver?.disconnect()
+  window.removeEventListener('resize', scheduleMasonry)
 })
 </script>
 
@@ -365,7 +672,7 @@ onBeforeUnmount(() => {
     <p v-if="failure" class="warning" role="alert">{{ failure }}</p>
     <p v-if="feedback" class="save-hint" role="status">{{ feedback }}</p>
 
-    <div class="settings-grid">
+    <div ref="gridEl" class="settings-grid" :class="{ 'single-card': !user }">
       <article class="settings-card panel">
         <div class="settings-card-head">
           <div class="settings-card-title">
@@ -452,7 +759,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <details class="settings-details">
+        <details class="settings-details" @toggle="scheduleMasonry">
           <summary>修改密码</summary>
           <form class="form-stack password-form" @submit.prevent="changePassword">
             <label>当前密码<input v-model="currentPassword" type="password" autocomplete="current-password" maxlength="128" required></label>
@@ -468,7 +775,7 @@ onBeforeUnmount(() => {
       <article v-if="user" class="settings-card panel">
         <div class="settings-card-head">
           <div class="settings-card-title">
-            <UiIcon name="bell-off" :size="15" />
+            <UiIcon name="bell" :size="15" />
             <h2>QQ 通知</h2>
           </div>
           <span v-if="qq?.bound" class="tag-chip good">已绑定</span>
@@ -561,26 +868,42 @@ onBeforeUnmount(() => {
           </div>
           <span class="count-chip">{{ hidden.personal.length }} 项</span>
         </div>
-        <p class="muted" style="font-size: 12.5px">仅对你自己生效；默认不显示在机器列表，可在列表工具栏点击「显示所有机器」随时查看。</p>
+        <p class="muted" style="font-size: 12.5px">仅对你自己生效；默认不显示在机器列表，可在列表工具栏点击「显示所有机器」随时查看。已被隐藏或全局隐藏的项已自动从下拉列表中过滤。</p>
         <p v-if="!accountBound" class="muted" style="font-size: 12.5px">
           请先在上方绑定 {{ missingBindingsText(user) }} 后再配置个人隐藏。
         </p>
         <template v-else>
           <form class="form-stack" @submit.prevent="addPersonalHidden">
             <div class="segmented" role="group" aria-label="个人隐藏粒度">
-              <button type="button" :aria-pressed="personalHideScope === 'MACHINE'" @click="personalHideScope = 'MACHINE'; personalHideTarget = ''">按单台机器</button>
-              <button type="button" :aria-pressed="personalHideScope === 'MODEL'" @click="personalHideScope = 'MODEL'; personalHideTarget = ''">按机器类型</button>
+              <button type="button" :disabled="hidePending" :aria-pressed="personalHideScope === 'MACHINE'" @click="personalHideScope = 'MACHINE'; personalHideTargets = []">按单台机器</button>
+              <button type="button" :disabled="hidePending" :aria-pressed="personalHideScope === 'MODEL'" @click="personalHideScope = 'MODEL'; personalHideTargets = []">按机器类型</button>
             </div>
-            <div class="action-row">
-              <select v-if="personalHideScope === 'MACHINE'" v-model="personalHideTarget" aria-label="选择要隐藏的机器" style="flex: 1">
-                <option value="" disabled>选择一台机器…</option>
-                <option v-for="item in knownMachines" :key="item.id" :value="item.id">{{ item.label }}</option>
-              </select>
-              <select v-else v-model="personalHideTarget" aria-label="选择要隐藏的机器类型" style="flex: 1">
-                <option value="" disabled>选择一种机器类型…</option>
-                <option v-for="item in knownModels" :key="item.key" :value="item.key">{{ item.label }}（{{ item.count }} 台）</option>
-              </select>
-              <button class="primary small" type="submit" :disabled="!personalHideTarget">添加隐藏</button>
+            <div class="select-action-row">
+              <SearchableSelect
+                v-if="personalHideScope === 'MACHINE'"
+                v-model="personalHideTargets"
+                multiple
+                :options="availablePersonalMachineOptions"
+                aria-label="选择要隐藏的机器"
+                placeholder="搜索并选择一台或多台机器…"
+                search-placeholder="搜索机器名称、拼音、首字母或坐标…"
+                empty-text="所有可用机器均已隐藏"
+                :disabled="hidePending"
+              />
+              <SearchableSelect
+                v-else
+                v-model="personalHideTargets"
+                multiple
+                :options="availablePersonalModelOptions"
+                aria-label="选择要隐藏的机器类型"
+                placeholder="搜索并选择一种或多种机器类型…"
+                search-placeholder="搜索机器类型名称、拼音或 meta…"
+                empty-text="所有可用机器类型均已隐藏"
+                :disabled="hidePending"
+              />
+              <button class="primary small" type="submit" :disabled="!personalHideTargets.length || hidePending">
+                添加隐藏<template v-if="personalHideTargets.length > 1"> ({{ personalHideTargets.length }})</template>
+              </button>
             </div>
           </form>
           <ul v-if="hidden.personal.length" class="settings-list">
@@ -605,13 +928,21 @@ onBeforeUnmount(() => {
             </div>
             <span class="count-chip">{{ hidden.globalModels.length }} 种</span>
           </div>
-          <p class="muted" style="font-size: 12.5px">对全服所有玩家默认隐藏所选机器类型（如线缆、箱子或发电机），玩家仍可通过「显示所有机器」查看。</p>
-          <form class="action-row" @submit.prevent="addGlobalHidden">
-            <select v-model="globalHideModel" aria-label="全局隐藏机器类型" style="flex: 1">
-              <option value="" disabled>选择要全局隐藏的机器类型…</option>
-              <option v-for="item in knownModels" :key="item.key" :value="item.key">{{ item.label }}（{{ item.count }} 台）</option>
-            </select>
-            <button class="primary small" type="submit" :disabled="!globalHideModel">全局隐藏</button>
+          <p class="muted" style="font-size: 12.5px">对全服所有玩家默认隐藏所选机器类型（如线缆、仓室或发电机），玩家仍可通过「显示所有机器」查看。已全局隐藏的类型不再出现在候选列表中。</p>
+          <form class="select-action-row" @submit.prevent="addGlobalHidden">
+            <SearchableSelect
+              v-model="globalHideModels"
+              multiple
+              :options="availableGlobalModelOptions"
+              aria-label="全局隐藏机器类型"
+              placeholder="搜索并选择要全局隐藏的机器类型…"
+              search-placeholder="搜索机器类型名称、拼音、首字母或 meta…"
+              empty-text="所有已知机器类型均已全局隐藏"
+              :disabled="hidePending"
+            />
+            <button class="primary small" type="submit" :disabled="!globalHideModels.length || hidePending">
+              全局隐藏<template v-if="globalHideModels.length > 1"> ({{ globalHideModels.length }})</template>
+            </button>
           </form>
           <ul v-if="hidden.globalModels.length" class="settings-list">
             <li v-for="item in hidden.globalModels" :key="item.modelKey">
@@ -621,6 +952,7 @@ onBeforeUnmount(() => {
           </ul>
           <p v-else class="muted" style="font-size: 12.5px">暂无全局隐藏的机器类型。</p>
         </article>
+
         <article class="settings-card panel">
           <div class="settings-card-head">
             <div class="settings-card-title">
@@ -628,6 +960,31 @@ onBeforeUnmount(() => {
               <h2>告警群组</h2>
             </div>
             <span class="count-chip">{{ qqGroups.length }} 个</span>
+          </div>
+
+          <div v-if="qqBotDisabled" class="callout-banner fault" role="alert">
+            <UiIcon name="alert" :size="15" />
+            <div class="callout-body">
+              <strong>QQ 机器人未启用</strong>
+              <p>服务端配置中 <code>qq.enabled</code> 当前为关闭状态，已启用的告警群组不会收到故障推送。</p>
+            </div>
+          </div>
+          <div v-else-if="qqRouteDisabled" class="callout-banner accent" role="alert">
+            <UiIcon name="alert" :size="15" />
+            <div class="callout-body">
+              <strong>当前全服推送路由已设为「停用推送」</strong>
+              <p>即使下方群组显示「已启用」或测试可送达，实际故障与自定义报警都不会向 QQ 推送。</p>
+              <div class="action-row" style="margin-top: 6px">
+                <button
+                  type="button"
+                  class="small primary"
+                  :disabled="routeQuickPending"
+                  @click="enableRecommendedRoute"
+                >
+                  {{ routeQuickPending ? '正在启用…' : '一键启用推荐推送路由' }}
+                </button>
+              </div>
+            </div>
           </div>
 
           <form class="action-row" @submit.prevent="getGroupCode">
@@ -648,11 +1005,15 @@ onBeforeUnmount(() => {
           <ul v-if="qqGroups.length" class="settings-list">
             <li v-for="row in qqGroups" :key="row.id">
               <strong>{{ row.alias ?? row.name ?? row.maskedOpenId ?? 'QQ群' }}</strong>
-              <span class="tag-chip" :class="row.enabled === false ? '' : 'good'">{{ row.enabled === false ? '已停用' : '已启用' }}</span>
+              <span class="tag-chip" :class="row.enabled === false ? '' : qqRouteDisabled ? 'accent' : 'good'">
+                {{ row.enabled === false ? '已停用' : qqRouteDisabled ? '已启用（路由停用）' : '已启用' }}
+              </span>
               <button type="button" class="small quiet" @click="act('/admin/qq/groups', 'PATCH', { id: row.id, enabled: row.enabled === false })">
                 {{ row.enabled === false ? '启用' : '停用' }}
               </button>
-              <button type="button" class="small quiet" @click="act('/admin/qq/test', 'POST', { groupId: row.id })">测试</button>
+              <button type="button" class="small quiet" :disabled="Boolean(testingGroupId)" @click="testQqGroup(row)">
+                {{ testingGroupId === row.id ? '发送中…' : '测试' }}
+              </button>
               <button type="button" class="small danger-quiet" @click="removeQqGroup(row)">移除</button>
             </li>
           </ul>
@@ -669,19 +1030,20 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="config" class="form-stack">
-            <p class="muted" style="font-size: 12.5px">更改端口后，从新端口打开网页。</p>
-            <label>网页端口<input v-model.number="port" type="number" min="1024" max="65535"></label>
+            <p class="muted" style="font-size: 12.5px">更改本地监听端口后，需从新端口打开网页（如经反向代理或内网隧道转发，请同步更新上游端口）。</p>
+            <label>网页端口<input v-model.number="port" type="number" min="1024" max="65535" step="1"></label>
             <label class="switch-line"><input v-model="webEnabled" type="checkbox"><span>启用网页</span></label>
             <div class="action-row">
               <button
                 type="button"
                 class="primary small"
-                :disabled="port == null || port < 1024 || port > 65535"
-                @click="act('/admin/config', 'PATCH', { web: { enabled: webEnabled, port } })"
+                :disabled="!validPort"
+                @click="saveRuntimeConfig"
               >
                 保存
               </button>
-              <button type="button" class="small subtle-btn" @click="act('/admin/config/reload', 'POST')">重新加载</button>
+              <button type="button" class="small subtle-btn" @click="reloadConfig">重新加载</button>
+              <span v-if="runtimeDirty" class="tag-chip accent">有未保存更改</span>
             </div>
           </div>
           <p v-else class="muted">配置服务暂不可用。</p>
@@ -697,13 +1059,13 @@ onBeforeUnmount(() => {
               <span>显示资源包</span>
               <strong>{{ parsedHealth.displayAssets.icons ?? 0 }} 图标</strong>
             </div>
-            <div v-if="parsedHealth.qqConfigState" class="health-tile">
+            <div v-if="parsedHealth.qq || parsedHealth.qqConfigState" class="health-tile">
               <span>QQ 状态</span>
-              <strong>{{ parsedHealth.qqConfigState }}</strong>
+              <strong :class="qqHealthTile.cls">{{ qqHealthTile.text }}</strong>
             </div>
           </div>
 
-          <details v-if="health" class="settings-details">
+          <details v-if="health" class="settings-details" @toggle="scheduleMasonry">
             <summary>模块状态</summary>
             <pre class="health-state">{{ JSON.stringify(health, null, 2) }}</pre>
           </details>
@@ -715,7 +1077,18 @@ onBeforeUnmount(() => {
               <UiIcon name="alert" :size="15" />
               <h2>全服 QQ 告警</h2>
             </div>
+            <span v-if="qqBotDisabled" class="tag-chip fault">机器人未启用</span>
+            <span v-else-if="effectiveQqRoute === 'disabled'" class="tag-chip accent">推送已停用</span>
+            <span v-else-if="effectiveQqRoute" class="tag-chip good">路由已启用</span>
           </div>
+
+          <div v-if="alerts.route === 'disabled'" class="callout-banner accent">
+            <UiIcon name="alert" :size="14" />
+            <div class="callout-body">
+              <p>当前选择为「停用推送」，所有内置故障和自定义报警的 QQ 推送均会暂停；切换策略后请点击下方「保存告警设置」。</p>
+            </div>
+          </div>
+
           <form class="form-stack" @submit.prevent="saveAlerts">
             <label v-if="alerts.route">推送路由策略
               <select v-model="alerts.route">
@@ -740,6 +1113,7 @@ onBeforeUnmount(() => {
             </p>
             <div class="action-row">
               <button type="submit" class="primary small" :disabled="!validAlerts">保存告警设置</button>
+              <span v-if="alertsDirty" class="tag-chip accent">有未保存更改</span>
             </div>
           </form>
         </article>
@@ -757,7 +1131,7 @@ onBeforeUnmount(() => {
             <li v-for="session in sessions" :key="session.id">
               <strong>{{ session.username }}</strong>
               <time>{{ shortTime(session.expiresAt) }}</time>
-              <button type="button" class="small danger-quiet" @click="act('/admin/sessions/' + session.id, 'DELETE')">撤销</button>
+              <button type="button" class="small danger-quiet" @click="revokeSession(session)">撤销</button>
             </li>
           </ul>
           <p v-else class="muted" style="font-size: 12.5px">没有可显示的会话。</p>
@@ -770,7 +1144,7 @@ onBeforeUnmount(() => {
               <li v-for="binding in bindings" :key="binding.playerId">
                 <span class="mono" style="font-size: 12px">{{ binding.playerId }}</span>
                 <span class="muted">{{ binding.maskedOpenId ?? '—' }}</span>
-                <button type="button" class="small danger-quiet" @click="act('/admin/qq/bindings/' + binding.playerId, 'DELETE')">解绑</button>
+                <button type="button" class="small danger-quiet" @click="adminUnbindQq(binding)">解绑</button>
               </li>
             </ul>
           </template>

@@ -1,5 +1,9 @@
 /* 精密工业遥测仪设计令牌：深色默认（精工暗夜）、浅色（精工明昼）及自定义配色派生 */
 
+:root {
+  --header-h: 56px;
+}
+
 .app {
   /* 基础核心色（供自定义主题和 ECharts 读取） */
   --bg: #0d0f12;
@@ -55,7 +59,6 @@
   /* 字体与布局尺度 */
   --font-sans: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", "SF Mono", Consolas, ui-monospace, monospace;
-  --header-h: 56px;
 
   min-height: 100dvh;
   background: var(--bg);

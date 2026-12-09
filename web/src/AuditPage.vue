@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ApiError, message, request, type Page } from './api'
-import { shortTime } from './display'
+import { lower, shortTime } from './display'
+import SearchableSelect, { type SelectOption } from './components/SearchableSelect.vue'
 import UiIcon from './components/UiIcon.vue'
 
 type Scope = 'shared' | 'personal' | 'admin'
@@ -56,17 +57,33 @@ const queryScope = computed(() => scope.value === 'admin' ? adminScope.value : s
 const actionOptions = computed(() => queryScope.value === 'all'
   ? { ...actions.shared, ...actions.personal, ...actions.admin }
   : actions[queryScope.value])
+
+const actionSelectOptions = computed<SelectOption[]>(() => [
+  { value: '', label: '全部动作' },
+  ...Object.entries(actionOptions.value).map(([key, label]) => ({
+    value: key,
+    label,
+    sublabel: key,
+    searchText: `${label} ${key}`,
+  })),
+])
+
 const validRange = computed(() => {
   const first = from.value ? Date.parse(from.value) : 0
   const last = to.value ? Date.parse(to.value) : Number.POSITIVE_INFINITY
   return first >= 0 && last > first
 })
 
+function actionLabel(row: Entry) {
+  const normalized = lower(row.scope) as Scope
+  return actions[normalized]?.[row.action] ?? row.action
+}
+
 function resultClass(value: string) {
-  const lower = value.toLowerCase()
-  if (['success', 'done', 'sent'].includes(lower)) return 'good'
-  if (lower === 'failed' || lower === 'rejected') return 'fault'
-  if (lower === 'pending' || lower === 'delivery_unknown') return 'accent'
+  const valueLower = value.toLowerCase()
+  if (['success', 'done', 'sent'].includes(valueLower)) return 'good'
+  if (valueLower === 'failed' || valueLower === 'rejected') return 'fault'
+  if (valueLower === 'pending' || valueLower === 'delivery_unknown') return 'accent'
   return ''
 }
 
@@ -107,7 +124,10 @@ async function load(append = false) {
   }
 }
 
-watch(adminScope, () => { action.value = '' })
+watch(adminScope, () => {
+  action.value = ''
+  if (scope.value === 'admin') apply()
+})
 watch(scope, () => {
   from.value = ''
   to.value = ''
@@ -125,7 +145,7 @@ onBeforeUnmount(() => { sequence++ })
       <div class="pane-heading-title">
         <UiIcon name="audit" :size="16" />
         <h1 id="audit-title">操作日志</h1>
-        <span class="count-chip">{{ rows.length }} 条</span>
+        <span class="count-chip">{{ rows.length }}{{ nextCursor ? '+' : '' }} 条</span>
       </div>
       <div class="segmented" aria-label="日志范围">
         <button v-for="name in scopes" :key="name" type="button" :aria-pressed="scope === name" @click="scope = name">
@@ -146,15 +166,23 @@ onBeforeUnmount(() => { sequence++ })
         </label>
         <label>起始时间<input v-model="from" type="datetime-local"></label>
         <label>结束时间<input v-model="to" type="datetime-local"></label>
-        <label>动作
-          <select v-model="action">
-            <option value="">全部动作</option>
-            <option v-for="(label, key) in actionOptions" :key="key" :value="key">{{ label }}</option>
-          </select>
-        </label>
+        <div class="form-field audit-action-field">
+          <span class="form-field-label">动作</span>
+          <SearchableSelect
+            v-model="action"
+            compact
+            clearable
+            :options="actionSelectOptions"
+            aria-label="动作"
+            placeholder="全部动作"
+            search-placeholder="搜索操作类型或拼音…"
+            empty-text="未找到匹配动作"
+          />
+        </div>
         <button type="submit" class="primary small" :disabled="!validRange">查询</button>
       </form>
 
+      <p v-if="!validRange" class="inline-warning" role="alert">结束时间必须晚于起始时间。</p>
       <p v-if="failure" class="warning" role="alert">{{ failure }}</p>
       <p v-else-if="pending && !rows.length" class="muted" role="status">正在读取日志…</p>
       <div v-else-if="!rows.length" class="empty">
@@ -165,7 +193,7 @@ onBeforeUnmount(() => { sequence++ })
       <ul v-if="rows.length" class="audit-rows">
         <li v-for="row in rows" :key="row.id">
           <div class="audit-main">
-            <strong>{{ actions[row.scope]?.[row.action] ?? row.action }}</strong>
+            <strong>{{ actionLabel(row) }}</strong>
             <span v-if="row.target" class="muted">· {{ row.target }}</span>
           </div>
           <div class="audit-meta">

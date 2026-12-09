@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { Machine } from './api'
-import { duration, faultKindOptions, faultName, lower, machineName, machineOptionLabel, shortTime } from './display'
+import {
+  coordinates, dimensionName, duration, faultKindOptions, faultName, lower,
+  machineModelKey, machineName, machineOptionLabel, shortTime,
+} from './display'
+import SearchableSelect, { type SelectOption } from './components/SearchableSelect.vue'
 import UiIcon from './components/UiIcon.vue'
 
 export type Silence = { id: number; machineId?: string | null; kind?: string | null; until?: number; untilAt?: number }
 
-const props = defineProps<{ silences: Silence[]; machines: Machine[]; signedIn: boolean; canWrite: boolean; now: number; pending: boolean }>()
+const props = defineProps<{ silences: Silence[]; machines: Machine[]; signedIn: boolean; canWrite: boolean; now: number; pending: boolean; resetToken?: number }>()
 const emit = defineEmits<{
   create: [data: { machineId: string | null; kind: string | null; until: number }]
   remove: [id: number]
@@ -27,12 +31,26 @@ const kind = ref('')
 const minutes = ref(30)
 
 const machineLabels = computed(() => new Map(props.machines.map(machine => [machine.machineId, machineOptionLabel(machine)])))
-const orderedMachines = computed(() =>
-  props.machines
+
+const scopeOptions = computed<SelectOption[]>(() => [
+  { value: '', label: '全服（所有机器）', sublabel: '对全服匹配故障暂停 QQ 推送', badge: '全服' },
+  ...props.machines
     .filter(m => lower(m.availability) !== 'removed')
     .sort((a, b) => machineName(a).localeCompare(machineName(b), 'zh-CN'))
-    .map(m => [m.machineId, machineOptionLabel(m)] as const),
-)
+    .map(m => ({
+      value: m.machineId,
+      label: machineName(m),
+      sublabel: `${dimensionName(m.dimension)} · ${coordinates(m)}`,
+      badge: m.metaId != null ? `GT #${m.metaId}` : undefined,
+      searchText: `${machineName(m)} ${m.alias ?? ''} ${m.display?.name ?? ''} ${m.name} ${dimensionName(m.dimension)} ${coordinates(m)} ${machineModelKey(m)}`,
+    })),
+])
+
+const kindOptions = computed<SelectOption[]>(() => [
+  { value: '', label: '所有故障类型', sublabel: '包含内置 GT 故障与自定义报警' },
+  ...faultKindOptions.map(([value, name]) => ({ value, label: name, searchText: `${name} ${value}` })),
+])
+
 const active = computed(() => props.silences.filter(row => (row.until ?? row.untilAt ?? 0) > props.now))
 const validDuration = computed(() => Number.isInteger(minutes.value) && minutes.value >= 1 && minutes.value <= 43200)
 
@@ -40,10 +58,25 @@ function label(value?: string | null) {
   return value ? faultName({ machineId: '', kind: value, startedAt: 0 }) : '所有故障类型'
 }
 
+watch(() => props.resetToken, (next, prev) => {
+  if (next != null && next !== prev) {
+    machineId.value = ''
+    kind.value = ''
+    minutes.value = 30
+  }
+})
+
 function create() {
   if (!validDuration.value || !props.canWrite || props.pending) return
   if (!machineId.value && !window.confirm('为全服设置「' + label(kind.value) + '」的 QQ 推送静音？')) return
   emit('create', { machineId: machineId.value || null, kind: kind.value || null, until: Date.now() + minutes.value * 60000 })
+}
+
+function removeSilence(row: Silence) {
+  if (props.pending) return
+  const target = row.machineId ? (machineLabels.value.get(row.machineId) ?? row.machineId.slice(0, 8)) : '全服'
+  if (!window.confirm(`确定取消「${target} · ${label(row.kind)}」的静音规则？`)) return
+  emit('remove', row.id)
 }
 </script>
 
@@ -77,7 +110,7 @@ function create() {
             <div class="silence-info">
               <div class="silence-title">
                 <span class="tag-chip" :class="row.machineId ? '' : 'fault'">{{ row.machineId ? '单机' : '全服' }}</span>
-                <strong>{{ row.machineId ? machineLabels.get(row.machineId) ?? row.machineId : '全服' }} · {{ label(row.kind) }}</strong>
+                <strong>{{ row.machineId ? machineLabels.get(row.machineId) ?? ('已清理机器 ' + row.machineId.slice(0, 8)) : '全服' }} · {{ label(row.kind) }}</strong>
               </div>
               <div class="silence-time">
                 <span class="tag-chip accent">
@@ -92,7 +125,7 @@ function create() {
               type="button"
               class="small danger-quiet"
               :disabled="pending"
-              @click="$emit('remove', row.id)"
+              @click="removeSilence(row)"
             >
               取消静音
             </button>
@@ -110,18 +143,28 @@ function create() {
         <p class="muted" style="font-size: 12.5px">匹配的 QQ 推送暂停，网页继续显示故障。</p>
 
         <form v-if="canWrite" class="form-stack" @submit.prevent="create">
-          <label>作用范围
-            <select v-model="machineId">
-              <option value="">全服</option>
-              <option v-for="[id, name] in orderedMachines" :key="id" :value="id">{{ name }}</option>
-            </select>
-          </label>
-          <label>故障类型
-            <select v-model="kind">
-              <option value="">所有故障类型</option>
-              <option v-for="[value, name] in faultKindOptions" :key="value" :value="value">{{ name }}</option>
-            </select>
-          </label>
+          <div class="form-field">
+            <span class="form-field-label">作用范围</span>
+            <SearchableSelect
+              v-model="machineId"
+              :options="scopeOptions"
+              aria-label="作用范围"
+              placeholder="全服（所有机器）"
+              search-placeholder="搜索全服、机器名称、拼音或坐标…"
+              empty-text="未找到匹配的机器"
+            />
+          </div>
+          <div class="form-field">
+            <span class="form-field-label">故障类型</span>
+            <SearchableSelect
+              v-model="kind"
+              :options="kindOptions"
+              aria-label="静音故障类型"
+              placeholder="所有故障类型"
+              search-placeholder="搜索故障类型或拼音…"
+              empty-text="未找到匹配的故障类型"
+            />
+          </div>
           <label>持续时间（分钟）
             <input v-model.number="minutes" type="number" required min="1" max="43200" step="1">
           </label>

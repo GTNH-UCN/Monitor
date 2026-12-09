@@ -10,7 +10,9 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /** 局部清理和空间统计，仅维护监控数据库自身的数据。 */
@@ -124,6 +126,7 @@ public final class StorageMaintenance {
                 }
             }
         }
+        pruneAlertRulesForRemovedMachines(removed);
         String[] childTables = {
             "DELETE FROM machine_labels WHERE machine_id=?",
             "DELETE FROM favorites WHERE machine_id=?",
@@ -133,7 +136,6 @@ public final class StorageMaintenance {
             "DELETE FROM fault_observation_order WHERE machine_id=?",
             "DELETE FROM data_gaps WHERE machine_id=?",
             "DELETE FROM user_hidden_machines WHERE scope='MACHINE' AND target_key=?",
-            "DELETE FROM alert_rules WHERE scope='MACHINE' AND target_key=?",
             "DELETE FROM machines WHERE machine_id=?",
         };
         for (String sql : childTables) {
@@ -146,6 +148,65 @@ public final class StorageMaintenance {
             }
         }
         return removed;
+    }
+
+    /** 清理已删除机器在单机报警规则中的目标项；若整条规则已无剩余目标则一并删除规则。 */
+    private void pruneAlertRulesForRemovedMachines(List<UUID> removed) throws SQLException {
+        Set<Long> affectedRuleIds = new LinkedHashSet<>();
+        try (PreparedStatement select = connection.prepareStatement(
+            "SELECT DISTINCT t.rule_id FROM alert_rule_targets t"
+                + " JOIN alert_rules r ON r.id=t.rule_id"
+                + " WHERE r.scope='MACHINE' AND t.target_key=?")) {
+            for (UUID id : removed) {
+                select.setString(1, id.toString());
+                try (ResultSet rows = select.executeQuery()) {
+                    while (rows.next()) affectedRuleIds.add(rows.getLong(1));
+                }
+            }
+        }
+        try (PreparedStatement deleteTargets = connection.prepareStatement(
+            "DELETE FROM alert_rule_targets WHERE target_key=?"
+                + " AND rule_id IN (SELECT id FROM alert_rules WHERE scope='MACHINE')")) {
+            for (UUID id : removed) {
+                deleteTargets.setString(1, id.toString());
+                deleteTargets.addBatch();
+            }
+            deleteTargets.executeBatch();
+        }
+        try (PreparedStatement queryRemaining = connection.prepareStatement(
+            "SELECT target_key,target_label FROM alert_rule_targets WHERE rule_id=? ORDER BY rowid");
+            PreparedStatement deleteRule = connection.prepareStatement("DELETE FROM alert_rules WHERE id=?");
+            PreparedStatement updateRule = connection.prepareStatement(
+                "UPDATE alert_rules SET target_key=?,target_label=? WHERE id=?")) {
+            for (Long ruleId : affectedRuleIds) {
+                List<MonitorHistory.AlertRuleTarget> remaining = new ArrayList<>();
+                queryRemaining.setLong(1, ruleId);
+                try (ResultSet rows = queryRemaining.executeQuery()) {
+                    while (rows.next()) {
+                        remaining.add(new MonitorHistory.AlertRuleTarget(rows.getString(1), rows.getString(2)));
+                    }
+                }
+                if (remaining.isEmpty()) {
+                    deleteRule.setLong(1, ruleId);
+                    deleteRule.executeUpdate();
+                } else {
+                    updateRule.setString(1, remaining.get(0).targetKey);
+                    updateRule.setString(2, MonitorHistory.summarizeTargets(remaining));
+                    updateRule.setLong(3, ruleId);
+                    updateRule.executeUpdate();
+                }
+            }
+        }
+        // 兼容兜底：清理可能不含子表记录的旧孤立规则行
+        try (PreparedStatement deleteLegacy = connection.prepareStatement(
+            "DELETE FROM alert_rules WHERE scope='MACHINE' AND target_key=?"
+                + " AND NOT EXISTS (SELECT 1 FROM alert_rule_targets t WHERE t.rule_id=alert_rules.id)")) {
+            for (UUID id : removed) {
+                deleteLegacy.setString(1, id.toString());
+                deleteLegacy.addBatch();
+            }
+            deleteLegacy.executeBatch();
+        }
     }
 
     private void deleteBefore(String table, String time, long cutoff) throws SQLException {
