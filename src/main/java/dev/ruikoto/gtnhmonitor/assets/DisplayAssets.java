@@ -14,6 +14,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Properties;
@@ -33,19 +34,24 @@ public final class DisplayAssets implements AutoCloseable {
     private static final int CACHE_KEYS = 8192;
     private static final int ICON_CACHE_BYTES = 4 * 1024 * 1024;
     private static final Gson JSON = new Gson();
-    private static final Asset MISSING = new Asset(null, null);
+    private static final Asset MISSING = new Asset(null, null, null);
     private final Path icons;
     private final Connection index;
     private final JsonObject manifest;
+    private final boolean variants;
+    private final Map<String, String> machineNames;
     private final Map<String, Asset> resources = new LinkedHashMap<>(128, .75f, true);
     private final Map<String, byte[]> cachedIcons = new LinkedHashMap<>(16, .75f, true);
     private int iconBytes;
     private boolean closed;
 
-    private DisplayAssets(Path icons, Connection index, JsonObject manifest) {
+    private DisplayAssets(Path icons, Connection index, JsonObject manifest, boolean variants,
+        Map<String, String> machineNames) {
         this.icons = icons;
         this.index = index;
         this.manifest = manifest;
+        this.variants = variants;
+        this.machineNames = machineNames;
     }
 
     /** 在后台校验候选目录。未配置资源目录时返回 null，无效资源包保留异常原因。 */
@@ -64,27 +70,32 @@ public final class DisplayAssets implements AutoCloseable {
         try {
             manifest = JSON.fromJson(new String(readLimited(manifestFile, 16 * 1024), StandardCharsets.UTF_8),
                 JsonObject.class);
-            if (manifest == null || !text(manifest, "version").equals("1")
+            if (manifest == null || !text(manifest, "version").matches("[12]")
                 || !text(manifest, "minecraft").equals("1.7.10") || !text(manifest, "gtnh").equals("2.9.2")) {
                 throw new IOException("显示资源包版本与 GTNH 2.9.2 不兼容");
             }
         } catch (JsonParseException ex) {
             throw new IOException("显示资源包清单无法解析", ex);
         }
+        boolean variants = text(manifest, "version").equals("2");
         Connection connection = new JDBC().connect("jdbc:sqlite:" + database.toUri().toASCIIString()
             + "?mode=ro&immutable=1", new Properties());
         try (Statement query = connection.createStatement()) {
             try (ResultSet version = query.executeQuery("PRAGMA user_version")) {
-                if (!version.next() || version.getInt(1) != 1) throw new IOException("显示资源索引版本不兼容");
+                if (!version.next() || version.getInt(1) != (variants ? 2 : 1)) {
+                    throw new IOException("显示资源索引版本不兼容");
+                }
             }
             try (ResultSet check = query.executeQuery("PRAGMA quick_check(1)")) {
                 if (!check.next() || !"ok".equals(check.getString(1))) throw new IOException("显示资源索引无法通过完整性校验");
             }
             // 验证列、固定类型和发布资料的一致性。实际图片仍按需读取。
             try (ResultSet rows = query.executeQuery("SELECT COUNT(*), COUNT(name), COUNT(icon), COUNT(nbt)"
+                + (variants ? ", COUNT(modernity_icon)" : "")
                 + " FROM resources WHERE kind IN ('item','fluid') AND registry IS NOT NULL AND metadata IS NOT NULL")) {
                 if (!rows.next() || rows.getLong(1) != rows.getLong(4)
-                    || !Long.toString(rows.getLong(1)).equals(text(manifest, "resources"))) {
+                    || !Long.toString(rows.getLong(1)).equals(text(manifest, "resources"))
+                    || variants && !Long.toString(rows.getLong(5)).equals(text(manifest, "modernityResources"))) {
                     throw new IOException("显示资源索引与清单记录数不一致");
                 }
             }
@@ -93,7 +104,16 @@ public final class DisplayAssets implements AutoCloseable {
                     throw new IOException("显示图标索引与清单记录数不一致");
                 }
             }
-            return new DisplayAssets(icons, connection, manifest);
+            Map<String, String> names = new HashMap<>();
+            if (variants) {
+                try (ResultSet rows = query.executeQuery("SELECT key,name FROM machine_names")) {
+                    while (rows.next()) names.put(rows.getString(1), safeName(rows.getString(2)));
+                }
+                if (!Integer.toString(names.size()).equals(text(manifest, "machineNames"))) {
+                    throw new IOException("机器翻译索引与清单记录数不一致");
+                }
+            }
+            return new DisplayAssets(icons, connection, manifest, variants, names);
         } catch (IOException | SQLException | RuntimeException ex) {
             try {
                 connection.close();
@@ -116,14 +136,15 @@ public final class DisplayAssets implements AutoCloseable {
         Asset existing = resources.get(key);
         if (existing != null) return existing;
         Asset item;
-        try (PreparedStatement query = index.prepareStatement(
-            "SELECT name, icon FROM resources WHERE kind=? AND registry=? AND metadata=? AND nbt=?")) {
+        try (PreparedStatement query = index.prepareStatement("SELECT name, icon"
+            + (variants ? ", modernity_icon" : "") + " FROM resources WHERE kind=? AND registry=? AND metadata=? AND nbt=?")) {
             query.setString(1, kind);
             query.setString(2, registry);
             query.setInt(3, metadata);
             query.setString(4, nbt);
             try (ResultSet row = query.executeQuery()) {
-                item = row.next() ? new Asset(safeName(row.getString(1)), safeIcon(row.getString(2))) : MISSING;
+                item = row.next() ? new Asset(safeName(row.getString(1)), safeIcon(row.getString(2)),
+                    variants ? safeIcon(row.getString(3)) : null) : MISSING;
             }
         } catch (SQLException ex) {
             throw new IOException("显示资源查询失败", ex);
@@ -163,10 +184,12 @@ public final class DisplayAssets implements AutoCloseable {
         JsonElement id = machine.get("metaId");
         if (id != null && id.isJsonPrimitive() && id.getAsJsonPrimitive().isNumber()) {
             Asset item = lookup("item", "gregtech:gt.blockmachines", id.getAsInt(), null);
-            if (item.name != null || item.icon != null) {
+            String name = machineNames.getOrDefault(text(machine, "localNameKey"), item.name);
+            if (name != null || item.iconUrl() != null) {
                 JsonObject display = new JsonObject();
-                if (item.name != null) display.addProperty("name", item.name);
-                if (item.icon != null) machine.addProperty("iconUrl", item.iconUrl());
+                if (name != null) display.addProperty("name", name);
+                item.writeIcons(display);
+                if (item.iconUrl() != null) machine.addProperty("iconUrl", item.iconUrl());
                 machine.add("display", display);
             }
         }
@@ -191,7 +214,7 @@ public final class DisplayAssets implements AutoCloseable {
             String nbt = text(material, "nbt");
             Asset item = lookup(kind, registry, metadata, nbt.isEmpty() ? null : nbt);
             if (item.name != null) material.addProperty("displayName", item.name);
-            if (item.icon != null) material.addProperty("iconUrl", item.iconUrl());
+            item.writeIcons(material);
         }
     }
 
@@ -255,14 +278,31 @@ public final class DisplayAssets implements AutoCloseable {
     public static final class Asset {
         public final String name;
         public final String icon;
+        private final String modernityIcon;
 
-        private Asset(String name, String icon) {
+        private Asset(String name, String icon, String modernityIcon) {
             this.name = name;
             this.icon = icon;
+            this.modernityIcon = modernityIcon;
         }
 
         public String iconUrl() {
-            return icon == null ? null : "/api/v1/resources/" + icon;
+            String fallback = icon == null ? modernityIcon : icon;
+            return fallback == null ? null : url(fallback);
+        }
+
+        private void writeIcons(JsonObject target) {
+            String defaultUrl = iconUrl();
+            if (defaultUrl == null) return;
+            JsonObject icons = new JsonObject();
+            if (icon != null) icons.addProperty("vanilla", url(icon));
+            if (modernityIcon != null) icons.addProperty("modernity", url(modernityIcon));
+            target.addProperty("iconUrl", defaultUrl);
+            target.add("icons", icons);
+        }
+
+        private static String url(String id) {
+            return "/api/v1/resources/" + id;
         }
     }
 }

@@ -45,6 +45,8 @@ class DashboardHttpTest {
             assertEquals(401, call(root, "GET", "/auth/me", null, null, null).status);
             assertEquals(401, call(root, "GET", "/audit", null, null, null).status);
             assertEquals(401, call(root, "POST", "/faults/1/ack", root, null, null).status);
+            String teleport = "/machines/" + machineId + "/teleport";
+            assertEquals(401, call(root, "POST", teleport, root, null, null).status);
             assertEquals(403, call(root, "POST", "/auth/register", "https://invalid.example", null, null, credentials).status);
             Result started = call(root, "POST", "/auth/register", root, null, null, credentials);
             assertEquals(204, started.status);
@@ -54,6 +56,10 @@ class DashboardHttpTest {
             Result me = call(root, "GET", "/auth/me", null, session, null);
             assertEquals("Alisa", me.json.get("username").getAsString());
             String csrf = me.json.get("csrfToken").getAsString();
+            assertEquals("untrusted_origin", call(root, "POST", teleport, "https://invalid.example", session, csrf)
+                .json.get("code").getAsString());
+            assertEquals("csrf_failed", call(root, "POST", teleport, root, session, null)
+                .json.get("code").getAsString());
             assertEquals(403, call(root, "GET", "/admin/sessions", null, session, null).status);
             Result challenge = call(root, "POST", "/me/minecraft/challenges", root, session, csrf);
             assertEquals(201, challenge.status);
@@ -61,6 +67,8 @@ class DashboardHttpTest {
             assertTrue(fixture.auth.confirm(challenge.json.get("code").getAsString(), player, "Player"));
             assertEquals("bound", call(root, "POST", "/me/minecraft/challenges/complete", root, session, csrf)
                 .json.get("status").getAsString());
+            assertEquals("module_unavailable", call(root, "POST", teleport, root, session, csrf)
+                .json.get("code").getAsString());
             Result machines = call(root, "GET", "/machines?limit=1", null, session, null);
             assertEquals("蒸汽研磨机", machines.json.getAsJsonArray("items").get(0).getAsJsonObject().get("name").getAsString());
             assertEquals(403, call(root, "GET", "/admin/sessions", null, session, null).status);

@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -73,6 +74,7 @@ final class MonitorRuntime implements AutoCloseable {
     private final AtomicLong droppedMachines = new AtomicLong();
     private final AtomicLong gapStart = new AtomicLong();
     private final RuntimeDashboard dashboard = new RuntimeDashboard(this);
+    private volatile MachineTeleport teleports;
     private final QqService qq;
     private volatile MonitorDatabase database;
     private volatile MonitorConfig activeConfig;
@@ -80,6 +82,7 @@ final class MonitorRuntime implements AutoCloseable {
     private volatile DisplayAssets assets;
     private volatile Set<UUID> online = Collections.emptySet();
     private volatile List<Map<String, Object>> coverage = Collections.emptyList();
+    private volatile Map<Integer, String> machineLocalNameKeys = Collections.emptyMap();
     private volatile Map<UUID, MonitorHistory.Labels> labels = Collections.emptyMap();
     private MonitorHttpServer web;
     private FaultWrite retryFault;
@@ -234,6 +237,8 @@ final class MonitorRuntime implements AutoCloseable {
     boolean faultsRestored() { return faultsRestored; }
 
     Map<UUID, MachineSnapshot> live() { return live; }
+    MachineTeleport teleports() { return teleports; }
+    void setTeleports(MachineTeleport teleports) { this.teleports = teleports; }
     Map<UUID, MonitorHistory.Labels> labels() { return labels; }
     List<Map<String, Object>> coverage() { return coverage; }
     String status() { return status; }
@@ -252,7 +257,16 @@ final class MonitorRuntime implements AutoCloseable {
     QqService qq() { return qq; }
     MonitorConfig config() { return activeConfig; }
     void setOnline(Set<UUID> ids) { online = Collections.unmodifiableSet(ids); }
-    void setCoverage(List<Map<String, Object>> value) { coverage = value; }
+    String machineLocalNameKey(int metaId) { return machineLocalNameKeys.get(metaId); }
+
+    void setCoverage(List<Map<String, Object>> value) {
+        Map<Integer, String> keys = new HashMap<>();
+        for (Map<String, Object> entry : value) {
+            keys.put((Integer) entry.get("metaId"), (String) entry.get("localNameKey"));
+        }
+        machineLocalNameKeys = Collections.unmodifiableMap(keys);
+        coverage = value;
+    }
     void setWorldId(UUID id) { worldId = id; }
     void setSamplingStats(MachineTracker.SampleStats value) { samplingStats = value; }
 

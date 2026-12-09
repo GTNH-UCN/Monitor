@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import io
 import json
 import socket
@@ -110,7 +111,59 @@ def receive_custom(frame) -> tuple[str, bytes]:
     return channel, exact(frame, length)
 
 
-def probe_without_monitor(port: int) -> int:
+class JoinedPlayer:
+    """保留真实游戏连接，用聊天包发指令并读取服务器传送包。"""
+
+    def __init__(self, connection, stream, mod_count: int):
+        self.connection = connection
+        self.stream = stream
+        self.mod_count = mod_count
+        self.dimension = None
+
+    def command(self, command: str) -> None:
+        send(self.connection, 0x01, minecraft_string(command))
+
+    def _play_packet(self) -> tuple[int, io.BytesIO]:
+        packet, payload = receive(self.stream)
+        if packet == 0x00:
+            send(self.connection, 0x00, exact(payload, 4))
+        if packet == 0x07:
+            self.dimension = struct.unpack(">i", exact(payload, 4))[0]
+        if packet == 0x40:
+            raise RuntimeError("游戏断开连接：" + read_string(payload))
+        return packet, payload
+
+    def wait_for_landing(self, expected: tuple[float, float, float], *, dimension: int | None = None) -> None:
+        deadline = time.monotonic() + 20
+        latest = None
+        while time.monotonic() < deadline:
+            packet, payload = self._play_packet()
+            if packet == 0x08:
+                x, eye_y, z, yaw, pitch, on_ground = struct.unpack(">dddff?", exact(payload, 33))
+                # 1.7.10 的 S08 使用服务器实体脚部高度加固定眼睛高度。
+                latest = (x, eye_y - 1.6200000047683716, z)
+                send(self.connection, 0x06,
+                     struct.pack(">ddddff?", x, latest[1], eye_y, z, yaw, pitch, on_ground))
+                if (dimension is None or dimension == self.dimension) and all(
+                        abs(left - right) < 0.001 for left, right in zip(latest, expected)):
+                    return
+        raise TimeoutError(f"未收到目标位置传送包：预期 {dimension}/{expected}，最近位置 {self.dimension}/{latest}")
+
+    def wait_for_chat(self, text: str) -> None:
+        deadline = time.monotonic() + 20
+        last = None
+        while time.monotonic() < deadline:
+            packet, payload = self._play_packet()
+            if packet == 0x02:
+                # 将 JSON 中的中文转义还原，兼容 Minecraft 文本组件的不同序列化形式。
+                last = json.dumps(json.loads(read_string(payload)), ensure_ascii=False)
+                if text in last:
+                    return
+        raise TimeoutError(f"未收到聊天提示 {text!r}，最近提示 {last!r}")
+
+
+@contextmanager
+def joined_without_monitor(port: int, username: str = USERNAME):
     mods = installed_mods(port)
     del mods["gtnhmonitor"]
     mod_list = b"\x02" + varint(len(mods)) + b"".join(
@@ -118,7 +171,7 @@ def probe_without_monitor(port: int) -> int:
     )
     with socket.create_connection((HOST, port), timeout=20) as connection, connection.makefile("rb") as stream:
         handshake(connection, port, 2)
-        send(connection, 0, minecraft_string(USERNAME))
+        send(connection, 0, minecraft_string(username))
         packet, payload = receive(stream)
         if packet == 0:
             raise RuntimeError("Minecraft 拒绝登录：" + read_string(payload))
@@ -135,7 +188,8 @@ def probe_without_monitor(port: int) -> int:
             if packet == 1:
                 if not saw_server_mod_list:
                     raise RuntimeError("收到 Join Game，但没有完成 FML 模组列表交换")
-                return len(mods)
+                yield JoinedPlayer(connection, stream, len(mods))
+                return
             if packet == 0x40:
                 raise RuntimeError("FML 在" + latest + "后拒绝连接：" + read_string(payload))
             if packet != 0x3F:
@@ -160,3 +214,8 @@ def probe_without_monitor(port: int) -> int:
                 latest = f"收到 FML 服务端 ACK {data[1]}"
                 send_custom(connection, "FML|HS", bytes((255, data[1] + 2)))
         raise TimeoutError("等待 FML Join Game 超时，最后阶段：" + latest)
+
+
+def probe_without_monitor(port: int) -> int:
+    with joined_without_monitor(port) as player:
+        return player.mod_count

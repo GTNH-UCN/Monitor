@@ -19,10 +19,15 @@ python3 -B tools/smoke/verify_local_server.py
 
 传入 `--multiblock` 会搭建 GT T1 工业研磨机并初始化为完成首次维护的状态，向能源仓供电，并在输入总线放入两份末地石。GT 自然校验结构并加工。测试从 SQLite 核对结构、并行 2、进度和原始配方，以访客身份从机器详情核对该轮实际待输出的两份末地石粉，再确认 GT 从能源仓实际耗电并向输出总线排料。重启后核对机器身份、结构重新成型和原加工历史。
 
-两个探针可以通过同一个测试实例执行。它们需要可用的 `javac` 和项目构建生成的 RFG 依赖，也可用 `--javac` 指定 JDK。
+传入 `--teleport` 后，FML 探针保留真实玩家连接。隔离专用夹具在离线握手完成后启用游戏指令的在线校验，以便测试网站绑定与普通玩家操作。验证访客和未绑定账号被拒绝、网页传送实际落在半砖顶面、聊天指令找到另一处实心支撑、危险或无落脚区域被拒绝，以及主世界与末地确实往返。落点和维度通过实际游戏网络包核对。
+
+传入 `--display-pack <目录>` 可对照两套外置材质包，检查真实 GT 机器列表和详情中的中文名、两套 PNG 图标及长效缓存。结合 `--teleport` 时，脚本也会在测试目录内保存 `machine-coverage.json`，供资源覆盖审计核对真实 GT 注册表。
+
+各探针可以通过同一个测试实例执行。它们需要可用的 `javac` 和项目构建生成的 RFG 依赖，也可用 `--javac` 指定 JDK。
 
 ~~~sh
-python3 -B tools/smoke/verify_local_server.py --heap 2G --steam --multiblock
+python3 -B tools/smoke/verify_local_server.py --heap 2G --steam --multiblock --teleport \
+  --display-pack .local/gtmon-assets-dual-2.9.2
 ~~~
 
-握手探针独立实现最小协议，只验证服务端接受模组列表与进入世界。完整图形客户端兼容性、正版游戏身份绑定和 QQ 官方网络需要分别验证。
+握手探针独立实现最小协议。完整图形客户端兼容性、Mojang 正版身份握手和 QQ 官方网络需要分别验证。

@@ -111,6 +111,64 @@ test('访客可搜索和查看实时配方，登录收藏后保留筛选与选�
   await expect(page.getByRole('searchbox', { name: '搜索机器' })).toHaveValue('zhengqi')
 })
 
+test('中文名和图标材质包应用到看板，未滚动到的图标不预先下载', async ({ page }) => {
+  await mockMonitor(page, false)
+  const rows = Array.from({ length: 180 }, (_, index) => ({
+    ...machine, machineId: `${machine.machineId}-${index}`, name: `English machine ${index}`, x: index,
+    display: { name: `测试机器 ${String(index + 1).padStart(3, '0')}`, icons: {
+      vanilla: `/api/v1/resources/vanilla-${index}`, modernity: `/api/v1/resources/modernity-${index}`,
+    } },
+  }))
+  const downloaded = new Set<string>()
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: rows } }))
+  await page.route('**/api/v1/resources/*', route => {
+    downloaded.add(new URL(route.request().url()).pathname)
+    return route.fulfill({ contentType: 'image/gif',
+      body: Buffer.from('R0lGODlhAQABAAAAACwAAAAAAQABAAA=', 'base64') })
+  })
+  await page.goto('/')
+  const first = page.getByRole('button', { name: /测试机器 001.*运行中/ })
+  await expect(first).toBeVisible()
+  await expect(first.locator('img')).toHaveAttribute('src', /vanilla-0$/)
+  await expect.poll(() => downloaded.has('/api/v1/resources/vanilla-0')).toBe(true)
+  expect(downloaded.has('/api/v1/resources/vanilla-179')).toBe(false)
+  expect([...downloaded].some(path => path.includes('modernity'))).toBe(false)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('button', { name: 'Modernity', exact: true }).click()
+  await page.getByRole('button', { name: '机器', exact: true }).click()
+  await expect(first.locator('img')).toHaveAttribute('src', /modernity-0$/)
+  await expect.poll(() => downloaded.has('/api/v1/resources/modernity-0')).toBe(true)
+  await page.reload()
+  await expect(first.locator('img')).toHaveAttribute('src', /modernity-0$/)
+  expect(downloaded.has('/api/v1/resources/modernity-179')).toBe(false)
+})
+
+test('复制坐标和安全传送指令，并用本人的会话完成网页传送', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  await mockMonitor(page)
+  let allow = false
+  await page.route(`**/api/v1/machines/${machine.machineId}/teleport`, route => {
+    expect(route.request().method()).toBe('POST')
+    expect(route.request().headers()['x-csrf-token']).toBe('fixture-token')
+    expect(route.request().postData()).toBeNull()
+    return allow
+      ? route.fulfill({ json: { dimension: -1, x: -946.5, y: 64, z: -1037.5 } })
+      : route.fulfill({ status: 409, json: { message: '机器附近没有安全落脚点' } })
+  })
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: /大型蒸汽研磨机.*运行中/ }).click()
+  await page.getByRole('button', { name: '复制坐标', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('-948, 64, -1038')
+  await page.getByRole('button', { name: '复制传送指令', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('/gtmon tp ' + machine.machineId)
+  await page.getByRole('button', { name: '传送过去', exact: true }).click()
+  await expect(page.getByRole('alert')).toHaveText('机器附近没有安全落脚点')
+  allow = true
+  await page.getByRole('button', { name: '传送过去', exact: true }).click()
+  await expect(page.getByRole('status')).toHaveText('已传送至下界 · -946.5, 64, -1037.5')
+})
+
 test('会话撤销后保留监控选择，换号后不复用上个账号收藏', async ({ page }) => {
   const account = await mockMonitor(page)
   await page.goto('/')

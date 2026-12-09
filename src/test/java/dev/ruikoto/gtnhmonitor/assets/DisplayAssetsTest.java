@@ -99,6 +99,49 @@ class DisplayAssetsTest {
         assertNull(DisplayAssets.load(directory.resolve("absent")));
     }
 
+    @Test
+    void usesMachineTranslationKeysAndPublishesBothStylesWithoutReadingTheirFiles() throws Exception {
+        byte[] vanilla = icon(0xff336699);
+        byte[] modernity = icon(0xff663399);
+        String vanillaId = sha256(vanilla);
+        String modernityId = sha256(modernity);
+        Path icons = Files.createDirectory(directory.resolve("icons"));
+        Files.write(directory.resolve("manifest.json"), ("{\"version\":2,\"minecraft\":\"1.7.10\","
+            + "\"gtnh\":\"2.9.2\",\"resources\":1,\"icons\":2,\"machineNames\":1,\"modernityResources\":1}")
+            .getBytes(StandardCharsets.UTF_8));
+        try (Connection connection = new JDBC().connect(
+            "jdbc:sqlite:" + directory.resolve("resources.sqlite"), new Properties());
+            Statement setup = connection.createStatement()) {
+            setup.executeUpdate("PRAGMA user_version=2");
+            setup.executeUpdate("CREATE TABLE resources(kind TEXT,registry TEXT,metadata INTEGER,nbt TEXT,name TEXT,"
+                + "icon TEXT,modernity_icon TEXT)");
+            setup.executeUpdate("CREATE TABLE icons(id TEXT)");
+            setup.executeUpdate("CREATE TABLE machine_names(key TEXT PRIMARY KEY,name TEXT NOT NULL)");
+            setup.executeUpdate("INSERT INTO resources VALUES ('item','gregtech:gt.blockmachines',301,'',null,'"
+                + vanillaId + "','" + modernityId + "')");
+            setup.executeUpdate("INSERT INTO icons VALUES ('" + vanillaId + "'),('" + modernityId + "')");
+            setup.executeUpdate("INSERT INTO machine_names VALUES ('gt.blockmachines.example.name','示例研磨机')");
+        }
+        try (DisplayAssets catalog = DisplayAssets.load(directory)) {
+            JsonObject machine = new JsonObject();
+            machine.addProperty("metaId", 301);
+            machine.addProperty("name", "Example Macerator");
+            machine.addProperty("localNameKey", "gt.blockmachines.example.name");
+            catalog.decorate(machine);
+            JsonObject display = machine.getAsJsonObject("display");
+            assertEquals("示例研磨机", display.get("name").getAsString());
+            assertEquals("Example Macerator", machine.get("name").getAsString());
+            JsonObject variants = display.getAsJsonObject("icons");
+            assertEquals("/api/v1/resources/" + vanillaId, variants.get("vanilla").getAsString());
+            assertEquals("/api/v1/resources/" + modernityId, variants.get("modernity").getAsString());
+            assertNull(catalog.icon(vanillaId)); // 装饰记录不依赖图标磁盘读取。
+            Files.write(icons.resolve(vanillaId + ".png"), vanilla);
+            Files.write(icons.resolve(modernityId + ".png"), modernity);
+            assertArrayEquals(vanilla, catalog.icon(vanillaId));
+            assertArrayEquals(modernity, catalog.icon(modernityId));
+        }
+    }
+
     private static void fixture(Path directory, byte[] png, String iconId) throws Exception {
         Path icons = Files.createDirectory(directory.resolve("icons"));
         Files.write(icons.resolve(iconId + ".png"), png);
@@ -117,8 +160,14 @@ class DisplayAssetsTest {
     }
 
     private static byte[] icon() throws IOException {
+        return icon(0);
+    }
+
+    private static byte[] icon(int pixel) throws IOException {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
-        ImageIO.write(new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB), "PNG", output);
+        BufferedImage image = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
+        image.setRGB(32, 32, pixel);
+        ImageIO.write(image, "PNG", output);
         return output.toByteArray();
     }
 

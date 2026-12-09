@@ -71,6 +71,7 @@ final class RuntimeDashboard implements DashboardBackend {
         json.addProperty("z", machine.z);
         json.addProperty("metaId", machine.metaId);
         json.addProperty("name", machine.name);
+        json.addProperty("localNameKey", runtime.machineLocalNameKey(machine.metaId));
         json.addProperty("machineClass", machine.machineClass);
         json.addProperty("availability", machine.availability.name());
         json.addProperty("activity", machine.activity.name());
@@ -150,6 +151,18 @@ final class RuntimeDashboard implements DashboardBackend {
                     string(request.body, "alias", null), optionalLong(request.body, "groupId"),
                     string(request.body, "notes", null), request.player.accountId, System.currentTimeMillis())));
             }
+            if (request.path.matches("/machines/[^/]+/teleport")) {
+                if (!request.method.equals("POST")) return method("POST");
+                if (request.player.playerId == null) {
+                    return error(403, "minecraft_not_linked", "请先在网站绑定 Minecraft 账号");
+                }
+                if (!request.body.entrySet().isEmpty()) {
+                    return error(400, "invalid_input", "传送请求不需要提交坐标或玩家");
+                }
+                MachineTeleport teleports = runtime.teleports();
+                if (teleports == null) throw MachineTeleport.unavailable();
+                return Response.ok(MonitorRuntime.await(teleports.enqueue(request.player, uuidPart(request, 2))));
+            }
             if (request.path.equals("/statistics")) {
                 if (!request.method.equals("GET")) return method("GET");
                 long[] range = range(request, System.currentTimeMillis(), TimeUnit.DAYS.toMillis(7));
@@ -158,6 +171,8 @@ final class RuntimeDashboard implements DashboardBackend {
             return null;
         } catch (DashboardAuth.Failure ex) {
             throw ex;
+        } catch (MachineTeleport.Rejected ex) {
+            return error(ex.status, ex.code, ex.getMessage());
         } catch (SessionExpired | QqService.StaleSession ex) {
             return error(401, "login_required", "会话已失效，请重新登录");
         } catch (AdminRequired | SecurityException ex) {

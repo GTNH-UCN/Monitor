@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ApiError, items, message, request, type Fault, type Group, type History, type Machine,
+import { ApiError, items, message, request, type Fault, type Group, type History, type IconPack, type Machine,
   type Overview, type Page, type User } from './api'
 import { coordinates, deliveryName, dimensionName, duration, faultId, faultName, lightSurface, lower, machineName, machineState,
   matchesMachine, progressPercent, resourceIcon, shortTime, stateName, validTheme, type ThemeColors } from './display'
@@ -51,8 +51,10 @@ const themeStyle = computed(() => theme.value === 'custom' ? {
   'color-scheme': lightSurface(palette.value.panel) ? 'light' : 'dark',
 } : {})
 const density = ref<'grid' | 'list'>(saved('layout') === 'list' ? 'list' : 'grid')
+const iconPack = ref<IconPack>(saved('iconPack') === 'modernity' ? 'modernity' : 'vanilla')
 const split = ref(Math.max(40, Math.min(70, Number(saved('split') ?? 55) || 55)))
 watch(density, value => save('layout', value))
+watch(iconPack, value => save('iconPack', value))
 watch(split, value => save('split', String(value)))
 function applyTheme(value: Theme, custom?: ThemeColors) {
   if (custom) {
@@ -133,6 +135,11 @@ const browserDimensions = computed(() => [...new Set(machines.value.map(machine 
 const browserTypes = computed(() => [...new Set(machines.value.map(machine => machine.machineClass).filter(Boolean) as string[])].sort())
 const machineMap = computed(() => new Map(machines.value.map(machine => [machine.machineId, machine])))
 const selected = computed(() => detail.value?.machineId === selectedId.value ? detail.value : machineMap.value.get(selectedId.value))
+function knownMachineName(id: string, storedName?: string) {
+  const machine = machineMap.value.get(id)
+  if (storedName && storedName !== machine?.name) return storedName
+  return machine ? machineName(machine) : '机器 ' + id.slice(0, 8)
+}
 const faultList = computed(() => tab.value === 'history' ? pastFaults.value : currentFaults.value)
 const activeFaultCursor = computed(() => tab.value === 'history' ? pastFaultCursor.value : faultCursor.value)
 const hasLocalFaultFilter = computed(() => Boolean(faultText.value.trim() || acknowledged.value || faultKind.value
@@ -291,6 +298,11 @@ function signedOut() {
   sessionChecked = true
   updateUser(null)
   void refresh()
+}
+
+function loginAfterExpiry() {
+  signedOut()
+  loginOpen.value = true
 }
 
 async function refresh() {
@@ -563,7 +575,7 @@ onBeforeUnmount(() => {
               :class="{ selected: selectedId === machine.machineId }">
               <button class="machine-open" :aria-pressed="selectedId === machine.machineId" @click="choose(machine.machineId)">
                 <span class="machine-icon" aria-hidden="true">
-                  <img v-if="resourceIcon(machine)" :src="resourceIcon(machine)" alt="" loading="lazy"><span v-else>▦</span>
+                  <img v-if="resourceIcon(machine, iconPack)" :src="resourceIcon(machine, iconPack)" alt="" loading="lazy" decoding="async"><span v-else>▦</span>
                 </span>
                 <span class="row-info"><strong>{{ machineName(machine) }}</strong>
                   <span class="machine-position">{{ dimensionName(machine.dimension) }} · <span class="number">{{ coordinates(machine) }}</span></span>
@@ -584,8 +596,10 @@ onBeforeUnmount(() => {
         </section>
         <section class="detail-pane panel" aria-label="机器详情">
           <button class="mobile-back quiet" @click="mobileDetail = false">‹ 返回机器列表</button>
-          <MachineDetail v-if="selected" :machine="selected" :history="history" :history-error="detailError" :editing="!!user" :groups="groups" :key="selected.machineId + ':' + (user?.accountId ?? '')"
-            @login="loginOpen = true" @save="labels => mutation('/machines/' + selectedId + '/labels', 'PATCH', labels)" />
+          <MachineDetail v-if="selected" :machine="selected" :history="history" :history-error="detailError" :user="user"
+            :groups="groups" :icon-pack="iconPack" :key="selected.machineId + ':' + (user?.accountId ?? '')"
+            @login="loginOpen = true" @expired="loginAfterExpiry" @account="go('settings')"
+            @save="labels => mutation('/machines/' + selectedId + '/labels', 'PATCH', labels)" />
           <p v-else class="empty">选择一台机器查看状态和配方。</p>
         </section>
       </section>
@@ -597,7 +611,7 @@ onBeforeUnmount(() => {
             <TrendChart v-if="dayPoints.length" :points="dayPoints" label="每日故障" daily />
             <div v-if="ranking.length" class="rank-list">
               <div v-for="row in ranking" :key="row.machineId">
-                <strong>{{ row.name ?? machineMap.get(row.machineId)?.name ?? row.machineId.slice(0, 8) }}</strong>
+                <strong>{{ knownMachineName(row.machineId, row.name) }}</strong>
                 <span>{{ row.observedMs ? Math.round((row.runningMs ?? 0) * 100 / row.observedMs) + '%' : '—' }} 运行</span>
                 <span>{{ row.faultCount ?? 0 }} 次故障</span>
               </div>
@@ -619,7 +633,7 @@ onBeforeUnmount(() => {
             <button v-for="fault in visibleFaults" :key="faultId(fault)" class="fault-row" :aria-pressed="selectedFaultId === faultId(fault)"
               @click="chooseFault(faultId(fault))">
               <span class="fault-symbol" aria-hidden="true">!</span>
-              <span><strong>{{ faultName(fault) }}</strong><small>{{ fault.machineName ?? fault.name ?? machineMap.get(fault.machineId)?.name ?? '机器 ' + fault.machineId.slice(0, 8) }}</small></span>
+              <span><strong>{{ faultName(fault) }}</strong><small>{{ knownMachineName(fault.machineId, fault.machineName ?? fault.name) }}</small></span>
               <time>{{ fault.baseline ? '首次观测 ' : '' }}{{ shortTime(fault.startedAt) }}</time>
             </button>
             <p v-if="hasLocalFaultFilter && activeFaultCursor" class="empty">筛选仅匹配已载入记录。</p>
@@ -631,7 +645,7 @@ onBeforeUnmount(() => {
             <article v-if="selectedFault" class="detail-content">
               <div class="detail-heading"><span class="fault-symbol" aria-hidden="true">!</span><h2>{{ faultName(selectedFault) }}</h2></div>
               <dl class="fault-attributes">
-                <div><dt>机器</dt><dd>{{ selectedFault.machineName ?? selectedFault.name ?? machineMap.get(selectedFault.machineId)?.name ?? selectedFault.machineId }}</dd></div>
+                <div><dt>机器</dt><dd>{{ knownMachineName(selectedFault.machineId, selectedFault.machineName ?? selectedFault.name) }}</dd></div>
                 <div v-if="selectedFault.dimension != null"><dt>坐标</dt><dd>{{ dimensionName(selectedFault.dimension) }} · {{ selectedFault.x }}, {{ selectedFault.y }}, {{ selectedFault.z }}</dd></div>
                 <div><dt>发生时间</dt><dd>{{ selectedFault.baseline ? '首次观测前已发生，具体时间未知' : shortTime(selectedFault.startedAt) }}</dd></div>
                 <div v-if="selectedFault.baseline"><dt>首次观测</dt><dd>{{ shortTime(selectedFault.startedAt) }}</dd></div>
@@ -675,8 +689,9 @@ onBeforeUnmount(() => {
       <AuditPage ref="audit" v-else-if="tab === 'audit' && user" :key="user.csrfToken + ':' + user.role" :admin="user.role === 'admin'"
         @expired="signedOut" />
       <SettingsPage v-else :key="(user?.csrfToken ?? 'guest') + ':' + (user?.role ?? '')"
-        :user="user" :theme="theme" :palette="palette" :split="split" :groups="groups"
-        @theme="applyTheme" @split="split = $event" @login="loginOpen = true" @logout="logout" @expired="signedOut" @refresh="refresh" />
+        :user="user" :theme="theme" :palette="palette" :split="split" :groups="groups" :icon-pack="iconPack"
+        @theme="applyTheme" @split="split = $event" @icon-pack="iconPack = $event"
+        @login="loginOpen = true" @logout="logout" @expired="signedOut" @refresh="refresh" />
     </main>
   </div>
 </template>

@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import io
+from itertools import chain, islice
 import json
 import mmap
 import re
@@ -19,6 +20,8 @@ SAFE_ICON = re.compile(r"[A-Za-z0-9_.-]{1,120}\.png\Z")
 RESOURCE_START = re.compile(rb'\{"kind"\s*:\s*"(?:item|fluid)"\s*,')
 NUMBER = re.compile(r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?([bBsSlLfFdD]?)")
 KEY = re.compile(r"[A-Za-z0-9_.+-]+")
+CHINESE_TEXT = re.compile(r"[\u3400-\u9fff\U00020000-\U000323af]")
+SUPPLEMENTAL_NAMES = Path(__file__).with_name("machine-names-zh_CN.lang")
 
 
 class UnrecoverableNbt(ValueError):
@@ -149,7 +152,7 @@ def identity_nbt(value):
     return digest.hexdigest()
 
 
-def index_icons(directory, limit):
+def index_icons(directory):
     source = {}
     rejected = 0
     for kind, file in (("item", "icon-map.json"), ("fluid", "fluid-icon-map.json")):
@@ -173,10 +176,42 @@ def index_icons(directory, limit):
                 source[unique] = None
             else:
                 source.setdefault(unique, filename)
-    if limit:
-        selected = list(source)[:limit]
-        source = {key: source[key] for key in selected}
     return source, rejected
+
+
+def translated_machine_names(paths):
+    names = {}
+    materials = {}
+    for path in (SUPPLEMENTAL_NAMES, *paths):
+        if path.is_dir():
+            resources = path / "resources"
+            sources = sorted((resources if resources.is_dir() else path).glob("*/lang/zh_CN.lang"))
+            material_source = path / "GregTech.lang"
+            if material_source.is_file():
+                sources.insert(0, material_source)
+        else:
+            sources = [path]
+        for source in sources:
+            with source.open(encoding="utf-8-sig") as translations:
+                for line in translations:
+                    key, separator, value = line.strip().partition("=")
+                    if not separator:
+                        continue
+                    # GregTech.lang 使用 Forge 的 S: 前缀，资源包的 .lang 直接使用翻译键。
+                    key = key.removeprefix("S:")
+                    value = re.sub(r"§[0-9A-FK-ORa-fk-or]", "", value).strip()
+                    if key == "Material.flerovium_gt5u" and value == "\ue90a":
+                        value = "鈇"  # 游戏字体的私用区字符改用网页可显示的标准字。
+                    if not CHINESE_TEXT.search(value) or len(value) > 512 or "%" in value:
+                        continue
+                    if key.startswith("gt.blockmachines.") and key.endswith(".name"):
+                        names[key] = value
+                    elif key.startswith("Material."):
+                        material = key.removeprefix("Material.").lower()
+                        materials[material] = value
+    for material, name in materials.items():
+        names.setdefault(f"gt.blockmachines.gt_frame_{material}.name", f"{name}框架")
+    return names
 
 
 def oracle_rows(path, selected):
@@ -213,6 +248,8 @@ def convert_icon(source, filename, output):
             if image.width < 1 or image.height < 1 or image.width > 2048 or image.height > 2048:
                 return None
             resized = image.convert("RGBA")
+            if not resized.getbbox():
+                return None
             resized.thumbnail((ICON_SIZE, ICON_SIZE), Image.Resampling.NEAREST)
             canvas = Image.new("RGBA", (ICON_SIZE, ICON_SIZE))
             canvas.paste(resized, ((ICON_SIZE - resized.width) // 2, (ICON_SIZE - resized.height) // 2))
@@ -228,7 +265,7 @@ def convert_icon(source, filename, output):
     return identity
 
 
-def build(oracle, source, output, limit):
+def build(oracle, source, output, limit, modernity=None, translations=()):
     output = output.absolute()
     if output.exists():
         raise ValueError("输出路径必须是尚未创建的目录")
@@ -239,9 +276,12 @@ def build(oracle, source, output, limit):
     export_at = re.search(r'"generatedAt"\s*:\s*"([^"]+)"', header)
     if export_at is None:
         raise ValueError("Oracle 导出缺少生成时间")
-    icons, rejected = index_icons(source, limit)
+    icons, rejected = index_icons(source)
+    modern_icons, modern_rejected = index_icons(modernity) if modernity else ({}, 0)
+    local_names = translated_machine_names(translations)
     names = {}
-    for identity, name in oracle_rows(oracle, set(icons) if limit else None):
+    resources = set(islice(dict.fromkeys(chain(icons, modern_icons)), limit)) if limit else set(icons).union(modern_icons)
+    for identity, name in oracle_rows(oracle, resources if limit else None):
         if identity in names and names[identity] != name:
             names[identity] = None
         else:
@@ -253,27 +293,34 @@ def build(oracle, source, output, limit):
         pngs.mkdir(parents=True)
         converted = {}
         rows = []
-        for identity in sorted(set(names).union(icons)):
-            filename = icons.get(identity)
-            if filename and filename not in converted:
-                converted[filename] = convert_icon(source, filename, pngs)
+        for identity in sorted(resources.union(names)):
+            variants = []
+            for directory, index in ((source, icons), (modernity, modern_icons)):
+                filename = index.get(identity)
+                descriptor = directory, filename
+                if filename and descriptor not in converted:
+                    converted[descriptor] = convert_icon(directory, filename, pngs)
+                variants.append(converted.get(descriptor))
             name = names.get(identity)
-            icon_id = converted.get(filename)
-            if name or icon_id:
-                rows.append((*identity, name, icon_id))
+            if name or any(variants):
+                rows.append((*identity, name, *variants))
         with sqlite3.connect(pack / "resources.sqlite") as index:
-            index.executescript("""PRAGMA user_version=1;
+            index.executescript("""PRAGMA user_version=2;
                 CREATE TABLE resources(kind TEXT NOT NULL, registry TEXT NOT NULL, metadata INTEGER NOT NULL,
-                nbt TEXT NOT NULL, name TEXT, icon TEXT,
+                nbt TEXT NOT NULL, name TEXT, icon TEXT, modernity_icon TEXT,
                 PRIMARY KEY(kind,registry,metadata,nbt)) WITHOUT ROWID;
-                CREATE TABLE icons(id TEXT PRIMARY KEY) WITHOUT ROWID;""")
-            index.executemany("INSERT INTO resources VALUES (?,?,?,?,?,?)", rows)
+                CREATE TABLE icons(id TEXT PRIMARY KEY) WITHOUT ROWID;
+                CREATE TABLE machine_names(key TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;""")
+            index.executemany("INSERT INTO resources VALUES (?,?,?,?,?,?,?)", rows)
             identities = sorted({value for value in converted.values() if value})
             index.executemany("INSERT INTO icons VALUES (?)", [(value,) for value in identities])
+            index.executemany("INSERT INTO machine_names VALUES (?,?)", sorted(local_names.items()))
         manifest = {
-            "version": 1, "minecraft": "1.7.10", "gtnh": PACK_VERSION, "generatedAt": export_at.group(1),
+            "version": 2, "minecraft": "1.7.10", "gtnh": PACK_VERSION, "generatedAt": export_at.group(1),
             "source": oracle.name, "resources": len(rows), "icons": len(identities),
-            "missingIcons": sum(value is None for value in converted.values()), "unrecoverableNbt": rejected,
+            "modernityResources": sum(row[6] is not None for row in rows), "machineNames": len(local_names),
+            "missingIcons": sum(value is None for value in converted.values()),
+            "unrecoverableNbt": rejected + modern_rejected,
             "sample": bool(limit),
         }
         (pack / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -285,13 +332,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--oracle", type=Path, required=True)
     parser.add_argument("--icons", type=Path, required=True)
+    parser.add_argument("--modernity-icons", type=Path, help="Modernity 的同版本渲染导出")
+    parser.add_argument("--translations", type=Path, action="append", default=[],
+                        help="提供简体中文的 .lang 文件或 translation-of-gtnh 项目目录")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=0, help="生成只含指定数量资源的冒烟样包")
     options = parser.parse_args()
     if options.limit < 0:
         parser.error("--limit 不能为负数")
     try:
-        result = build(options.oracle, options.icons, options.out, options.limit)
+        result = build(options.oracle, options.icons, options.out, options.limit, options.modernity_icons,
+                       options.translations)
     except (ValueError, OSError, ImportError, sqlite3.Error) as ex:
         parser.exit(1, f"显示包生成失败：{ex}\n")
     print(json.dumps(result, ensure_ascii=False))

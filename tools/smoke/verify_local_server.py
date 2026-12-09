@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 import errno
 import fcntl
@@ -22,7 +23,7 @@ import time
 import uuid
 import zipfile
 
-from fml_client import HOST, USERNAME, probe_without_monitor
+from fml_client import HOST, USERNAME, joined_without_monitor, probe_without_monitor
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +45,8 @@ FIXTURE_JAR = "gtmon-smoke-fixtures.jar"
 MULTIBLOCK_COORDINATES = (8, 64, 0)
 INDUSTRIAL_MACERATOR = 15539
 WEB_USERNAME = "SmokeViewer"
+TELEPORT_USERNAME = "GtMonTpSmoke"
+TELEPORT_MACHINE = (32, 112, 0)
 
 
 def check(condition: bool, message: str) -> None:
@@ -314,6 +317,33 @@ def verify_shared_acknowledgement(port: int, viewer: dict[str, str], incident_id
                                for row in json.loads(body)["items"]), "真实故障确认未出现在共享操作日志")
 
 
+def verify_display_pack(port: int, machine_id: str) -> None:
+    status, _, body = response(port, "GET", f"/api/v1/machines/{machine_id}")
+    check(status == 200, f"资源包机器详情失败，HTTP {status}")
+    detail = json.loads(body)
+    display = detail.get("display", {})
+    name = display.get("name", "")
+    check(re.search(r"[\u3400-\u9fff]", name) is not None and name != detail.get("name"),
+          f"真实 GT 机器没有显示中文名称：{display}")
+    status, _, body = response(port, "GET", "/api/v1/machines")
+    check(status == 200, f"资源包机器列表失败，HTTP {status}")
+    rows = json.loads(body)["items"]
+    check(any(row.get("machineId") == machine_id and row.get("display") == display for row in rows),
+          "机器列表未展示详情对应的中文和双材质图标")
+    variants = display.get("icons", {})
+    check(variants.get("vanilla") != variants.get("modernity"), "此研磨机的原版与 Modernity 图标应不同")
+    for variant in ("vanilla", "modernity"):
+        url = display.get("icons", {}).get(variant, "")
+        check(re.fullmatch(r"/api/v1/resources/[0-9a-f]{64}", url) is not None, f"{variant} 图标路径缺失：{url}")
+        status, headers, body = response(port, "GET", url)
+        cache = dict((key.lower(), value) for key, value in headers).get("cache-control", "")
+        max_age = re.search(r"(?:^|,\s*)max-age=(\d+)", cache)
+        check(status == 200 and body.startswith(b"\x89PNG\r\n\x1a\n")
+              and "immutable" in cache and max_age and int(max_age[1]) >= 604800,
+              f"{variant} 图标响应或缓存头不合预期：HTTP {status}，{cache}")
+    print(f"真实 GT 机器「{name}」在列表和详情显示中文，两套按需 PNG 具备长效缓存", flush=True)
+
+
 def sql_rows(database: Path, statement: str, parameters: tuple = ()) -> list[sqlite3.Row]:
     if not database.exists():
         return []
@@ -358,7 +388,8 @@ def recorded_recipe(database: Path) -> sqlite3.Row | None:
 
 
 def build_fixture(fixture: Path, javac: Path, output: Path, scenarios: tuple[str, ...]) -> Path:
-    filenames = {"steam": "SteamFixtureMod.java", "multiblock": "ParallelRecipeFixtureMod.java"}
+    filenames = {"steam": "SteamFixtureMod.java", "multiblock": "ParallelRecipeFixtureMod.java",
+                 "teleport": "TeleportFixtureMod.java"}
     sources = [Path(__file__).resolve().with_name(filenames[scenario]) for scenario in scenarios]
     classes = output / "fixture-classes"
     classes.mkdir()
@@ -494,8 +525,142 @@ def verify_multiblock(server: LocalServer, database: Path, web_port: int) -> str
     return snapshot["machineId"]
 
 
+def verify_teleport(server: LocalServer, database: Path, game_port: int, web_port: int,
+                    coverage_path: Path | None) -> None:
+    x, y, z = TELEPORT_MACHINE
+    origin = {"Origin": f"http://{HOST}:{web_port}"}
+    stage = (0.5, 64.0, 5.5)
+    slab_landing = (x + 2.5, y - 0.5, z + 0.5)
+    solid_landing = (x - 1.5, float(y), z + 0.5)
+
+    def block(px: int, py: int, pz: int, name: str) -> None:
+        server.command(f"setblock {px} {py} {pz} minecraft:{name}")
+
+    server.command("gamerule doFireTick false")
+    server.command(f"setblock {x} {y} {z} gregtech:gt.blockmachines 0 replace {{mID:{MACERATOR_LV}s,mWorks:0b}}")
+    block(0, 63, 5, "stone")
+    # 近处两个支撑一个着火，另一个没有完整的站立净空。柱顶高于搜索范围。
+    block(x - 1, y - 1, z, "netherrack")
+    block(x - 1, y, z, "fire")
+    block(x + 1, y - 1, z, "stone")
+    for roof in range(y + 1, y + 6):
+        block(x + 1, roof, z, "stone")
+    block(x + 2, y - 1, z, "stone_slab")
+
+    machine_rows = server.wait_for("发现传送用 GT 机器", lambda: sql_rows(database,
+        "SELECT machine_id FROM machines WHERE dimension=0 AND x=? AND y=? AND z=? AND availability='LOADED'",
+        TELEPORT_MACHINE), seconds=90)
+    machine_id = machine_rows[0]["machine_id"]
+    path = f"/api/v1/machines/{machine_id}/teleport"
+    cookie = website_session(web_port, "register", origin,
+                             {"username": "SmokeTraveler", "password": secrets.token_urlsafe(18)})
+
+    def profile() -> dict:
+        status, _, body = response(web_port, "GET", "/api/v1/auth/me", cookie)
+        account = json.loads(body)
+        check(status == 200 and account.get("role") == "viewer" and account.get("csrfToken"),
+              f"读取传送用普通账号失败，HTTP {status}")
+        return account
+
+    csrf = profile()["csrfToken"]
+    authenticated = {**origin, **cookie, "X-CSRF-Token": csrf}
+
+    def reject(expected_status: int, error: str, headers: dict[str, str]) -> None:
+        status, _, body = response(web_port, "POST", path, headers)
+        check(status == expected_status and json.loads(body).get("code") == error,
+              f"传送应拒绝 {error}，实际 HTTP {status} {body.decode('utf-8', 'replace')}")
+
+    reject(401, "login_required", origin)
+    reject(403, "minecraft_not_linked", authenticated)
+    with joined_without_monitor(game_port, TELEPORT_USERNAME) as player:
+        server.wait_for("隔离玩家通过 FML 进入游戏及开启真实指令校验",
+                        lambda: "enabled online command check after isolated player login" in server.tail(), seconds=30)
+
+        def reset_player() -> None:
+            server.command(f"tp {TELEPORT_USERNAME} {' '.join(map(str, stage))}")
+            player.wait_for_landing(stage)
+
+        server.command(f"gamemode 0 {TELEPORT_USERNAME}")
+        reset_player()
+        status, _, body = response(web_port, "POST", "/api/v1/me/minecraft/challenges", authenticated)
+        challenge = json.loads(body).get("code")
+        check(status == 201 and challenge, f"申请传送测试账号绑定码失败，HTTP {status}")
+        player.command(f"/gtmon account bind {challenge}")
+        player.wait_for_chat("身份已确认")
+        status, _, body = response(web_port, "POST", "/api/v1/me/minecraft/challenges/complete", authenticated)
+        check(status == 200 and json.loads(body).get("status") == "bound", "游戏内确认后未绑定网站账号")
+        bound = profile()
+        player_id = uuid.UUID(bytes=hashlib.md5(
+            f"OfflinePlayer:{TELEPORT_USERNAME}".encode("utf-8"), usedforsecurity=False).digest(), version=3)
+        check(bound.get("playerId") == str(player_id), "网站账号没有绑定到真实 FML 测试玩家 UUID")
+        authenticated["X-CSRF-Token"] = bound["csrfToken"]
+
+        status, _, _ = response(web_port, "POST", path, {**origin, **cookie})
+        check(status == 403, "已绑定账号绕过传送 CSRF 校验")
+        status, _, body = response(web_port, "POST", path, authenticated)
+        destination = json.loads(body)
+        check(status == 200 and destination.get("dimension") == 0
+              and tuple(destination.get(key) for key in ("x", "y", "z")) == slab_landing,
+              f"网页传送没有避开着火和低顶支撑并选择半砖，HTTP {status} {destination}")
+        player.wait_for_landing(slab_landing)
+
+        block(x + 2, y - 1, z, "air")
+        block(x - 2, y - 1, z, "stone")
+        reset_player()
+        player.command(f"/gtmon tp {machine_id}")
+        player.wait_for_landing(solid_landing)
+
+        block(x - 2, y - 1, z, "air")
+        reset_player()
+        reject(409, "no_safe_landing", authenticated)
+        end_machine = server.wait_for("发现末地传送用 GT 机器", lambda: sql_rows(database,
+            "SELECT machine_id FROM machines WHERE dimension=1 AND x=8 AND y=220 AND z=8 AND availability='LOADED'"),
+            seconds=45)
+        end_path = f"/api/v1/machines/{end_machine[0]['machine_id']}/teleport"
+        end_landing = (10.5, 220.0, 8.5)
+        status, _, body = response(web_port, "POST", end_path, authenticated)
+        destination = json.loads(body)
+        check(status == 200 and destination.get("dimension") == 1
+              and tuple(destination.get(key) for key in ("x", "y", "z")) == end_landing,
+              f"从主世界传送到末地的安全位置失败，HTTP {status} {destination}")
+        player.wait_for_landing(end_landing, dimension=1)
+        # 再经实际聊天指令从末地离开，验证不会走原版的末地通关流程。
+        blocks_before = server.tail().count("Block placed")
+        block(x - 2, y - 1, z, "stone")
+        server.wait_for("返程落点设置", lambda: server.tail().count("Block placed") > blocks_before, seconds=15)
+        player.command(f"/gtmon tp {machine_id}")
+        player.wait_for_landing(solid_landing, dimension=0)
+
+        if coverage_path is not None:
+            server.command(f"gtmon admin grant {player_id}")
+
+            def coverage_response():
+                client = http.client.HTTPConnection(HOST, web_port, timeout=5)
+                try:
+                    client.request("GET", "/api/v1/admin/coverage", headers=cookie)
+                    reply = client.getresponse()
+                    if reply.status == 403:
+                        return None
+                    check(reply.status == 200, f"真实 GT 机器注册名单失败，HTTP {reply.status}")
+                    return json.loads(reply.read(4 * 1024 * 1024))
+                finally:
+                    client.close()
+
+            coverage = server.wait_for("读取真实 GT 注册名单", coverage_response, seconds=15)
+            coverage_path.write_text(json.dumps(coverage, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            print(f"已记录 {len(coverage)} 项真实 GT 机器注册数据：{coverage_path}", flush=True)
+    server.wait_for("传送测试玩家退出", lambda: f"{TELEPORT_USERNAME} left the game" in server.tail(), seconds=30)
+    reject(409, "player_offline", authenticated)
+    status, _, body = response(web_port, "GET", "/api/v1/audit?scope=personal&action=teleport_machine", cookie)
+    events = json.loads(body).get("items", [])
+    check(status == 200 and Counter(row["target"] for row in events) ==
+          {machine_id: 3, end_machine[0]["machine_id"]: 1}, "两种传送的成功结果没有完整写入同一个人的审计记录")
+    print("真实 FML 玩家经网页和聊天指令完成两种传送，主世界与末地往返，"
+          "选择半砖和实心落点，拒绝危险区域和离线账号", flush=True)
+
+
 def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runtime: bool,
-        javac: Path, scenarios: tuple[str, ...]) -> None:
+        javac: Path, scenarios: tuple[str, ...], display_pack: Path | None = None) -> None:
     check(fixture == FIXTURE and fixture == FIXTURE.resolve(), "只允许操作已明确授权的 .local/gtnh-test-server")
     check(all((fixture / name).resolve() == fixture / name for name in ("mods", "config")),
           "隔离实例的 MOD 和配置目录必须在实例内")
@@ -554,11 +719,14 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             "spawn-protection": "0",
         })
         properties.write_text("".join(f"{key}={value}\n" for key, value in original.items()), encoding="utf-8")
-        config.write_text(json.dumps({
+        settings = {
             "web": {"enabled": True, "bindAddress": HOST, "port": web_port},
             "storage": {"dataDirectory": str(database.parent)},
             "qq": {"enabled": False},
-        }, indent=2) + "\n", encoding="utf-8")
+        }
+        if display_pack is not None:
+            settings["assets"] = {"path": str(display_pack)}
+        config.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
         multiblock_id = None
         shutil.copyfile(jar, jar_destination)
         print(f"隔离实例和日志：{output}", flush=True)
@@ -586,6 +754,8 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             machine = first.wait_for("发现 LV 研磨机", lambda: live_machine(database), seconds=90)
             machine_id = machine["machine_id"]
             world_id = machine["world_id"]
+            if display_pack is not None:
+                verify_display_pack(web_port, machine_id)
             original_faults = first.wait_for("检测到 GT 单方块能量请求失败", lambda: faults(database, machine_id), seconds=45)
             check(
                 len(original_faults) == 1 and original_faults[0]["kind"] == "ELECTRIC_POWER_LOSS"
@@ -624,6 +794,9 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                 verify_steam(first, database)
             if "multiblock" in scenarios:
                 multiblock_id = verify_multiblock(first, database, web_port)
+            if "teleport" in scenarios:
+                verify_teleport(first, database, game_port, web_port,
+                                output / "machine-coverage.json" if display_pack is not None else None)
 
         with LocalServer(java, fixture, output / "restart.log", heap) as second:
             second.ready(timeout)
@@ -690,15 +863,20 @@ def main() -> None:
     parser.add_argument("--runtime-only", action="store_true", help="仅验证启动、HTTP 和 FML 握手")
     parser.add_argument("--steam", action="store_true", help="另验证 GT 蒸汽控制器真实缺汽分支")
     parser.add_argument("--multiblock", action="store_true", help="另验证成型工业研磨机的真实并行加工")
+    parser.add_argument("--teleport", action="store_true", help="另以真实 FML 玩家验证两种安全传送及拒绝场景")
+    parser.add_argument("--display-pack", type=Path, help="验证指定双材质外置资源包的真实机器中文与缓存")
     parser.add_argument("--javac", type=Path, default=Path(shutil.which("javac") or Path.home() / "tools/jdk25/bin/javac"),
                         help="测试探针使用的 JDK javac")
     args = parser.parse_args()
-    scenarios = tuple(name for name in ("steam", "multiblock") if getattr(args, name))
-    if args.runtime_only and scenarios:
-        parser.error("--runtime-only 不能与 --steam 或 --multiblock 同时使用")
+    scenarios = tuple(name for name in ("steam", "multiblock", "teleport") if getattr(args, name))
+    if args.runtime_only and (scenarios or args.display_pack):
+        parser.error("--runtime-only 不能与额外实机验证同时使用")
+    display_pack = args.display_pack.resolve() if args.display_pack else None
+    if display_pack is not None and not display_pack.is_dir():
+        parser.error("--display-pack 必须是资源包目录")
     run(FIXTURE.resolve(), args.java.resolve(), args.jar.resolve(), args.heap, args.startup_timeout, args.runtime_only,
-        args.javac.resolve(), scenarios)
-    print("隔离实例原配置与 MOD JAR 已恢复。绑定游戏身份需由真实正版玩家验收。", flush=True)
+        args.javac.resolve(), scenarios, display_pack)
+    print("隔离实例原配置与 MOD JAR 已恢复。正版身份握手需由真实玩家验收。", flush=True)
 
 
 if __name__ == "__main__":

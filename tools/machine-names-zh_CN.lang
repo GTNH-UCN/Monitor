@@ -1,0 +1,71 @@
+# GTNH 2.9.2 缺少内置中文显示名的注册键。作为外置显示包的补充词表。
+
+# 缓冲动力仓
+gt.blockmachines.hatch.dynamo.buffer.tier.00.name=ULV动力仓[缓冲]
+gt.blockmachines.hatch.dynamo.buffer.tier.01.name=LV动力仓[缓冲]
+gt.blockmachines.hatch.dynamo.buffer.tier.02.name=MV动力仓[缓冲]
+gt.blockmachines.hatch.dynamo.buffer.tier.09.name=UHV动力仓[缓冲]
+
+# 电池箱和电池充电器
+gt.blockmachines.batterybuffer.16.tier.14.name=巨型终压电池箱
+gt.blockmachines.batterybuffer.09.tier.14.name=大型终压电池箱
+gt.blockmachines.batterybuffer.04.tier.14.name=终压电池箱
+gt.blockmachines.batterybuffer.01.tier.14.name=小型终压电池箱
+gt.blockmachines.batterycharger.16.tier.10.name=超极限压电池充电器
+gt.blockmachines.batterycharger.16.tier.11.name=极强导压电池充电器
+gt.blockmachines.batterycharger.16.tier.12.name=极剧差压电池充电器
+gt.blockmachines.batterycharger.16.tier.13.name=极上拓压电池充电器
+
+# 分配器、二极管和无线能源仓
+gt.blockmachines.energydistributormax.name=终压能量分配器
+gt.blockmachines.diode2amax.name=2安MAX线缆二极管
+gt.blockmachines.diode4amax.name=4安MAX线缆二极管
+gt.blockmachines.diode8amax.name=8安MAX线缆二极管
+gt.blockmachines.diode12amax.name=12安MAX线缆二极管
+gt.blockmachines.diode16amax.name=16安MAX线缆二极管
+gt.blockmachines.hatch.energywirelessmulti04.tier.14.name=4安MAX无线能源仓
+gt.blockmachines.hatch.energywirelessmulti16.tier.14.name=16安MAX无线能源仓
+gt.blockmachines.hatch.energywirelessmulti64.tier.14.name=64安MAX无线能源仓
+
+# 水泵和水轮机
+gt.blockmachines.he_pump_lv.name=低压水泵
+gt.blockmachines.he_pump_uhv.name=极高压水泵
+gt.blockmachines.he_pump_uev.name=超极限压水泵
+gt.blockmachines.he_pump_uiv.name=极强导压水泵
+gt.blockmachines.he_pump_umv.name=极剧差压水泵
+gt.blockmachines.he_pump_uxv.name=极上拓压水泵
+gt.blockmachines.he_pump_max.name=终压水泵
+gt.blockmachines.he_turbine_lv.name=低压水轮机
+gt.blockmachines.he_turbine_uhv.name=极高压水轮机
+gt.blockmachines.he_turbine_uev.name=超极限压水轮机
+gt.blockmachines.he_turbine_uiv.name=极强导压水轮机
+gt.blockmachines.he_turbine_umv.name=极剧差压水轮机
+gt.blockmachines.he_turbine_uxv.name=极上拓压水轮机
+gt.blockmachines.he_turbine_max.name=终压水轮机
+
+# 多方块与调试设备
+gt.blockmachines.quantum.chest.debug.name=调试箱
+gt.blockmachines.thaumcraft.gtpp.machine.01.name=污染研究者
+gt.blockmachines.lesu.name=兰波顿能量存储矩阵（LESU）
+gt.blockmachines.multimachine.tfft.name=二十五种流体储罐（TFFT）
+gt.blockmachines.multimachine.latex.name=线缆包覆机（L.A.T.E.X.）
+
+# 已弃用的超级总线
+gt.blockmachines.hatch.superbus.input.tier.01.name=[已弃用] 超级输入总线（LV）
+gt.blockmachines.hatch.superbus.input.tier.02.name=[已弃用] 超级输入总线（MV）
+gt.blockmachines.hatch.superbus.input.tier.03.name=[已弃用] 超级输入总线（HV）
+gt.blockmachines.hatch.superbus.input.tier.04.name=[已弃用] 超级输入总线（EV）
+gt.blockmachines.hatch.superbus.input.tier.05.name=[已弃用] 超级输入总线（IV）
+gt.blockmachines.hatch.superbus.input.tier.06.name=[已弃用] 超级输入总线（LuV）
+gt.blockmachines.hatch.superbus.input.tier.07.name=[已弃用] 超级输入总线（ZPM）
+gt.blockmachines.hatch.superbus.input.tier.08.name=[已弃用] 超级输入总线（UV）
+gt.blockmachines.hatch.superbus.input.tier.09.name=[已弃用] 超级输入总线（UHV）
+gt.blockmachines.hatch.superbus.output.tier.01.name=[已弃用] 超级输出总线（LV）
+gt.blockmachines.hatch.superbus.output.tier.02.name=[已弃用] 超级输出总线（MV）
+gt.blockmachines.hatch.superbus.output.tier.03.name=[已弃用] 超级输出总线（HV）
+gt.blockmachines.hatch.superbus.output.tier.04.name=[已弃用] 超级输出总线（EV）
+gt.blockmachines.hatch.superbus.output.tier.05.name=[已弃用] 超级输出总线（IV）
+gt.blockmachines.hatch.superbus.output.tier.06.name=[已弃用] 超级输出总线（LuV）
+gt.blockmachines.hatch.superbus.output.tier.07.name=[已弃用] 超级输出总线（ZPM）
+gt.blockmachines.hatch.superbus.output.tier.08.name=[已弃用] 超级输出总线（UV）
+gt.blockmachines.hatch.superbus.output.tier.09.name=[已弃用] 超级输出总线（UHV）

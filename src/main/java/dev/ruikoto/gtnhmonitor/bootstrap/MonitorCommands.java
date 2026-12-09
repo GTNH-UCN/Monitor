@@ -28,11 +28,13 @@ final class MonitorCommands extends CommandBase {
 
     private final MinecraftServer server;
     private final MonitorRuntime runtime;
+    private final MachineTeleport teleports;
     private final ConcurrentLinkedQueue<Runnable> replies = new ConcurrentLinkedQueue<>();
 
-    MonitorCommands(MinecraftServer server, MonitorRuntime runtime) {
+    MonitorCommands(MinecraftServer server, MonitorRuntime runtime, MachineTeleport teleports) {
         this.server = server;
         this.runtime = runtime;
+        this.teleports = teleports;
     }
 
     @Override
@@ -55,7 +57,7 @@ final class MonitorCommands extends CommandBase {
         UUID player = sender == server ? null : ((EntityPlayerMP) sender).getUniqueID();
         try {
             if (args.length == 0 || "help".equals(args[0])) {
-                reply(sender, "玩家指令：/gtmon account bind <绑定码>，/gtmon qq <bind|status|unbind>");
+                reply(sender, "玩家指令：/gtmon account bind <绑定码>，/gtmon qq <bind|status|unbind>，/gtmon tp <机器 UUID>");
                 if (isAdmin(player)) reply(sender, "管理指令：/gtmon <status|reload|config|coverage|web|storage|qq>");
                 if (player == null) reply(sender, "控制台专用：/gtmon admin <grant|revoke|list> [UUID]，/gtmon account reset <用户名>");
                 return;
@@ -74,6 +76,19 @@ final class MonitorCommands extends CommandBase {
             }
             if ("qq".equals(args[0]) && args.length > 1) {
                 qq(sender, player, args);
+                return;
+            }
+            if ("tp".equals(args[0])) {
+                requirePlayer(player);
+                if (args.length != 2) throw new WrongUsageException("/gtmon tp <机器 UUID>");
+                UUID machine;
+                try {
+                    machine = UUID.fromString(args[1]);
+                } catch (IllegalArgumentException ex) {
+                    throw new IllegalArgumentException("机器 UUID 无效，请在网页复制传送指令", ex);
+                }
+                teleports.command((EntityPlayerMP) sender, runtime, machine);
+                reply(sender, "已传送到机器附近");
                 return;
             }
             requireAdmin(player);

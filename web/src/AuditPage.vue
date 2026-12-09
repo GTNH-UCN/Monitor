@@ -31,7 +31,7 @@ const actions: Record<Scope, Record<string, string>> = {
     register: '注册账号', login: '登录', logout: '退出登录', change_password: '修改密码', reset_password: '重置密码',
     bind_minecraft: '绑定游戏 ID', qq_binding_code: '申请 QQ 绑定码', qq_bound: '绑定 QQ', qq_unbound: '解除 QQ 绑定',
     qq_notifications_enabled: '开启 QQ 私聊通知', qq_notifications_disabled: '关闭 QQ 私聊通知',
-    add_favorite: '收藏机器', remove_favorite: '取消收藏',
+    add_favorite: '收藏机器', remove_favorite: '取消收藏', teleport_machine: '传送到机器',
   },
   admin: {
     grant_admin: '授予管理员权限', revoke_admin: '撤销管理员权限', issue_password_reset: '生成密码重置码',

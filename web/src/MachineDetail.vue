@@ -1,23 +1,32 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
-import type { Group, History, Machine } from './api'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
+import { ApiError, message, request, type Group, type History, type IconPack, type Machine, type TeleportDestination,
+  type User } from './api'
 import { coordinates, dimensionName, lower, machineName, machineState, progressPercent, quantity,
-  resourceIcon, shortTime, stateName } from './display'
+  resourceIcon, shortTime, stateName, teleportCommand } from './display'
 import ResourceRows from './ResourceRows.vue'
 
 const TrendChart = defineAsyncComponent(() => import('./TrendChart.vue'))
 const props = defineProps<{
-  machine: Machine; history: History | null; historyError: string; editing: boolean; groups: Group[]
+  machine: Machine; history: History | null; historyError: string; user: User | null; groups: Group[]; iconPack: IconPack
 }>()
-const emit = defineEmits<{ save: [label: { alias: string; groupId: string | null; notes: string }]; login: [] }>()
+const emit = defineEmits<{ save: [label: { alias: string; groupId: string | null; notes: string }]; login: [];
+  expired: []; account: [] }>()
 const editingLabels = ref(false)
 const draft = ref({ alias: '', groupId: '', notes: '' })
-const copied = ref(false)
+const positionStatus = ref('')
+const positionError = ref('')
+const copyFallback = ref('')
+const teleporting = ref(false)
+let active = true
 const chartKind = ref<'running' | 'energy'>('running')
 watch(() => props.machine.machineId, () => {
   editingLabels.value = false
-  copied.value = false
+  clearPositionFeedback()
 })
+onBeforeUnmount(() => { active = false })
+const localizedName = computed(() => props.machine.display?.name || props.machine.name)
+const icon = computed(() => resourceIcon(props.machine, props.iconPack))
 
 const inputs = computed(() => {
   const recipe = props.machine.recipe
@@ -53,7 +62,7 @@ const points = computed<[number, number | null][]>(() => {
 })
 
 function beginEditing() {
-  if (!props.editing) { emit('login'); return }
+  if (!props.user) { emit('login'); return }
   draft.value = {
     alias: props.machine.alias ?? '',
     groupId: String(props.machine.groupId ?? ''),
@@ -67,12 +76,44 @@ function submit() {
   editingLabels.value = false
 }
 
-async function copy() {
+function clearPositionFeedback() {
+  positionStatus.value = ''
+  positionError.value = ''
+  copyFallback.value = ''
+}
+
+async function copy(text: string, description: string) {
+  clearPositionFeedback()
   try {
-    await navigator.clipboard.writeText(coordinates(props.machine))
-    copied.value = true
+    await navigator.clipboard.writeText(text)
+    positionStatus.value = `已复制${description}`
   } catch {
-    copied.value = false
+    copyFallback.value = text
+    positionError.value = '无法访问剪贴板，可以手动复制下方内容。'
+  }
+}
+
+async function teleport() {
+  if (teleporting.value) return
+  const user = props.user
+  if (!user) { emit('login'); return }
+  if (!user.playerId) { emit('account'); return }
+  clearPositionFeedback()
+  const machine = props.machine.machineId
+  teleporting.value = true
+  try {
+    const reached = await request<TeleportDestination>(`/machines/${machine}/teleport`, 'POST', user.csrfToken)
+    if (active && props.user?.csrfToken === user.csrfToken && props.machine.machineId === machine) {
+      const format = (value: number) => value.toLocaleString('zh-CN', { maximumFractionDigits: 3, useGrouping: false })
+      const location = [reached.x, reached.y, reached.z].map(format).join(', ')
+      positionStatus.value = `已传送至${dimensionName(reached.dimension)} · ${location}`
+    }
+  } catch (ex) {
+    if (!active || props.user?.csrfToken !== user.csrfToken || props.machine.machineId !== machine) return
+    if (ex instanceof ApiError && ex.status === 401) emit('expired')
+    else positionError.value = message(ex)
+  } finally {
+    teleporting.value = false
   }
 }
 
@@ -82,12 +123,12 @@ async function copy() {
   <article class="detail-content">
     <div class="detail-heading">
       <div class="machine-icon large" aria-hidden="true">
-        <img v-if="resourceIcon(machine)" :src="resourceIcon(machine)" alt="">
+        <img v-if="icon" :src="icon" alt="" decoding="async">
         <span v-else>▦</span>
       </div>
       <div class="detail-title">
         <h2>{{ machineName(machine) }}</h2>
-        <p v-if="machine.alias && machine.alias !== machine.name">{{ machine.name }}</p>
+        <p v-if="machine.alias && machine.alias !== localizedName">{{ localizedName }}</p>
         <p v-else-if="machine.metaId != null">GT #{{ machine.metaId }}</p>
       </div>
       <span class="state-pill" :data-state="machineState(machine)">{{ stateName(machineState(machine)) }}</span>
@@ -95,9 +136,17 @@ async function copy() {
     <div class="position-line">
       <span>{{ dimensionName(machine.dimension) }}</span>
       <code>{{ coordinates(machine) }}</code>
-      <button class="small quiet" @click="copy">{{ copied ? '已复制' : '复制坐标' }}</button>
       <time v-if="machine.observedAt" class="last-observation">观测于 {{ shortTime(machine.observedAt) }}</time>
     </div>
+    <div class="action-row position-actions">
+      <button type="button" class="small quiet" @click="copy(coordinates(machine), '坐标')">复制坐标</button>
+      <button type="button" class="small quiet" @click="copy(teleportCommand(machine), '传送指令')">复制传送指令</button>
+      <button type="button" class="small" :disabled="teleporting" @click="teleport">{{ teleporting ? '正在传送…' : '传送过去' }}</button>
+    </div>
+    <p v-if="positionStatus" class="muted" role="status">{{ positionStatus }}</p>
+    <p v-if="positionError" class="inline-warning" role="alert">{{ positionError }}</p>
+    <input v-if="copyFallback" :value="copyFallback" class="copy-fallback" aria-label="手动复制的内容" readonly
+      @focus="($event.target as HTMLInputElement).select()">
 
     <dl class="machine-metrics">
       <div><dt>{{ lower(machine.availability) === 'unloaded' ? '上次进度' : '本轮进度' }}</dt><dd>{{ progressPercent(machine) != null ? progressPercent(machine) + '%' : '—' }}</dd></div>
@@ -112,7 +161,7 @@ async function copy() {
         <div v-for="side in recipeSides" :key="side.label" class="recipe-side">
           <h4>{{ side.label }}</h4>
           <p v-if="!side.items.length" class="muted">无已记录资源</p>
-          <ResourceRows :items="side.items" show-chance />
+          <ResourceRows :items="side.items" :icon-pack="iconPack" show-chance />
         </div>
       </div>
       <p v-else class="muted">{{ machineState(machine) === 'running' ? '当前周期的完整配方尚未捕获。' : '暂无可显示的运行配方。' }}</p>
@@ -121,7 +170,7 @@ async function copy() {
     <section v-if="pendingOutputs.length" class="detail-section" aria-labelledby="pending-outputs">
       <h3 id="pending-outputs">{{ lower(machine.availability) === 'loaded' ? '本轮待输出' : '上次观测的待输出' }}</h3>
       <div class="recipe-side">
-        <ResourceRows :items="pendingOutputs" />
+        <ResourceRows :items="pendingOutputs" :icon-pack="iconPack" />
       </div>
     </section>
 

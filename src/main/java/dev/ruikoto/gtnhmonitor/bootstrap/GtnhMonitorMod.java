@@ -40,6 +40,7 @@ public final class GtnhMonitorMod {
     private Path configFile;
     private MonitorRuntime runtime;
     private MonitorCommands commands;
+    private MachineTeleport teleports;
     private MinecraftServer server;
     private MachineTracker machines;
     private MonitorConfig appliedConfig;
@@ -61,7 +62,9 @@ public final class GtnhMonitorMod {
         if (FMLCommonHandler.instance().getSide() != Side.SERVER) return;
         server = event.getServer();
         runtime = new MonitorRuntime(configFile, configFile.getParent().getParent());
-        commands = new MonitorCommands(server, runtime);
+        teleports = new MachineTeleport(server);
+        runtime.setTeleports(teleports);
+        commands = new MonitorCommands(server, runtime, teleports);
         event.registerServerCommand(commands);
     }
 
@@ -83,6 +86,7 @@ public final class GtnhMonitorMod {
     public void tick(TickEvent.ServerTickEvent event) {
         if (event.phase != TickEvent.Phase.END || runtime == null) return;
         commands.sendReplies();
+        teleports.tick(runtime);
         MonitorConfig next = runtime.config();
         if (machines != null && next != null && next != appliedConfig) {
             machines.setBudget(next.samplingIntervalMs, next.maxMachinesPerTick, next.samplingBudgetMs);
@@ -104,11 +108,13 @@ public final class GtnhMonitorMod {
     public void serverStopping(FMLServerStoppingEvent event) {
         if (runtime == null) return;
         FMLCommonHandler.instance().bus().unregister(this);
+        teleports.close();
         if (machines != null) machines.close();
         runtime.close();
         machines = null;
         runtime = null;
         commands = null;
+        teleports = null;
         server = null;
         appliedConfig = null;
     }

@@ -1,5 +1,5 @@
 import { pinyin } from 'pinyin-pro'
-import type { Fault, Machine, Resource } from './api'
+import type { Fault, IconPack, Machine, Resource } from './api'
 
 const stateLabels: Record<string, string> = {
   loaded: '已加载', unloaded: '区块未加载', removed: '已移除', running: '运行中',
@@ -36,15 +36,18 @@ export function dimensionName(dimension: number) {
   return dimension === 0 ? '主世界' : dimension === -1 ? '下界' : dimension === 1 ? '末地' : `维度 ${dimension}`
 }
 export const coordinates = (machine: Machine) => `${machine.x}, ${machine.y}, ${machine.z}`
+export const teleportCommand = (machine: Machine) => `/gtmon tp ${machine.machineId}`
 export const shortTime = (time?: number | null) => time ? new Date(time).toLocaleString('zh-CN', { hour12: false }) : '—'
 export function progressPercent(machine: Machine) {
   const total = machine.maxProgress
   return total && total > 0 && machine.progress != null
     ? Math.min(100, Math.max(0, Math.round(machine.progress * 100 / total))) : null
 }
-export function resourceIcon(resource: Resource | Machine) {
-  const url = resource.iconUrl || resource.icon
-  return url && url.startsWith('/') && !url.startsWith('//') ? url : undefined
+export function resourceIcon(resource: Resource | Machine, pack: IconPack = 'vanilla') {
+  const display = 'display' in resource ? resource.display : undefined
+  const icons = display?.icons ?? resource.icons
+  return [icons?.[pack], icons?.vanilla, display?.iconUrl, resource.iconUrl, resource.icon]
+    .find(url => url?.startsWith('/') && !url.startsWith('//'))
 }
 export function resourceName(resource: Resource) {
   return resource.displayName || resource.name || resource.registryId || resource.identifier || '未知资源'

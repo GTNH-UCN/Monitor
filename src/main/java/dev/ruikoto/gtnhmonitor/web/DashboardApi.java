@@ -64,7 +64,8 @@ final class DashboardApi {
         }
         try {
             Headers headers = exchange.getResponseHeaders();
-            headers.set("Cache-Control", "no-store");
+            headers.set("Cache-Control", response.status == 200 && "image/png".equals(response.contentType)
+                ? "private, max-age=31536000, immutable" : "no-store");
             headers.set("X-Content-Type-Options", "nosniff");
             headers.set("Referrer-Policy", "no-referrer");
             if (response.body == null || response.status == 204) {
@@ -273,7 +274,7 @@ final class DashboardApi {
     private static boolean supportedPath(String path) {
         return path.matches("/auth/(?:me|logout)|/me/password|/me/minecraft/challenges(?:/complete)?|"
             + "/admin/sessions(?:/[^/]+)?|/audit|/admin/audit|/overview|/statistics|/faults(?:/[^/]+(?:/ack)?)?|"
-            + "/machines(?:/[^/]+(?:/history|/labels)?)?|/resources/[^/]+|"
+            + "/machines(?:/[^/]+(?:/history|/labels|/teleport)?)?|/resources/[^/]+|"
             + "/groups(?:/[^/]+)?|/silences(?:/[^/]+)?|/me/favorites(?:/[^/]+)?|"
             + "/me/qq(?:/preferences|/challenges)?|/admin/config(?:/reload)?|/admin/health|/admin/coverage|"
             + "/admin/qq/(?:test|group-challenges|groups(?:/[^/]+)?|bindings(?:/[^/]+)?)");

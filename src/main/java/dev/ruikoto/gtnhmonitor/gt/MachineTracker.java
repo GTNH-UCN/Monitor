@@ -496,6 +496,7 @@ public final class MachineTracker implements AutoCloseable {
             Map<String, Object> entry = new java.util.LinkedHashMap<>();
             entry.put("metaId", index);
             entry.put("name", machine.getLocalName());
+            entry.put("localNameKey", machine.getLocalNameKey());
             entry.put("machineClass", machine.getClass().getName());
             entry.put("adapter", machine instanceof MTEBasicMachine ? "basic"
                 : machine instanceof MTESteamMultiBlockBase ? "steam_multiblock"

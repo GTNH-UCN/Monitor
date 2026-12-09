@@ -19,13 +19,19 @@ export interface Page<T> {
   total?: number
 }
 
-export interface Resource {
+export type IconPack = 'vanilla' | 'modernity'
+
+interface DisplayIcon {
+  icon?: string
+  iconUrl?: string
+  icons?: Partial<Record<IconPack, string>>
+}
+
+export interface Resource extends DisplayIcon {
   displayName?: string
   name?: string
   registryId?: string
   identifier?: string
-  icon?: string
-  iconUrl?: string
   quantity?: string | number
   amount?: string | number
   chance?: number
@@ -50,7 +56,7 @@ export interface Recipe {
   source?: string
 }
 
-export interface Machine {
+export interface Machine extends DisplayIcon {
   machineId: string
   worldId?: string
   dimension: number
@@ -78,11 +84,11 @@ export interface Machine {
   recipeSummary?: string
   hasRecipe?: boolean
   dataQuality?: string
-  display?: { name?: string; iconUrl?: string }
-  icon?: string
-  iconUrl?: string
+  display?: DisplayIcon & { name?: string }
   faultKind?: string
 }
+
+export interface TeleportDestination { dimension: number; x: number; y: number; z: number }
 
 export interface Fault {
   id?: string | number

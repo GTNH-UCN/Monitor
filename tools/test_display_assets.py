@@ -35,6 +35,16 @@ class DisplayAssetTest(unittest.TestCase):
             }
             (source / "icon-map.json").write_text(json.dumps(index), encoding="utf-8")
             (source / "fluid-icon-map.json").write_text("{}", encoding="utf-8")
+            modernity = root / "modernity"
+            modernity.mkdir()
+            Image.new("RGBA", (32, 32), "#774488").save(modernity / "fixture.png")
+            (modernity / "icon-map.json").write_text('{"GregTech:machine@3#":"fixture.png"}', encoding="utf-8")
+            (modernity / "fluid-icon-map.json").write_text("{}", encoding="utf-8")
+            lang = root / "zh_CN.lang"
+            lang.write_text("gt.blockmachines.example.name=§a原型机器\n"
+                            "gt.blockmachines.example.name=Untranslated\n"
+                            "    S:Material.iron=铁\n"
+                            "    S:Material.flerovium_gt5u=\ue90a\n", encoding="utf-8")
             oracle = root / "oracle.json"
             oracle.write_text(json.dumps({
                 "format": "dev.gtnhplanner.oracle.v1", "minecraftVersion": "1.7.10",
@@ -46,15 +56,23 @@ class DisplayAssetTest(unittest.TestCase):
                 ],
             }, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
             target = root / "output"
-            manifest = build(oracle, source, target, 0)
+            manifest = build(oracle, source, target, 0, modernity, [lang])
             self.assertEqual(3, manifest["resources"])
             self.assertEqual(1, manifest["unrecoverableNbt"])
             self.assertEqual(1, manifest["missingIcons"])
+            self.assertEqual(1, manifest["modernityResources"])
             with sqlite3.connect(target / "resources.sqlite") as connection:
-                found = connection.execute("SELECT registry,metadata,nbt,name,icon FROM resources ORDER BY registry,nbt").fetchall()
+                query = "SELECT registry,metadata,nbt,name,icon,modernity_icon FROM resources ORDER BY registry,nbt"
+                found = connection.execute(query).fetchall()
+                keys = ("gt.blockmachines.example.name", "gt.blockmachines.gt_frame_iron.name",
+                        "gt.blockmachines.gt_frame_flerovium_gt5u.name")
+                translations = connection.execute("SELECT key,name FROM machine_names WHERE key IN (?,?,?)", keys)
+                self.assertEqual(dict(zip(keys, ("原型机器", "铁框架", "鈇框架"))), dict(translations))
             self.assertEqual(("GregTech:machine", 3, "", "原型机器"), found[0][:4])
             self.assertEqual(("GregTech:machine", 3, identity_nbt("{mode:1b}"), "指定模式"), found[1][:4])
-            self.assertEqual(("gregtech:machine", 3, "", "小写注册项", None), found[2])
+            self.assertEqual(("gregtech:machine", 3, "", "小写注册项", None, None), found[2])
+            self.assertIsNone(found[1][5])
+            self.assertNotEqual(found[0][4], found[0][5])
             with Image.open(target / "icons" / (found[0][4] + ".png")) as icon:
                 self.assertEqual((64, 64), icon.size)
 

@@ -174,6 +174,8 @@ input[type=color] { width: 52px; cursor: pointer; }
 .detail-title p { color: var(--muted); margin-top: 1px; font-size: 12px; }
 .position-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
 .position-line code { color: var(--text); }
+.position-actions { margin-top: 8px; }
+.copy-fallback { width: 100%; }
 .machine-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); gap: 5px; }
 .machine-metrics > div { padding: 7px; border-radius: 4px; background: var(--well); min-width: 0; }
 .machine-metrics dt, .fault-attributes dt { color: var(--muted); font-size: 12px; }

@@ -89,7 +89,7 @@ final class MachineQueries {
         Comparator<JsonObject> order;
         switch (query.getOrDefault("sort", "id")) {
             case "id": order = Comparator.comparing(row -> ""); break;
-            case "name": order = Comparator.comparing(row -> string(row, "name"), String.CASE_INSENSITIVE_ORDER); break;
+            case "name": order = Comparator.comparing(MachineQueries::displayName, String.CASE_INSENSITIVE_ORDER); break;
             case "recent": order = Comparator.comparingLong(row -> -number(row, "observedAt")); break;
             case "status": order = Comparator.comparing(row -> string(row, "activity")); break;
             default: throw new BadRequest("未知的机器排序");
@@ -196,9 +196,15 @@ final class MachineQueries {
     }
 
     private static String searchText(JsonObject row) {
-        return normalized(string(row, "name") + " " + string(row, "alias") + " " + string(row, "machineClass")
+        return normalized(displayName(row) + " " + string(row, "name") + " " + string(row, "alias") + " " + string(row, "machineClass")
             + " " + string(row, "x") + " " + string(row, "y") + " " + string(row, "z")
             + " " + string(row, "x") + "," + string(row, "y") + "," + string(row, "z"));
+    }
+
+    private static String displayName(JsonObject row) {
+        JsonElement display = row.get("display");
+        String name = display != null && display.isJsonObject() ? string(display.getAsJsonObject(), "name") : "";
+        return name.isEmpty() ? string(row, "name") : name;
     }
 
     private static String normalized(String value) {

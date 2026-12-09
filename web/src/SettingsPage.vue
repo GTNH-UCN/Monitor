@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ApiError, items, message, request, type Group, type Page, type User } from './api'
+import { ApiError, items, message, request, type Group, type IconPack, type Page, type User } from './api'
 import { faultKindOptions, shortTime, validTheme, type ThemeColors } from './display'
 
 type Theme = 'dark' | 'light' | 'custom'
@@ -10,8 +10,9 @@ type QQGroup = { id: string; name?: string; alias?: string; enabled?: boolean; m
 type Challenge = { code: string; expiresAt?: number }
 type AlertConfig = { cooldownSeconds: number; aggregateWindowSeconds: number; sendRecovery: boolean; allowedFaultKinds: string[] }
 type RuntimeConfig = { web?: { enabled?: boolean; port?: number }; webEnabled?: boolean; webPort?: number; qq?: AlertConfig }
-const props = defineProps<{ user: User | null; theme: Theme; palette: ThemeColors; split: number; groups: Group[] }>()
-const emit = defineEmits<{ theme: [theme: Theme, colors?: ThemeColors]; split: [value: number]; login: []; logout: []; expired: []; refresh: [] }>()
+const props = defineProps<{ user: User | null; theme: Theme; palette: ThemeColors; split: number; groups: Group[]; iconPack: IconPack }>()
+const emit = defineEmits<{ theme: [theme: Theme, colors?: ThemeColors]; split: [value: number]; iconPack: [value: IconPack];
+  login: []; logout: []; expired: []; refresh: [] }>()
 const colors = ref<ThemeColors>({ ...props.palette })
 const feedback = ref('')
 const failure = ref('')
@@ -230,6 +231,13 @@ onBeforeUnmount(() => {
       </div>
       <p v-if="!validTheme(colors)" class="inline-warning">颜色对比度过低，请提高文字或强调色与背景的对比。</p>
       <button v-else class="small quiet" @click="$emit('theme', 'custom', colors)">应用自定义配色</button>
+      <div class="action-row">
+        <span id="icon-pack-label">图标材质包</span>
+        <div class="segmented" role="group" aria-labelledby="icon-pack-label">
+          <button :aria-pressed="iconPack === 'vanilla'" @click="$emit('iconPack', 'vanilla')">原版</button>
+          <button :aria-pressed="iconPack === 'modernity'" @click="$emit('iconPack', 'modernity')">Modernity</button>
+        </div>
+      </div>
       <label class="split-input">列表宽度 <strong>{{ split }}%</strong>
         <input type="range" min="40" max="70" step="1" :value="split" @input="$emit('split', Number(($event.target as HTMLInputElement).value))">
       </label>
