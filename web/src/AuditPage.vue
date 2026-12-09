@@ -28,12 +28,14 @@ const actions: Record<Scope, Record<string, string>> = {
   shared: {
     acknowledge_fault: '确认故障', set_labels: '编辑机器标签', create_group: '创建分组', rename_group: '分组改名',
     delete_group: '删除分组', set_silence: '创建静音', delete_silence: '取消静音',
+    create_alert_rule: '创建报警规则', update_alert_rule: '修改报警规则', delete_alert_rule: '删除报警规则',
   },
   personal: {
     register: '注册账号', login: '登录', logout: '退出登录', change_password: '修改密码', reset_password: '重置密码',
     bind_minecraft: '绑定游戏 ID', qq_binding_code: '申请 QQ 绑定码', qq_bound: '绑定 QQ', qq_unbound: '解除 QQ 绑定',
     qq_notifications_enabled: '开启 QQ 私聊通知', qq_notifications_disabled: '关闭 QQ 私聊通知',
     add_favorite: '收藏机器', remove_favorite: '取消收藏', teleport_machine: '传送到机器',
+    hide_machine: '隐藏机器', unhide_machine: '取消隐藏机器',
   },
   admin: {
     grant_admin: '授予管理员权限', revoke_admin: '撤销管理员权限', issue_password_reset: '生成密码重置码',
@@ -41,6 +43,7 @@ const actions: Record<Scope, Record<string, string>> = {
     restart_web: '重启网页服务', backup_storage: '备份监控数据库', qq_unbind: '解除用户 QQ 绑定',
     qq_group_code: '生成告警群登记码', qq_group_registered: '登记告警群', qq_group_enabled: '启用告警群',
     qq_group_disabled: '停用告警群', qq_group_removed: '移除告警群', qq_test: '测试 QQ 投递',
+    hide_global_model: '全局隐藏机器类型', unhide_global_model: '取消全局隐藏机器类型',
   },
 }
 const results: Record<string, string> = {

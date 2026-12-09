@@ -7,7 +7,7 @@ import java.sql.Statement;
 
 final class StorageSchema {
 
-    static final int VERSION = 3;
+    static final int VERSION = 4;
 
     private StorageSchema() {}
 
@@ -31,10 +31,30 @@ final class StorageSchema {
             MonitorDatabase.transaction(connection, () -> {
                 if (version == 0) versionOne(sql);
                 if (version < 2) versionTwo(sql);
-                versionThree(sql);
+                if (version < 3) versionThree(sql);
+                if (version < 4) versionFour(sql);
                 sql.execute("PRAGMA user_version=" + VERSION);
             });
         }
+    }
+
+    private static void versionFour(Statement sql) throws SQLException {
+        sql.execute("ALTER TABLE machines ADD COLUMN removed_at INTEGER");
+        sql.execute("UPDATE machines SET removed_at=observed_at WHERE availability='REMOVED' AND removed_at IS NULL");
+        sql.execute("CREATE INDEX machines_removed ON machines(availability,removed_at) WHERE availability='REMOVED'");
+        sql.execute("CREATE TABLE global_hidden_models (model_key TEXT PRIMARY KEY, display_name TEXT,"
+            + " created_by TEXT NOT NULL, created_at INTEGER NOT NULL)");
+        sql.execute("CREATE TABLE user_hidden_machines (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + " account_id TEXT NOT NULL REFERENCES web_accounts(id) ON DELETE CASCADE,"
+            + " scope TEXT NOT NULL CHECK(scope IN ('MACHINE','MODEL')), target_key TEXT NOT NULL,"
+            + " label TEXT, created_at INTEGER NOT NULL, UNIQUE(account_id, scope, target_key))");
+        sql.execute("CREATE INDEX user_hidden_account ON user_hidden_machines(account_id)");
+        sql.execute("CREATE TABLE alert_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,"
+            + " scope TEXT NOT NULL CHECK(scope IN ('MACHINE','MODEL')), target_key TEXT NOT NULL,"
+            + " target_label TEXT, rule_type TEXT NOT NULL, grace_seconds INTEGER NOT NULL DEFAULT 15,"
+            + " threshold INTEGER, enabled INTEGER NOT NULL DEFAULT 1, notify_qq INTEGER NOT NULL DEFAULT 1,"
+            + " created_by TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+        sql.execute("CREATE INDEX alert_rules_scope ON alert_rules(enabled, scope, target_key)");
     }
 
     private static void versionThree(Statement sql) throws SQLException {

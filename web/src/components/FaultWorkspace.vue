@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Fault, User } from '../api'
-import { deliveryName, dimensionName, duration, faultId, faultName, lower, shortTime } from '../display'
+import { deliveryName, deliveryReason, dimensionName, duration, faultId, faultName, lower, shortTime } from '../display'
 import UiIcon from './UiIcon.vue'
 
 defineProps<{
@@ -175,7 +175,7 @@ function deliveryClass(status: string) {
             <li v-for="delivery in selectedFault.deliveries" :key="delivery.id">
               <span>{{ delivery.target }} · {{ lower(delivery.kind) === 'recovery' ? '恢复' : '故障' }}</span>
               <span class="tag-chip" :class="deliveryClass(delivery.status)" :title="delivery.platformCode ?? ''">
-                {{ deliveryName(delivery.status) }}
+                {{ deliveryName(delivery.status) }}<template v-if="delivery.platformCode && delivery.status !== 'SENT'"> · {{ deliveryReason(delivery.platformCode) }}</template>
               </span>
               <time v-if="delivery.attemptedAt != null">{{ shortTime(delivery.attemptedAt) }}</time>
             </li>

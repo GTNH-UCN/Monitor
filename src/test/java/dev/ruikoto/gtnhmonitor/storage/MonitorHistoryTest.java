@@ -298,6 +298,48 @@ class MonitorHistoryTest {
         }
     }
 
+    @Test
+    void removedMachineIsRetainedFor24HoursThenPurgedWithForeignKeysAndAlertRulesWork() throws Exception {
+        long day = SnapshotHistory.DAY;
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("v4.db"), 0)) {
+            db.recordSnapshot(snapshot(1, 1_000, RUNNING, null));
+            db.execute(c -> {
+                try (PreparedStatement account = c.prepareStatement(
+                    "INSERT INTO web_accounts(id,username,password) VALUES(?,?,?)")) {
+                    account.setString(1, player.toString());
+                    account.setString(2, "Alisa");
+                    account.setString(3, "hash");
+                    account.executeUpdate();
+                }
+                MonitorHistory.setLabels(c, machine, "测试机", null, "备注", player, 1_100);
+                MonitorHistory.setFavorite(c, player, machine, true);
+                MonitorHistory.addGlobalHiddenModel(c, "meta:43", "研磨机", player, "Alisa", 1_200);
+                MonitorHistory.addUserHiddenMachine(c, player, "Alisa", "MACHINE", machine.toString(), "测试机", 1_300);
+                MonitorHistory.AlertRule rule = MonitorHistory.createAlertRule(c, "停机报警", "MACHINE",
+                    machine.toString(), "测试机", "STOPPED_RUNNING", 15, null, true, true, player, 1_400);
+                assertEquals(1, MonitorHistory.globalHiddenModels(c).size());
+                assertEquals(1, MonitorHistory.userHiddenMachines(c, player).size());
+                assertEquals(1, MonitorHistory.alertRules(c).size());
+                assertEquals("STOPPED_RUNNING", rule.ruleType);
+                return null;
+            });
+            db.record(new FaultObservation(machine, 2, 2, 1_500, STARTED, ELECTRIC_POWER_LOSS, "power_loss"));
+            // 标记为已移除
+            db.recordSnapshot(snapshot(3, 2_000, IDLE, null).withAvailability(MachineSnapshot.Availability.REMOVED, 2_000, 3, 3));
+            // 23 小时内仍可在 lastMachines(..., removedAfter) 中查到，且未被永久清理
+            StorageMaintenance.Result before24h = db.maintenance(2_000 + day - 3_600_000L, 30, 180, 512 * 1024 * 1024L);
+            assertTrue(before24h.purgedMachines.isEmpty());
+            assertEquals(1, db.read(c -> MonitorHistory.lastMachines(c, world, 2_000 - 1)).size());
+            // 满 24 小时后彻底清理机器与外键关联表，同时保留历史故障记录
+            StorageMaintenance.Result after24h = db.maintenance(2_000 + day + 1_000L, 30, 180, 512 * 1024 * 1024L);
+            assertEquals(Collections.singletonList(machine), after24h.purgedMachines);
+            assertTrue(db.read(c -> MonitorHistory.lastMachines(c, world, 0)).isEmpty());
+            assertTrue(db.read(MonitorHistory::alertRules).isEmpty());
+            assertTrue(db.read(c -> MonitorHistory.userHiddenMachines(c, player)).isEmpty());
+            assertEquals(1, db.recentFaults(machine, 10).size());
+        }
+    }
+
     private MachineSnapshot snapshot(long seq, long at, MachineSnapshot.Activity activity, RecipeSnapshot recipe) {
         return new MachineSnapshot(machine, world, 0, 3, 60, 0, 43, "研磨机", "GtMachine", LOADED, activity, true, null,
             MachineSnapshot.EnergyKind.EU, at, seq, seq, 0, recipe == null ? 0 : 10, 30L, recipe);

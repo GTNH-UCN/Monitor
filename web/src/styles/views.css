@@ -496,6 +496,11 @@
   box-shadow: 0 0 0 1px var(--accent-border);
 }
 
+.machine-card.is-hidden-machine {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
 /* 网格模式内部排版 */
 .machine-collection[data-layout=grid] .machine-card {
   grid-template-rows: auto auto;

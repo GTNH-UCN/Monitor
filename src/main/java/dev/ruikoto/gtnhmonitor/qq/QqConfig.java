@@ -14,7 +14,8 @@ public final class QqConfig {
         DISABLED,
         GROUP_ONLY,
         PRIVATE_ONLY,
-        ONLINE_PRIVATE_FALLBACK_GROUP
+        ONLINE_PRIVATE_FALLBACK_GROUP,
+        PRIVATE_AND_GROUP
     }
 
     public final boolean enabled;

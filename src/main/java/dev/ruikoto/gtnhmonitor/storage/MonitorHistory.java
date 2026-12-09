@@ -70,6 +70,26 @@ public final class MonitorHistory {
         return result;
     }
 
+    /** 恢复当前世界快照，包含 24 小时内刚移除、尚未永久清理的机器。 */
+    public static List<MachineSnapshot> lastMachines(Connection connection, UUID worldId, long removedAfter)
+        throws SQLException {
+        List<MachineSnapshot> result = lastMachines(connection, worldId);
+        try (PreparedStatement sql = connection.prepareStatement(
+            "SELECT snapshot_json, COALESCE(removed_at, observed_at) AS removed_at FROM machines"
+                + " WHERE availability='REMOVED' AND COALESCE(removed_at, observed_at)>?"
+                + (worldId == null ? "" : " AND world_id=?") + " ORDER BY observed_at DESC LIMIT 2000")) {
+            sql.setLong(1, removedAfter);
+            if (worldId != null) sql.setString(2, worldId.toString());
+            try (ResultSet rows = sql.executeQuery()) {
+                while (rows.next()) {
+                    MachineSnapshot snapshot = SnapshotHistory.GSON.fromJson(rows.getString(1), MachineSnapshot.class);
+                    result.add(snapshot.withRemovedAt(rows.getLong(2)));
+                }
+            }
+        }
+        return result;
+    }
+
     /** 保留尚未确认恢复的故障类别，避免重启造成重复告警。 */
     public static Map<UUID, Set<FaultObservation.Kind>> activeKinds(Connection connection) throws SQLException {
         Map<UUID, Set<FaultObservation.Kind>> result = new LinkedHashMap<>();
@@ -475,6 +495,243 @@ public final class MonitorHistory {
         }
     }
 
+    public static List<GlobalHiddenModel> globalHiddenModels(Connection connection) throws SQLException {
+        try (Statement sql = connection.createStatement();
+            ResultSet rows = sql.executeQuery(
+                "SELECT model_key,display_name,created_at FROM global_hidden_models ORDER BY display_name,model_key")) {
+            List<GlobalHiddenModel> result = new ArrayList<>();
+            while (rows.next()) {
+                result.add(new GlobalHiddenModel(rows.getString(1), rows.getString(2), rows.getLong(3)));
+            }
+            return result;
+        }
+    }
+
+    public static GlobalHiddenModel addGlobalHiddenModel(Connection connection, String modelKey, String displayName,
+        UUID actor, String actorName, long now) throws SQLException {
+        String key = cleanModelKey(modelKey);
+        String label = cleanText(displayName, 128, false);
+        MonitorDatabase.transaction(connection, () -> {
+            try (PreparedStatement sql = connection.prepareStatement(
+                "INSERT INTO global_hidden_models(model_key,display_name,created_by,created_at) VALUES(?,?,?,?)"
+                    + " ON CONFLICT(model_key) DO UPDATE SET display_name=COALESCE(excluded.display_name,display_name)")) {
+                sql.setString(1, key);
+                sql.setString(2, label);
+                sql.setString(3, actor.toString());
+                sql.setLong(4, now);
+                sql.executeUpdate();
+            }
+            ActivityLog.record(connection, actor, actorName, now, "admin", "hide_global_model",
+                label == null ? key : label + " (" + key + ")", "done");
+        });
+        return new GlobalHiddenModel(key, label, now);
+    }
+
+    public static boolean removeGlobalHiddenModel(Connection connection, String modelKey, UUID actor, String actorName,
+        long now) throws SQLException {
+        String key = cleanModelKey(modelKey);
+        return MonitorDatabase.transact(connection, () -> {
+            String label;
+            try (PreparedStatement sql = connection.prepareStatement(
+                "DELETE FROM global_hidden_models WHERE model_key=? RETURNING COALESCE(display_name,model_key)")) {
+                sql.setString(1, key);
+                try (ResultSet row = sql.executeQuery()) {
+                    if (!row.next()) return false;
+                    label = row.getString(1);
+                }
+            }
+            ActivityLog.record(connection, actor, actorName, now, "admin", "unhide_global_model", label, "done");
+            return true;
+        });
+    }
+
+    public static List<UserHiddenMachine> userHiddenMachines(Connection connection, UUID accountId) throws SQLException {
+        try (PreparedStatement sql = connection.prepareStatement(
+            "SELECT id,scope,target_key,label,created_at FROM user_hidden_machines WHERE account_id=?"
+                + " ORDER BY created_at DESC,id DESC LIMIT 500")) {
+            sql.setString(1, accountId.toString());
+            try (ResultSet rows = sql.executeQuery()) {
+                List<UserHiddenMachine> result = new ArrayList<>();
+                while (rows.next()) result.add(new UserHiddenMachine(rows));
+                return result;
+            }
+        }
+    }
+
+    public static UserHiddenMachine addUserHiddenMachine(Connection connection, UUID accountId, String actorName,
+        String scope, String targetKey, String label, long now) throws SQLException {
+        String cleanScope = cleanScope(scope);
+        String cleanKey = "MACHINE".equals(cleanScope) ? UUID.fromString(targetKey.trim()).toString()
+            : cleanModelKey(targetKey);
+        String cleanLabel = cleanText(label, 128, false);
+        UserHiddenMachine[] result = new UserHiddenMachine[1];
+        MonitorDatabase.transaction(connection, () -> {
+            try (PreparedStatement sql = connection.prepareStatement(
+                "INSERT INTO user_hidden_machines(account_id,scope,target_key,label,created_at) VALUES(?,?,?,?,?)"
+                    + " ON CONFLICT(account_id,scope,target_key) DO UPDATE SET label=COALESCE(excluded.label,label)"
+                    + " RETURNING id,scope,target_key,label,created_at")) {
+                sql.setString(1, accountId.toString());
+                sql.setString(2, cleanScope);
+                sql.setString(3, cleanKey);
+                sql.setString(4, cleanLabel);
+                sql.setLong(5, now);
+                try (ResultSet row = sql.executeQuery()) {
+                    if (!row.next()) throw new SQLException("无法保存个人隐藏设置");
+                    result[0] = new UserHiddenMachine(row);
+                }
+            }
+            ActivityLog.record(connection, accountId, actorName, now, "personal", "hide_machine",
+                cleanLabel == null ? cleanKey : cleanLabel, "done");
+        });
+        return result[0];
+    }
+
+    public static boolean removeUserHiddenMachine(Connection connection, UUID accountId, String actorName, long id,
+        long now) throws SQLException {
+        return MonitorDatabase.transact(connection, () -> {
+            String label;
+            try (PreparedStatement sql = connection.prepareStatement(
+                "DELETE FROM user_hidden_machines WHERE id=? AND account_id=?"
+                    + " RETURNING COALESCE(label,target_key)")) {
+                sql.setLong(1, id);
+                sql.setString(2, accountId.toString());
+                try (ResultSet row = sql.executeQuery()) {
+                    if (!row.next()) return false;
+                    label = row.getString(1);
+                }
+            }
+            ActivityLog.record(connection, accountId, actorName, now, "personal", "unhide_machine", label, "done");
+            return true;
+        });
+    }
+
+    public static List<AlertRule> alertRules(Connection connection) throws SQLException {
+        try (Statement sql = connection.createStatement();
+            ResultSet rows = sql.executeQuery(
+                "SELECT id,name,scope,target_key,target_label,rule_type,grace_seconds,threshold,enabled,notify_qq,"
+                    + "updated_at FROM alert_rules ORDER BY enabled DESC,id DESC LIMIT 500")) {
+            List<AlertRule> result = new ArrayList<>();
+            while (rows.next()) result.add(new AlertRule(rows));
+            return result;
+        }
+    }
+
+    public static AlertRule createAlertRule(Connection connection, String name, String scope, String targetKey,
+        String targetLabel, String ruleType, int graceSeconds, Long threshold, boolean enabled, boolean notifyQq,
+        UUID actor, long now) throws SQLException {
+        String cleanName = cleanText(name, 80, true);
+        String cleanScope = cleanScope(scope);
+        String cleanKey = "MACHINE".equals(cleanScope) ? UUID.fromString(targetKey.trim()).toString()
+            : cleanModelKey(targetKey);
+        String cleanLabel = cleanText(targetLabel, 128, false);
+        String cleanType = cleanRuleType(ruleType);
+        validateRuleParams(cleanType, graceSeconds, threshold);
+        AlertRule[] created = new AlertRule[1];
+        MonitorDatabase.transaction(connection, () -> {
+            try (PreparedStatement sql = connection.prepareStatement(
+                "INSERT INTO alert_rules(name,scope,target_key,target_label,rule_type,grace_seconds,threshold,"
+                    + "enabled,notify_qq,created_by,updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
+                    + " RETURNING id,name,scope,target_key,target_label,rule_type,grace_seconds,threshold,enabled,"
+                    + "notify_qq,updated_at")) {
+                sql.setString(1, cleanName);
+                sql.setString(2, cleanScope);
+                sql.setString(3, cleanKey);
+                sql.setString(4, cleanLabel);
+                sql.setString(5, cleanType);
+                sql.setInt(6, graceSeconds);
+                SnapshotHistory.setLong(sql, 7, "LOW_ENERGY_DRAW".equals(cleanType) ? threshold : null);
+                sql.setBoolean(8, enabled);
+                sql.setBoolean(9, notifyQq);
+                sql.setString(10, actor.toString());
+                sql.setString(11, actor.toString());
+                sql.setLong(12, now);
+                try (ResultSet row = sql.executeQuery()) {
+                    if (!row.next()) throw new SQLException("无法创建报警规则");
+                    created[0] = new AlertRule(row);
+                }
+            }
+            audit(connection, actor, now, "create_alert_rule", cleanName);
+        });
+        return created[0];
+    }
+
+    public static AlertRule updateAlertRule(Connection connection, long id, String name, String scope, String targetKey,
+        String targetLabel, String ruleType, int graceSeconds, Long threshold, boolean enabled, boolean notifyQq,
+        UUID actor, long now) throws SQLException {
+        String cleanName = cleanText(name, 80, true);
+        String cleanScope = cleanScope(scope);
+        String cleanKey = "MACHINE".equals(cleanScope) ? UUID.fromString(targetKey.trim()).toString()
+            : cleanModelKey(targetKey);
+        String cleanLabel = cleanText(targetLabel, 128, false);
+        String cleanType = cleanRuleType(ruleType);
+        validateRuleParams(cleanType, graceSeconds, threshold);
+        AlertRule[] updated = new AlertRule[1];
+        MonitorDatabase.transaction(connection, () -> {
+            try (PreparedStatement sql = connection.prepareStatement(
+                "UPDATE alert_rules SET name=?,scope=?,target_key=?,target_label=?,rule_type=?,grace_seconds=?,"
+                    + "threshold=?,enabled=?,notify_qq=?,updated_by=?,updated_at=? WHERE id=?"
+                    + " RETURNING id,name,scope,target_key,target_label,rule_type,grace_seconds,threshold,enabled,"
+                    + "notify_qq,updated_at")) {
+                sql.setString(1, cleanName);
+                sql.setString(2, cleanScope);
+                sql.setString(3, cleanKey);
+                sql.setString(4, cleanLabel);
+                sql.setString(5, cleanType);
+                sql.setInt(6, graceSeconds);
+                SnapshotHistory.setLong(sql, 7, "LOW_ENERGY_DRAW".equals(cleanType) ? threshold : null);
+                sql.setBoolean(8, enabled);
+                sql.setBoolean(9, notifyQq);
+                sql.setString(10, actor.toString());
+                sql.setLong(11, now);
+                sql.setLong(12, id);
+                try (ResultSet row = sql.executeQuery()) {
+                    if (row.next()) updated[0] = new AlertRule(row);
+                }
+            }
+            if (updated[0] != null) audit(connection, actor, now, "update_alert_rule", cleanName);
+        });
+        return updated[0];
+    }
+
+    public static boolean deleteAlertRule(Connection connection, long id, UUID actor, long now) throws SQLException {
+        return deleteAndAudit(connection, "DELETE FROM alert_rules WHERE id=? RETURNING name", id, actor, now,
+            "delete_alert_rule");
+    }
+
+    private static String cleanScope(String scope) {
+        String value = scope == null ? "" : scope.trim().toUpperCase(java.util.Locale.ROOT);
+        if (!"MACHINE".equals(value) && !"MODEL".equals(value)) {
+            throw new IllegalArgumentException("作用范围必须是 MACHINE 或 MODEL");
+        }
+        return value;
+    }
+
+    private static String cleanModelKey(String key) {
+        String value = key == null ? "" : key.trim();
+        if (!value.matches("meta:[0-9]{1,7}|class:[A-Za-z0-9_.$]{1,180}")) {
+            throw new IllegalArgumentException("机器型号标识无效");
+        }
+        return value;
+    }
+
+    private static String cleanRuleType(String type) {
+        String value = type == null ? "" : type.trim().toUpperCase(java.util.Locale.ROOT);
+        if (!"STOPPED_RUNNING".equals(value) && !"CHUNK_UNLOADED".equals(value) && !"PROLONGED_IDLE".equals(value)
+            && !"LOW_ENERGY_DRAW".equals(value) && !"MACHINE_REMOVED".equals(value)) {
+            throw new IllegalArgumentException("不支持的报警规则类型");
+        }
+        return value;
+    }
+
+    private static void validateRuleParams(String ruleType, int graceSeconds, Long threshold) {
+        if (graceSeconds < 0 || graceSeconds > 86400) {
+            throw new IllegalArgumentException("持续时间必须在 0 到 86400 秒之间");
+        }
+        if ("LOW_ENERGY_DRAW".equals(ruleType) && (threshold == null || threshold < 1 || threshold > 1_000_000_000L)) {
+            throw new IllegalArgumentException("低耗能报警需要有效的正整数耗能阈值");
+        }
+    }
+
     public static void audit(Connection connection, UUID actor, long now, String action, String target)
         throws SQLException {
         ActivityLog.record(connection, actor, null, now, "shared", cleanText(action, 64, true),
@@ -804,6 +1061,65 @@ public final class MonitorHistory {
             untilAt = row.getLong("until_at");
             actor = row.getString("actor");
             createdAt = row.getLong("created_at");
+        }
+    }
+
+    public static final class GlobalHiddenModel {
+
+        public final String modelKey;
+        public final String displayName;
+        public final long createdAt;
+
+        private GlobalHiddenModel(String modelKey, String displayName, long createdAt) {
+            this.modelKey = modelKey;
+            this.displayName = displayName;
+            this.createdAt = createdAt;
+        }
+    }
+
+    public static final class UserHiddenMachine {
+
+        public final long id;
+        public final String scope;
+        public final String targetKey;
+        public final String label;
+        public final long createdAt;
+
+        private UserHiddenMachine(ResultSet row) throws SQLException {
+            id = row.getLong("id");
+            scope = row.getString("scope");
+            targetKey = row.getString("target_key");
+            label = row.getString("label");
+            createdAt = row.getLong("created_at");
+        }
+    }
+
+    public static final class AlertRule {
+
+        public final long id;
+        public final String name;
+        public final String scope;
+        public final String targetKey;
+        public final String targetLabel;
+        public final String ruleType;
+        public final int graceSeconds;
+        public final Long threshold;
+        public final boolean enabled;
+        public final boolean notifyQq;
+        public final long updatedAt;
+
+        private AlertRule(ResultSet row) throws SQLException {
+            id = row.getLong("id");
+            name = row.getString("name");
+            scope = row.getString("scope");
+            targetKey = row.getString("target_key");
+            targetLabel = row.getString("target_label");
+            ruleType = row.getString("rule_type");
+            graceSeconds = row.getInt("grace_seconds");
+            threshold = SnapshotHistory.getLong(row, "threshold");
+            enabled = row.getBoolean("enabled");
+            notifyQq = row.getBoolean("notify_qq");
+            updatedAt = row.getLong("updated_at");
         }
     }
 }

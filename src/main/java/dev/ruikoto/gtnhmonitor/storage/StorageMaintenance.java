@@ -8,6 +8,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.UUID;
 
 /** 局部清理和空间统计，仅维护监控数据库自身的数据。 */
 public final class StorageMaintenance {
@@ -37,8 +41,11 @@ public final class StorageMaintenance {
         long fineBefore = Math.max(0, now - SnapshotHistory.DAY);
         fineBefore -= fineBefore % SnapshotHistory.QUARTER;
         long rollBefore = fineBefore;
+        long removedCutoff = Math.max(0, now - SnapshotHistory.DAY);
+        List<UUID> purged = new ArrayList<>();
         MonitorDatabase.transaction(connection, () -> {
             expire(historyCut, dailyCut, now);
+            purged.addAll(purgeRemovedMachines(removedCutoff));
             rollup(rollBefore);
         });
 
@@ -64,7 +71,7 @@ public final class StorageMaintenance {
         }
         Path wal = path.resolveSibling(path.getFileName() + "-wal");
         long walBytes = Files.isRegularFile(wal) ? Files.size(wal) : 0L;
-        return new Result(dataBytes, walBytes, budgetBytes, reserve, historyPaused);
+        return new Result(dataBytes, walBytes, budgetBytes, reserve, historyPaused, purged);
     }
 
     void advanceBudgetGap(long now) throws SQLException {
@@ -90,6 +97,42 @@ public final class StorageMaintenance {
                 + " WHERE NOT EXISTS (SELECT 1 FROM machines m WHERE m.recipe_id=r.id)"
                 + " AND NOT EXISTS (SELECT 1 FROM machine_state_events e WHERE e.recipe_id=r.id) LIMIT 1000)");
         }
+    }
+
+    /** 永久清理已移除满 24 小时的机器及其关联外键记录，保留历史故障与日汇总。 */
+    private List<UUID> purgeRemovedMachines(long cutoff) throws SQLException {
+        List<UUID> removed = new ArrayList<>();
+        try (PreparedStatement select = connection.prepareStatement(
+            "SELECT machine_id FROM machines WHERE availability='REMOVED'"
+                + " AND COALESCE(removed_at, observed_at)<=? LIMIT 500")) {
+            select.setLong(1, cutoff);
+            try (ResultSet rows = select.executeQuery()) {
+                while (rows.next()) removed.add(UUID.fromString(rows.getString(1)));
+            }
+        }
+        if (removed.isEmpty()) return removed;
+        String[] childTables = {
+            "DELETE FROM machine_labels WHERE machine_id=?",
+            "DELETE FROM favorites WHERE machine_id=?",
+            "DELETE FROM machine_state_events WHERE machine_id=?",
+            "DELETE FROM metric_buckets WHERE machine_id=?",
+            "DELETE FROM silences WHERE machine_id=?",
+            "DELETE FROM fault_observation_order WHERE machine_id=?",
+            "DELETE FROM data_gaps WHERE machine_id=?",
+            "DELETE FROM user_hidden_machines WHERE scope='MACHINE' AND target_key=?",
+            "DELETE FROM alert_rules WHERE scope='MACHINE' AND target_key=?",
+            "DELETE FROM machines WHERE machine_id=?",
+        };
+        for (String sql : childTables) {
+            try (PreparedStatement delete = connection.prepareStatement(sql)) {
+                for (UUID id : removed) {
+                    delete.setString(1, id.toString());
+                    delete.addBatch();
+                }
+                delete.executeBatch();
+            }
+        }
+        return removed;
     }
 
     private void deleteBefore(String table, String time, long cutoff) throws SQLException {
@@ -149,13 +192,16 @@ public final class StorageMaintenance {
         public final long budgetBytes;
         public final long reservedBytes;
         public final boolean historyPaused;
+        public final List<UUID> purgedMachines;
 
-        private Result(long dataBytes, long walBytes, long budgetBytes, long reservedBytes, boolean historyPaused) {
+        private Result(long dataBytes, long walBytes, long budgetBytes, long reservedBytes, boolean historyPaused,
+            List<UUID> purgedMachines) {
             this.dataBytes = dataBytes;
             this.walBytes = walBytes;
             this.budgetBytes = budgetBytes;
             this.reservedBytes = reservedBytes;
             this.historyPaused = historyPaused;
+            this.purgedMachines = Collections.unmodifiableList(new ArrayList<>(purgedMachines));
         }
     }
 }

@@ -361,7 +361,7 @@ public final class QqStore {
             return true;
         }
         if (!allowSending) return true;
-        if (!config.allowedFaultKinds.contains(fault.kind)
+        if ((!fault.bypassAllowedFilter && !config.allowedFaultKinds.contains(fault.kind))
             || number(connection, "SELECT 1 FROM qq_faults WHERE app=? AND incident_id=?", config.appId,
                 fault.incidentId) != 0) return true;
         long expires = fault.observedAt + config.queueMaxAgeMinutes * 60000L;
@@ -478,6 +478,10 @@ public final class QqStore {
         if ("GROUP_ONLY".equals(route)) {
             addGroups(connection, app, batch, "PENDING", now);
             execute(connection, "UPDATE qq_batches SET phase='GROUP' WHERE id=?", batch);
+        } else if ("PRIVATE_AND_GROUP".equals(route)) {
+            addOnlinePlayers(connection, app, batch, online, now);
+            addGroups(connection, app, batch, "PENDING", now);
+            execute(connection, "UPDATE qq_batches SET phase='GROUP' WHERE id=?", batch);
         } else {
             addOnlinePlayers(connection, app, batch, online, now);
             if ("ONLINE_PRIVATE_FALLBACK_GROUP".equals(route)) addGroups(connection, app, batch, "STANDBY", now);
@@ -524,11 +528,11 @@ public final class QqStore {
     }
 
     private static void progressBatches(Connection connection, String app) throws SQLException {
-        // 混合批次中有任何送达、未知或冷却抑制，都不通过群聊发送重复告警。
+        // 仅当存在待发、已确认送达或冷却抑制的私聊时免去群聊回退；私聊失败或结果未知（DELIVERY_UNKNOWN）时回退发群，避免漏报。
         execute(connection, "UPDATE qq_delivery SET state='PENDING' WHERE app=? AND state='STANDBY' AND batch IN"
             + " (SELECT b.id FROM qq_batches b WHERE b.app=? AND b.phase='PRIVATE' AND NOT EXISTS"
             + " (SELECT 1 FROM qq_delivery d WHERE d.batch=b.id AND d.target_kind='PRIVATE' AND d.operation='FAULT'"
-            + " AND (d.state IN ('PENDING','SENDING','SENT','DELIVERY_UNKNOWN','SUPPRESSED') OR EXISTS"
+            + " AND (d.state IN ('PENDING','SENDING','SENT','SUPPRESSED') OR EXISTS"
             + " (SELECT 1 FROM qq_delivery_faults f WHERE f.delivery=d.id AND f.state='SUPPRESSED'))))", app, app);
         execute(connection, "UPDATE qq_batches SET phase='GROUP' WHERE app=? AND phase='PRIVATE' AND EXISTS"
             + " (SELECT 1 FROM qq_delivery d WHERE d.batch=qq_batches.id AND d.target_kind='GROUP' AND d.state='PENDING')",
@@ -793,6 +797,16 @@ public final class QqStore {
                 return "算力不足";
             case CONSUMABLE_MISSING:
                 return "耗材缺失";
+            case STOPPED_RUNNING:
+                return "停止运行";
+            case CHUNK_UNLOADED:
+                return "区块卸载";
+            case PROLONGED_IDLE:
+                return "长时间待机";
+            case LOW_ENERGY_DRAW:
+                return "耗能过低";
+            case MACHINE_REMOVED:
+                return "机器已移除";
             default:
                 return "故障";
         }

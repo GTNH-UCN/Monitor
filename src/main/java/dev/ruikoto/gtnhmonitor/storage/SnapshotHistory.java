@@ -34,15 +34,17 @@ final class SnapshotHistory {
             PreparedStatement save = connection.prepareStatement(
                 "INSERT INTO machines(machine_id,world_id,dimension,x,y,z,meta_id,name,machine_class,first_seen,"
                     + "observed_at,run_id,sequence,availability,activity,enabled,formed,energy_kind,energy_per_tick,"
-                    + "recipe_id,tracking,snapshot_json,group_id,group_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
-                    + "?,?,?,?,?,?,?) ON CONFLICT(machine_id) DO UPDATE SET world_id=excluded.world_id,"
+                    + "recipe_id,tracking,snapshot_json,group_id,group_name,removed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,"
+                    + "?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(machine_id) DO UPDATE SET world_id=excluded.world_id,"
                     + "dimension=excluded.dimension,x=excluded.x,y=excluded.y,z=excluded.z,meta_id=excluded.meta_id,"
                     + "name=excluded.name,machine_class=excluded.machine_class,observed_at=excluded.observed_at,"
                     + "run_id=excluded.run_id,sequence=excluded.sequence,availability=excluded.availability,"
                     + "activity=excluded.activity,enabled=excluded.enabled,formed=excluded.formed,"
                     + "energy_kind=excluded.energy_kind,energy_per_tick=excluded.energy_per_tick,"
                     + "recipe_id=excluded.recipe_id,tracking=excluded.tracking,snapshot_json=excluded.snapshot_json,"
-                    + "group_id=excluded.group_id,group_name=excluded.group_name");
+                    + "group_id=excluded.group_id,group_name=excluded.group_name,"
+                    + "removed_at=CASE WHEN excluded.availability='REMOVED'"
+                    + " THEN COALESCE(machines.removed_at,excluded.removed_at) ELSE NULL END");
             PreparedStatement recipe = connection.prepareStatement(
                 "INSERT INTO recipe_snapshots(id,recipe_json) VALUES(?,?) ON CONFLICT(id) DO NOTHING");
             PreparedStatement event = connection.prepareStatement(
@@ -186,12 +188,15 @@ final class SnapshotHistory {
         save.setString(20, recipeId);
         save.setBoolean(21, tracking);
         // 快照只有运行信息。配方独立保存，避免每次采样重复写入大量物品数据。
+        Long removedAt = s.availability == Availability.REMOVED ? (s.removedAt != null ? s.removedAt : at) : null;
         MachineSnapshot state = new MachineSnapshot(s.machineId, s.worldId, s.dimension, s.x, s.y, s.z, s.metaId,
             s.name, s.machineClass, s.availability, s.activity, s.enabled, s.formed, s.energyKind, at, s.sequence,
-            s.gameTick, s.progress, s.maxProgress, s.energyPerTick, s.parallel, s.runSequence, null);
+            s.gameTick, s.progress, s.maxProgress, s.energyPerTick, s.parallel, s.runSequence, null,
+            java.util.Collections.emptyList(), removedAt);
         save.setString(22, GSON.toJson(state));
         setLong(save, 23, groupId);
         save.setString(24, groupName);
+        setLong(save, 25, removedAt);
         save.executeUpdate();
     }
 

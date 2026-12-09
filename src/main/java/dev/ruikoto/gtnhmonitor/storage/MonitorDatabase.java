@@ -230,8 +230,18 @@ public final class MonitorDatabase implements AutoCloseable {
 
     /** 在状态实际变化后调用同一事务内的通知写入器。回调失败将回滚故障及观察序号。 */
     public void record(FaultObservation observation, FaultTransitionHandler handler) throws SQLException {
+        recordInternal(observation, handler, true);
+    }
+
+    /** 在单写线程上记录自定义报警规则触发/恢复事件，不干扰游戏线程的故障观察序号。 */
+    public void recordCustomAlert(FaultObservation observation, FaultTransitionHandler handler) throws SQLException {
+        recordInternal(observation, handler, false);
+    }
+
+    private void recordInternal(FaultObservation observation, FaultTransitionHandler handler, boolean checkSequence)
+        throws SQLException {
         transaction(connection, () -> {
-            if (!acceptSequence(observation)) return;
+            if (checkSequence && !acceptSequence(observation)) return;
             if (observation.change == FaultObservation.Change.STARTED) {
                 Long incidentId = openIncident(observation);
                 if (incidentId != null) {

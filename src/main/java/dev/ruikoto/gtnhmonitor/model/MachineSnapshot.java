@@ -38,6 +38,7 @@ public final class MachineSnapshot {
     public final long runSequence;
     public final RecipeSnapshot recipe;
     public final List<RecipeSnapshot.Resource> pendingOutputs;
+    public final Long removedAt;
 
     public MachineSnapshot(UUID machineId, UUID worldId, int dimension, int x, int y, int z, int metaId, String name,
         String machineClass, Availability availability, Activity activity, Boolean enabled, Boolean formed,
@@ -61,6 +62,16 @@ public final class MachineSnapshot {
         EnergyKind energyKind, long observedAt, long sequence, long gameTick, int progress, int maxProgress,
         Long energyPerTick, int parallel, long runSequence, RecipeSnapshot recipe,
         List<RecipeSnapshot.Resource> pendingOutputs) {
+        this(machineId, worldId, dimension, x, y, z, metaId, name, machineClass, availability, activity, enabled, formed,
+            energyKind, observedAt, sequence, gameTick, progress, maxProgress, energyPerTick, parallel, runSequence,
+            recipe, pendingOutputs, availability == Availability.REMOVED ? observedAt : null);
+    }
+
+    public MachineSnapshot(UUID machineId, UUID worldId, int dimension, int x, int y, int z, int metaId, String name,
+        String machineClass, Availability availability, Activity activity, Boolean enabled, Boolean formed,
+        EnergyKind energyKind, long observedAt, long sequence, long gameTick, int progress, int maxProgress,
+        Long energyPerTick, int parallel, long runSequence, RecipeSnapshot recipe,
+        List<RecipeSnapshot.Resource> pendingOutputs, Long removedAt) {
         this.machineId = machineId;
         this.worldId = worldId;
         this.dimension = dimension;
@@ -86,11 +97,19 @@ public final class MachineSnapshot {
         this.recipe = recipe;
         this.pendingOutputs = pendingOutputs.isEmpty() ? Collections.emptyList()
             : Collections.unmodifiableList(new ArrayList<>(pendingOutputs));
+        this.removedAt = removedAt;
     }
 
     public MachineSnapshot withAvailability(Availability next, long time, long nextSequence, long tick) {
+        Long nextRemovedAt = next == Availability.REMOVED ? (removedAt != null ? removedAt : time) : null;
         return new MachineSnapshot(machineId, worldId, dimension, x, y, z, metaId, name, machineClass, next, activity,
             enabled, formed, energyKind, time, nextSequence, tick, progress, maxProgress, energyPerTick, parallel,
-            runSequence, recipe, pendingOutputs == null ? Collections.emptyList() : pendingOutputs);
+            runSequence, recipe, pendingOutputs == null ? Collections.emptyList() : pendingOutputs, nextRemovedAt);
+    }
+
+    public MachineSnapshot withRemovedAt(Long time) {
+        return new MachineSnapshot(machineId, worldId, dimension, x, y, z, metaId, name, machineClass, availability,
+            activity, enabled, formed, energyKind, observedAt, sequence, gameTick, progress, maxProgress, energyPerTick,
+            parallel, runSequence, recipe, pendingOutputs == null ? Collections.emptyList() : pendingOutputs, time);
     }
 }

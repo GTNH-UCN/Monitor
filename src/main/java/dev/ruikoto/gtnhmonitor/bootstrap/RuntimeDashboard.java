@@ -75,6 +75,7 @@ final class RuntimeDashboard implements DashboardBackend {
         json.addProperty("y", machine.y);
         json.addProperty("z", machine.z);
         json.addProperty("metaId", machine.metaId);
+        json.addProperty("modelKey", "meta:" + machine.metaId);
         json.addProperty("name", machine.name);
         json.addProperty("localNameKey", runtime.machineLocalNameKey(machine.metaId));
         json.addProperty("machineClass", machine.machineClass);
@@ -86,6 +87,7 @@ final class RuntimeDashboard implements DashboardBackend {
         json.addProperty("progress", machine.progress);
         json.addProperty("maxProgress", machine.maxProgress);
         json.addProperty("observedAt", machine.observedAt);
+        if (machine.removedAt != null) json.addProperty("removedAt", machine.removedAt);
         json.addProperty("parallel", machine.parallel);
         json.addProperty("runSequence", machine.runSequence);
         if (machine.energyPerTick != null) json.addProperty("energyPerTick", machine.energyPerTick.toString());
@@ -137,6 +139,8 @@ final class RuntimeDashboard implements DashboardBackend {
         try {
             if (request.path.equals("/audit")) return audit(request, false);
             if (request.path.startsWith("/admin")) return admin(request);
+            if (request.path.equals("/hidden") || request.path.startsWith("/me/hidden")) return hidden(request);
+            if (request.path.startsWith("/alert-rules")) return alertRules(request);
             if (request.path.startsWith("/me/qq")) return qq(request);
             if (request.path.startsWith("/me/favorites")) return favorites(request);
             if (request.path.startsWith("/faults")) return faults(request);
@@ -258,7 +262,11 @@ final class RuntimeDashboard implements DashboardBackend {
                 if (fault == null) return null;
                 JsonObject result = faultView(sql, fault, now);
                 if (request.player != null && adminAuthorized(request)) {
-                    result.add("deliveries", JSON.toJsonTree(QqStore.deliveries(sql, id)));
+                    List<QqStore.Delivery> deliveries = QqStore.deliveries(sql, id);
+                    result.add("deliveries", JSON.toJsonTree(deliveries));
+                    if (deliveries.isEmpty()) {
+                        result.addProperty("notification", explainNoDelivery(fault));
+                    }
                 }
                 return result;
             });
@@ -354,6 +362,8 @@ final class RuntimeDashboard implements DashboardBackend {
     private Response admin(Request request) throws Exception {
         requireAdmin(request);
         switch (request.path) {
+            case "/admin/hidden/models":
+                return adminHiddenModels(request);
             case "/admin/audit":
                 return audit(request, true);
             case "/admin/health":
@@ -395,6 +405,147 @@ final class RuntimeDashboard implements DashboardBackend {
             default:
                 return request.path.startsWith("/admin/qq/") ? qq(request) : null;
         }
+    }
+
+    private String explainNoDelivery(MonitorHistory.Fault fault) {
+        if (fault.baseline) return "首次观测前已存在的存量故障，默认不补推 QQ";
+        MonitorConfig cfg = runtime.config();
+        if (cfg == null || !cfg.qq.enabled) return "QQ 机器人尚未启用";
+        if (cfg.qq.route == dev.ruikoto.gtnhmonitor.qq.QqConfig.Route.DISABLED) return "QQ 推送路由已设为停用";
+        Kind kind;
+        try {
+            kind = Kind.valueOf(fault.kind);
+        } catch (IllegalArgumentException ex) {
+            return "暂无投递记录";
+        }
+        boolean customKind = kind == Kind.STOPPED_RUNNING || kind == Kind.CHUNK_UNLOADED
+            || kind == Kind.PROLONGED_IDLE || kind == Kind.LOW_ENERGY_DRAW || kind == Kind.MACHINE_REMOVED;
+        if (!customKind && !cfg.qq.allowedFaultKinds.contains(kind)) {
+            return "该故障类型未在「全服 QQ 告警」推送清单中，故未推送";
+        }
+        return customKind ? "对应报警规则未启用 QQ 推送或尚未入队" : "暂无投递记录";
+    }
+
+    private Response hidden(Request request) throws Exception {
+        long now = System.currentTimeMillis();
+        if (request.path.equals("/hidden")) {
+            if (!request.method.equals("GET")) return method("GET");
+            JsonObject result = new JsonObject();
+            result.add("globalModels", JSON.toJsonTree(runtime.read(MonitorHistory::globalHiddenModels)));
+            List<MonitorHistory.UserHiddenMachine> personal = request.player == null ? Collections.emptyList()
+                : runtime.read(sql -> MonitorHistory.userHiddenMachines(sql, request.player.accountId));
+            result.add("personal", JSON.toJsonTree(personal));
+            return Response.ok(result);
+        }
+        if (request.path.equals("/me/hidden")) {
+            if (!request.method.equals("POST")) return method("POST");
+            UUID account = request.player.accountId;
+            String username = request.player.username;
+            return new Response(201, sharedWrite(request, sql -> MonitorHistory.addUserHiddenMachine(
+                sql, account, username, string(request.body, "scope", ""), string(request.body, "targetKey", ""),
+                string(request.body, "label", null), now)));
+        }
+        if (request.path.matches("/me/hidden/[^/]+")) {
+            if (!request.method.equals("DELETE")) return method("DELETE");
+            UUID account = request.player.accountId;
+            String username = request.player.username;
+            long id = numberPart(request, 3);
+            return found(sharedWrite(request, sql -> MonitorHistory.removeUserHiddenMachine(sql, account, username, id, now)));
+        }
+        return error(404, "not_found", "接口不存在");
+    }
+
+    private Response adminHiddenModels(Request request) throws Exception {
+        long now = System.currentTimeMillis();
+        UUID actor = request.player.accountId;
+        String username = request.player.username;
+        if (request.method.equals("POST")) {
+            MonitorHistory.GlobalHiddenModel created = sharedWrite(request, sql -> {
+                requireAdmin(request);
+                return MonitorHistory.addGlobalHiddenModel(sql, string(request.body, "modelKey", ""),
+                    string(request.body, "displayName", null), actor, username, now);
+            });
+            runtime.refreshGlobalHidden();
+            return new Response(201, created);
+        }
+        if (request.method.equals("DELETE")) {
+            String key = request.query.get("modelKey");
+            if (key == null || key.trim().isEmpty()) throw new IllegalArgumentException("缺少 modelKey 参数");
+            boolean removed = sharedWrite(request, sql -> {
+                requireAdmin(request);
+                return MonitorHistory.removeGlobalHiddenModel(sql, key, actor, username, now);
+            });
+            if (removed) runtime.refreshGlobalHidden();
+            return found(removed);
+        }
+        return method("POST, DELETE");
+    }
+
+    private Response alertRules(Request request) throws Exception {
+        long now = System.currentTimeMillis();
+        UUID actor = request.player.accountId;
+        if (request.path.equals("/alert-rules")) {
+            if (request.method.equals("GET")) {
+                return Response.ok(runtime.read(MonitorHistory::alertRules));
+            }
+            if (request.method.equals("POST")) {
+                MonitorHistory.AlertRule created = sharedWrite(request, sql -> MonitorHistory.createAlertRule(
+                    sql,
+                    string(request.body, "name", ""),
+                    string(request.body, "scope", ""),
+                    string(request.body, "targetKey", ""),
+                    string(request.body, "targetLabel", null),
+                    string(request.body, "ruleType", ""),
+                    optionalInt(request.body, "graceSeconds", 15),
+                    optionalLong(request.body, "threshold"),
+                    optionalBool(request.body, "enabled", true),
+                    optionalBool(request.body, "notifyQq", true),
+                    actor, now));
+                runtime.refreshAlertRules();
+                return new Response(201, created);
+            }
+            return method("GET, POST");
+        }
+        if (request.path.matches("/alert-rules/[^/]+")) {
+            long id = numberPart(request, 2);
+            if (request.method.equals("PATCH")) {
+                MonitorHistory.AlertRule updated = sharedWrite(request, sql -> MonitorHistory.updateAlertRule(
+                    sql, id,
+                    string(request.body, "name", ""),
+                    string(request.body, "scope", ""),
+                    string(request.body, "targetKey", ""),
+                    string(request.body, "targetLabel", null),
+                    string(request.body, "ruleType", ""),
+                    optionalInt(request.body, "graceSeconds", 15),
+                    optionalLong(request.body, "threshold"),
+                    optionalBool(request.body, "enabled", true),
+                    optionalBool(request.body, "notifyQq", true),
+                    actor, now));
+                if (updated == null) return error(404, "not_found", "报警规则不存在");
+                runtime.refreshAlertRules();
+                return Response.ok(updated);
+            }
+            if (request.method.equals("DELETE")) {
+                boolean removed = sharedWrite(request, sql -> MonitorHistory.deleteAlertRule(sql, id, actor, now));
+                if (removed) runtime.refreshAlertRules();
+                return found(removed);
+            }
+            return method("PATCH, DELETE");
+        }
+        return error(404, "not_found", "接口不存在");
+    }
+
+    private static int optionalInt(JsonObject object, String key, int fallback) {
+        Long value = optionalLong(object, key);
+        if (value == null) return fallback;
+        if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) throw new IllegalArgumentException(key + " 超出整数范围");
+        return value.intValue();
+    }
+
+    private static boolean optionalBool(JsonObject object, String key, boolean fallback) {
+        JsonElement entry = object.get(key);
+        if (entry == null || entry.isJsonNull()) return fallback;
+        return bool(object, key);
     }
 
     private Response audit(Request request, boolean administration) throws Exception {

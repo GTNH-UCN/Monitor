@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { IconPack, Machine } from '../api'
 import {
-  coordinates, dimensionName, lower, machineName, machineState,
+  dimensionName, lower, machineName, machineState,
   progressPercent, quantity, resourceIcon, stateName,
 } from '../display'
 import AssetIcon from './AssetIcon.vue'
@@ -15,6 +15,7 @@ const props = defineProps<{
   layout: 'grid' | 'list'
   iconPack: IconPack
   groupName?: string
+  hiddenReason?: string
 }>()
 
 defineEmits<{
@@ -37,10 +38,11 @@ const energyText = computed(() => {
 </script>
 
 <template>
-  <article class="machine-card-wrap">
+  <article class="machine-card-wrap" :data-machine-id="machine.machineId">
     <button
       type="button"
       class="machine-card"
+      :class="{ 'is-hidden-machine': !!hiddenReason }"
       :data-state="state"
       :aria-pressed="selected"
       @click="$emit('select', machine.machineId)"
@@ -52,12 +54,11 @@ const energyText = computed(() => {
             <strong class="card-name" :title="title">{{ title }}</strong>
             <span class="card-sub">
               <span class="card-dim">{{ dimensionName(machine.dimension) }}</span>
-              <span class="subtle">·</span>
-              <span class="number card-coords" :title="coordinates(machine)">{{ coordinates(machine) }}</span>
-            </span>
-            <span v-if="machine.recipeSummary || machine.hasRecipe || groupName" class="card-sub">
               <span v-if="groupName" class="tag-chip">{{ groupName }}</span>
-              <span v-if="machine.recipeSummary || machine.hasRecipe" class="card-recipe-pill" :title="machine.recipeSummary ?? '已捕获配方'">
+              <span v-if="hiddenReason" class="tag-chip accent">{{ hiddenReason }}</span>
+            </span>
+            <span v-if="machine.recipeSummary || machine.hasRecipe" class="card-sub">
+              <span class="card-recipe-pill" :title="machine.recipeSummary ?? '已捕获配方'">
                 {{ machine.recipeSummary ?? '已捕获配方' }}
               </span>
             </span>
@@ -82,10 +83,9 @@ const energyText = computed(() => {
         <div class="card-title-group">
           <strong class="card-name" :title="title">{{ title }}</strong>
           <span class="card-sub">
-            <span v-if="groupName" class="tag-chip">{{ groupName }}</span>
             <span class="card-dim">{{ dimensionName(machine.dimension) }}</span>
-            <span class="subtle">·</span>
-            <span class="number card-coords">{{ coordinates(machine) }}</span>
+            <span v-if="groupName" class="tag-chip">{{ groupName }}</span>
+            <span v-if="hiddenReason" class="tag-chip accent">{{ hiddenReason }}</span>
           </span>
         </div>
         <div class="list-col-recipe">

@@ -268,14 +268,15 @@ final class DashboardApi {
 
     private static boolean guestRead(String method, String path) {
         return method.equals("GET") && path.matches("/overview|/statistics|/faults(?:/[^/]+)?|"
-            + "/machines(?:/[^/]+(?:/history)?)?|/resources/[0-9a-f]{64}|/groups|/silences");
+            + "/machines(?:/[^/]+(?:/history)?)?|/resources/[0-9a-f]{64}|/groups|/silences|/hidden");
     }
 
     private static boolean supportedPath(String path) {
         return path.matches("/auth/(?:me|logout)|/me/password|/me/minecraft/challenges(?:/complete)?|"
             + "/admin/sessions(?:/[^/]+)?|/audit|/admin/audit|/overview|/statistics|/faults(?:/[^/]+(?:/ack)?)?|"
             + "/machines(?:/[^/]+(?:/history|/labels|/teleport)?)?|/resources/[^/]+|"
-            + "/groups(?:/[^/]+)?|/silences(?:/[^/]+)?|/me/favorites(?:/[^/]+)?|"
+            + "/groups(?:/[^/]+)?|/silences(?:/[^/]+)?|/hidden|/me/hidden(?:/[^/]+)?|"
+            + "/admin/hidden/models|/alert-rules(?:/[^/]+)?|/me/favorites(?:/[^/]+)?|"
             + "/me/qq(?:/preferences|/challenges)?|/admin/config(?:/reload)?|/admin/health|/admin/coverage|"
             + "/admin/qq/(?:test|group-challenges|groups(?:/[^/]+)?|bindings(?:/[^/]+)?)");
     }

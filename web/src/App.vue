@@ -1,18 +1,19 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  ApiError, items, message, request, type Fault, type Group, type History, type IconPack,
-  type Machine, type Overview, type Page, type User,
+  ApiError, items, message, request, type AlertRule, type Fault, type Group, type HiddenConfig,
+  type History, type IconPack, type Machine, type Overview, type Page, type User,
 } from './api'
 import {
-  dimensionName, faultId, faultName, lightSurface, lower, machineName, machineState,
-  matchesMachine, resourceIcon, shortTime, stateName, validTheme, type ThemeColors,
+  dimensionName, faultId, faultName, lightSurface, lower, machineModelKey, machineName,
+  machineState, matchesMachine, resourceIcon, shortTime, stateName, validTheme, type ThemeColors,
 } from './display'
 import AssetIcon from './components/AssetIcon.vue'
 import FaultWorkspace from './components/FaultWorkspace.vue'
 import MachineCard from './components/MachineCard.vue'
 import TimeRangeBar, { type TimeRange } from './components/TimeRangeBar.vue'
 import UiIcon, { type IconName } from './components/UiIcon.vue'
+import AlertsPage, { type AlertDraftSeed } from './AlertsPage.vue'
 import AuditPage from './AuditPage.vue'
 import AuthDialog from './AuthDialog.vue'
 import MachineDetail from './MachineDetail.vue'
@@ -21,20 +22,20 @@ import SilencePage, { type Silence } from './SilencePage.vue'
 
 const TrendChart = defineAsyncComponent(() => import('./TrendChart.vue'))
 
-type Tab = 'machines' | 'faults' | 'history' | 'silences' | 'settings' | 'audit'
+type Tab = 'machines' | 'faults' | 'alerts' | 'history' | 'silences' | 'settings' | 'audit'
 type Theme = 'dark' | 'light' | 'custom'
 type Rank = { machineId: string; name?: string; observedMs?: number; runningMs?: number; faultCount?: number }
 type Statistics = { from: number; to: number; days?: { startedAt: number; faultCount?: number }[]; machineRanks?: Rank[] }
 
 const utcDayMs = 86400000
 const titles: Record<Tab, string> = {
-  machines: '机器', faults: '当前故障', history: '历史与统计', silences: '静音规则', settings: '设置', audit: '操作日志',
+  machines: '机器', faults: '当前故障', alerts: '报警规则', history: '历史与统计', silences: '静音规则', settings: '设置', audit: '操作日志',
 }
 const tabIcons: Record<Tab, IconName> = {
-  machines: 'cpu', faults: 'alert', history: 'chart', silences: 'bell-off', audit: 'audit', settings: 'settings',
+  machines: 'cpu', faults: 'alert', alerts: 'bell', history: 'chart', silences: 'bell-off', audit: 'audit', settings: 'settings',
 }
 const tabs = computed<Tab[]>(() => user.value
-  ? ['machines', 'faults', 'history', 'silences', 'audit', 'settings']
+  ? ['machines', 'faults', 'alerts', 'history', 'silences', 'audit', 'settings']
   : ['machines', 'faults', 'history', 'silences', 'settings'])
 const stateOptions = ['running', 'idle', 'faulted', 'blocked', 'unloaded', 'removed', 'unknown']
 const defaultPalette: ThemeColors = { background: '#0d0f12', panel: '#13161b', text: '#eef1f5', accent: '#e5a93c' }
@@ -88,6 +89,11 @@ const user = ref<User | null>(null)
 const loginOpen = ref(false)
 const silences = ref<Silence[]>([])
 const silencePending = ref(false)
+const hiddenConfig = ref<HiddenConfig>({ globalModels: [], personal: [] })
+const showHidden = ref(false)
+const alertRules = ref<AlertRule[]>([])
+const alertRulePending = ref(false)
+const alertDraftSeed = ref<AlertDraftSeed | null>(null)
 const refreshing = ref(false)
 const audit = ref<InstanceType<typeof AuditPage>>()
 const machineSearchInput = ref<HTMLInputElement>()
@@ -155,6 +161,33 @@ let detailEpoch = 0
 let faultEpoch = 0
 
 const groupMap = computed(() => new Map(groups.value.map(g => [String(g.id), g.name])))
+const globalHiddenSet = computed(() => new Set(hiddenConfig.value.globalModels.map(m => m.modelKey)))
+const personalHiddenMachineMap = computed(() => {
+  const map = new Map<string, number>()
+  for (const item of hiddenConfig.value.personal) {
+    if (item.scope === 'MACHINE') map.set(item.targetKey, item.id)
+  }
+  return map
+})
+const personalHiddenModelSet = computed(() => {
+  const set = new Set<string>()
+  for (const item of hiddenConfig.value.personal) {
+    if (item.scope === 'MODEL') set.add(item.targetKey)
+  }
+  return set
+})
+
+function hiddenReason(machine: Machine) {
+  if (lower(machine.availability) === 'removed') return '已移除'
+  const modelKey = machineModelKey(machine)
+  if (modelKey && globalHiddenSet.value.has(modelKey)) return '全局隐藏'
+  if (personalHiddenMachineMap.value.has(machine.machineId) || (modelKey && personalHiddenModelSet.value.has(modelKey))) {
+    return '个人隐藏'
+  }
+  return ''
+}
+
+const hiddenCount = computed(() => machines.value.filter(m => hiddenReason(m) !== '').length)
 const browserDimensions = computed(() => [...new Set(machines.value.map(machine => machine.dimension))].sort((a, b) => a - b))
 const browserTypes = computed(() => [...new Set(machines.value.map(machine => machine.machineClass).filter(Boolean) as string[])].sort())
 const machineMap = computed(() => new Map(machines.value.map(machine => [machine.machineId, machine])))
@@ -204,7 +237,8 @@ const visibleFaults = computed(() => faultList.value.filter(fault => {
 }))
 
 const visibleMachines = computed(() => {
-  const rows = machines.value.filter(machine => matchesMachine(machine, search.value)
+  const rows = machines.value.filter(machine => (showHidden.value || !hiddenReason(machine))
+    && matchesMachine(machine, search.value)
     && (!status.value || machineState(machine) === status.value)
     && (!dimension.value || String(machine.dimension) === dimension.value)
     && (!group.value || String(machine.groupId) === group.value)
@@ -384,8 +418,10 @@ function updateUser(next: User | null) {
   if (changedAccount) {
     favorites.value = new Set()
     favoritesOnly.value = false
+    hiddenConfig.value = { globalModels: hiddenConfig.value.globalModels, personal: [] }
+    alertRules.value = []
     hint.value = ''
-    if (!next && tab.value === 'audit') tab.value = lastMonitorTab
+    if (!next && (tab.value === 'audit' || tab.value === 'alerts')) tab.value = lastMonitorTab
   }
   if (changedAccount || previous?.role !== next?.role) {
     faultEpoch++
@@ -421,8 +457,8 @@ async function refresh() {
   const page = tab.value
   const startingUser = user.value
   const time = buildRange()
-  const monitorPage = page !== 'settings' && page !== 'audit'
-  const needsMachines = page === 'machines' || (monitorPage && !machines.value.length)
+  const monitorPage = page !== 'settings' && page !== 'audit' && page !== 'alerts'
+  const needsMachines = page === 'machines' || ((monitorPage || page === 'alerts' || page === 'settings') && !machines.value.length)
   const monitoring = Promise.allSettled([
     monitorPage ? request<Overview>('/overview') : Promise.resolve(null),
     needsMachines ? listMachines() : Promise.resolve(null),
@@ -431,7 +467,8 @@ async function refresh() {
     page === 'history' ? listFaults(true, false, epoch, time) : Promise.resolve(),
     page === 'history' ? request<Statistics>('/statistics' + rangeQuery(time)) : Promise.resolve(null),
     page === 'silences' ? request<Silence[] | Page<Silence>>('/silences') : Promise.resolve(null),
-  ] as const).then(([summary, list, groupResult, , , stats, rules]) => {
+    request<HiddenConfig>('/hidden'),
+  ] as const).then(([summary, list, groupResult, , , stats, rules, hiddenResult]) => {
     if (epoch !== refreshEpoch) return
     if (summary.status === 'fulfilled') { if (summary.value) overview.value = summary.value }
     else noteFailure(summary.reason)
@@ -443,11 +480,18 @@ async function refresh() {
     else if (page === 'history') noteFailure(stats.reason)
     if (rules.status === 'fulfilled') { if (rules.value) silences.value = items(rules.value) }
     else noteFailure(rules.reason)
+    if (hiddenResult.status === 'fulfilled' && hiddenResult.value) {
+      hiddenConfig.value = {
+        globalModels: Array.isArray(hiddenResult.value.globalModels) ? hiddenResult.value.globalModels : [],
+        personal: Array.isArray(hiddenResult.value.personal) ? hiddenResult.value.personal : [],
+      }
+    }
   })
   const identityCheck = Promise.allSettled([
     startingUser || !sessionChecked ? request<User>('/auth/me') : Promise.resolve(null),
     page === 'machines' && startingUser ? request<string[] | Page<string>>('/me/favorites') : Promise.resolve(null),
-  ] as const).then(([identity, favoriteResult]) => {
+    page === 'alerts' && startingUser ? request<AlertRule[] | Page<AlertRule>>('/alert-rules') : Promise.resolve(null),
+  ] as const).then(([identity, favoriteResult, alertRuleResult]) => {
     if (epoch !== refreshEpoch) return false
     let nextUser = startingUser
     if (identity.status === 'fulfilled') {
@@ -459,16 +503,20 @@ async function refresh() {
     } else if (startingUser) noteFailure(identity.reason)
     if (favoriteResult.status === 'rejected' && unauthorized(favoriteResult.reason)
       && nextUser?.csrfToken === startingUser?.csrfToken) nextUser = null
+    if (alertRuleResult.status === 'rejected' && unauthorized(alertRuleResult.reason)
+      && nextUser?.csrfToken === startingUser?.csrfToken) nextUser = null
     const changedAccount = updateUser(nextUser)
     if (!changedAccount) {
       if (favoriteResult.status === 'fulfilled' && favoriteResult.value) favorites.value = new Set(items(favoriteResult.value))
       if (favoriteResult.status === 'rejected' && !unauthorized(favoriteResult.reason)) noteFailure(favoriteResult.reason)
+      if (alertRuleResult.status === 'fulfilled' && alertRuleResult.value) alertRules.value = items(alertRuleResult.value)
+      if (alertRuleResult.status === 'rejected' && !unauthorized(alertRuleResult.reason)) noteFailure(alertRuleResult.reason)
     }
     return changedAccount
   })
   const [, changedAccount] = await Promise.all([monitoring, identityCheck])
   if (epoch !== refreshEpoch) return
-  if (tab.value !== page || changedAccount && user.value && page === 'machines') {
+  if (tab.value !== page || changedAccount && user.value && (page === 'machines' || page === 'alerts')) {
     void refresh()
     return
   }
@@ -510,10 +558,76 @@ async function loadDetail(time = buildRange()) {
 }
 
 function choose(id: string) {
-  if (selectedId.value !== id) { history.value = null; detailError.value = '' }
+  if (selectedId.value !== id) { detail.value = null; history.value = null; detailError.value = '' }
   selectedId.value = id
   mobileDetail.value = true
   void loadDetail()
+}
+
+/** 从故障或统计列表原子跳转到目标机器，自动解除冲突筛选与隐藏并滚动定位。 */
+function openMachine(machineId: string) {
+  const target = machineMap.value.get(machineId)
+  if (target) {
+    if (hiddenReason(target)) showHidden.value = true
+    if (search.value && !matchesMachine(target, search.value)) search.value = ''
+    if (status.value && machineState(target) !== status.value) status.value = ''
+    if (dimension.value && String(target.dimension) !== dimension.value) dimension.value = ''
+    if (group.value && String(target.groupId) !== group.value) group.value = ''
+    if (machineType.value && target.machineClass !== machineType.value) machineType.value = ''
+    if (energy.value && lower(target.energyKind) !== energy.value) energy.value = ''
+    if (favoritesOnly.value && !favorites.value.has(machineId)) favoritesOnly.value = false
+    if (groupByModel.value) {
+      const label = target.display?.name || target.name || '未知机器'
+      const bucketKey = target.metaId != null ? `gt:${target.metaId}` : `name:${label}`
+      const nextExpanded = new Set(expandedModels.value)
+      nextExpanded.add(bucketKey)
+      expandedModels.value = nextExpanded
+    }
+  }
+  if (selectedId.value !== machineId) {
+    detail.value = null
+    history.value = null
+    detailError.value = ''
+  }
+  selectedId.value = machineId
+  lastMonitorTab = 'machines'
+  tab.value = 'machines'
+  mobileDetail.value = true
+  ++faultEpoch
+  void refresh()
+  void nextTick(() => {
+    document.querySelector(`[data-machine-id="${machineId}"]`)?.scrollIntoView({ block: 'nearest' })
+  })
+}
+
+async function togglePersonalHide(machine: Machine) {
+  const existingId = personalHiddenMachineMap.value.get(machine.machineId)
+  if (existingId != null) {
+    await mutation('/me/hidden/' + existingId, 'DELETE')
+  } else {
+    await mutation('/me/hidden', 'POST', {
+      scope: 'MACHINE',
+      targetKey: machine.machineId,
+      label: `${machineName(machine)} · ${dimensionName(machine.dimension)}`,
+    })
+  }
+}
+
+function createAlertForMachine(machine: Machine) {
+  alertDraftSeed.value = {
+    scope: 'MACHINE',
+    targetKey: machine.machineId,
+    targetLabel: machineName(machine),
+  }
+  go('alerts')
+}
+
+async function changeAlertRule(path: string, method: string, data?: unknown) {
+  if (alertRulePending.value) return
+  alertRulePending.value = true
+  try {
+    await mutation(path, method, data)
+  } finally { alertRulePending.value = false }
 }
 
 async function loadFault(id: string) {
@@ -801,6 +915,17 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="small"
+                :aria-pressed="showHidden"
+                title="显示所有机器（包含全局隐藏、个人隐藏与 24 小时内已移除的机器）"
+                @click="showHidden = !showHidden"
+              >
+                <UiIcon :name="showHidden ? 'eye' : 'eye-off'" :size="13" />
+                显示所有机器<span v-if="hiddenCount" class="count-chip">{{ hiddenCount }}</span>
+              </button>
+
+              <button
+                type="button"
+                class="small"
                 :aria-pressed="groupByModel"
                 title="将同型号机器聚合折叠，避免同类发电机等刷屏"
                 @click="groupByModel = !groupByModel"
@@ -912,6 +1037,7 @@ onBeforeUnmount(() => {
                         :layout="density"
                         :icon-pack="iconPack"
                         :group-name="machine.groupId ? groupMap.get(String(machine.groupId)) : undefined"
+                        :hidden-reason="hiddenReason(machine)"
                         @select="choose"
                         @toggle-favorite="favorite"
                       />
@@ -934,6 +1060,7 @@ onBeforeUnmount(() => {
                   :layout="density"
                   :icon-pack="iconPack"
                   :group-name="bucket.items[0].groupId ? groupMap.get(String(bucket.items[0].groupId)) : undefined"
+                  :hidden-reason="hiddenReason(bucket.items[0])"
                   @select="choose"
                   @toggle-favorite="favorite"
                 />
@@ -951,6 +1078,7 @@ onBeforeUnmount(() => {
                 :layout="density"
                 :icon-pack="iconPack"
                 :group-name="machine.groupId ? groupMap.get(String(machine.groupId)) : undefined"
+                :hidden-reason="hiddenReason(machine)"
                 @select="choose"
                 @toggle-favorite="favorite"
               />
@@ -982,6 +1110,9 @@ onBeforeUnmount(() => {
               :custom-from="customFrom"
               :custom-to="customTo"
               :draft-range="draftRange"
+              :personal-hidden-id="personalHiddenMachineMap.get(selected.machineId) ?? null"
+              :hidden-reason="hiddenReason(selected)"
+              :now="now"
               @login="loginOpen = true"
               @expired="loginAfterExpiry"
               @account="go('settings')"
@@ -990,6 +1121,8 @@ onBeforeUnmount(() => {
               @update:editing-range="editingRange = $event"
               @update:custom-from="customFrom = $event"
               @update:custom-to="customTo = $event"
+              @toggle-hide="togglePersonalHide"
+              @create-alert="createAlertForMachine"
             />
             <div v-else class="empty">
               <UiIcon name="cpu" :size="30" />
@@ -1032,7 +1165,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="rank-item"
                 :disabled="!machineMap.has(row.machineId)"
-                @click="go('machines'); choose(row.machineId)"
+                @click="openMachine(row.machineId)"
               >
                 <span class="rank-item-top">
                   <strong>{{ knownMachineName(row.machineId, row.name) }}</strong>
@@ -1114,13 +1247,24 @@ onBeforeUnmount(() => {
           @load-more="listFaults(tab === 'history', true)"
           @close-mobile="mobileDetail = false"
           @retry-detail="loadFault"
-          @open-machine="id => { go('machines'); choose(id) }"
+          @open-machine="openMachine"
           @ack="id => mutation('/faults/' + id + '/ack', 'POST')"
           @silence="fault => mutation('/silences', 'POST', { machineId: fault.machineId, kind: fault.faultKind ?? fault.kind, until: Date.now() + 1800000 })"
           @start-resize="startSplitResize"
         />
       </section>
 
+      <AlertsPage
+        v-else-if="tab === 'alerts' && user"
+        :rules="alertRules"
+        :machines="machines"
+        :pending="alertRulePending"
+        :seed="alertDraftSeed"
+        @create="data => changeAlertRule('/alert-rules', 'POST', data)"
+        @update="(id, data) => changeAlertRule('/alert-rules/' + id, 'PATCH', data)"
+        @remove="id => changeAlertRule('/alert-rules/' + id, 'DELETE')"
+        @consume-seed="alertDraftSeed = null"
+      />
       <SilencePage
         v-else-if="tab === 'silences'"
         :silences="silences"
@@ -1148,6 +1292,8 @@ onBeforeUnmount(() => {
         :split="split"
         :groups="groups"
         :icon-pack="iconPack"
+        :machines="machines"
+        :hidden="hiddenConfig"
         @theme="applyTheme"
         @split="split = $event"
         @icon-pack="iconPack = $event"

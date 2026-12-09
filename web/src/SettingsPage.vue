@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ApiError, items, message, request, type Group, type IconPack, type Page, type User } from './api'
-import { faultKindOptions, shortTime, validTheme, type ThemeColors } from './display'
+import {
+  ApiError, items, message, request, type Group, type HiddenConfig, type IconPack,
+  type Machine, type Page, type User,
+} from './api'
+import {
+  builtinFaultKindOptions, dimensionName, machineModelKey, machineModelLabel,
+  machineName, qqRouteOptions, shortTime, validTheme, type ThemeColors,
+} from './display'
 import UiIcon from './components/UiIcon.vue'
 
 type Theme = 'dark' | 'light' | 'custom'
@@ -9,7 +15,7 @@ type Session = { id: string; username: string; createdAt: number; expiresAt: num
 type QQBinding = { botEnabled?: boolean; available?: boolean; enabled?: boolean; bound?: boolean; maskedOpenId?: string; nickname?: string; playerId?: string }
 type QQGroup = { id: string; name?: string; alias?: string; enabled?: boolean; maskedOpenId?: string }
 type Challenge = { code: string; expiresAt?: number }
-type AlertConfig = { cooldownSeconds: number; aggregateWindowSeconds: number; sendRecovery: boolean; allowedFaultKinds: string[] }
+type AlertConfig = { route?: string; cooldownSeconds: number; aggregateWindowSeconds: number; sendRecovery: boolean; allowedFaultKinds: string[] }
 type RuntimeConfig = { web?: { enabled?: boolean; port?: number }; webEnabled?: boolean; webPort?: number; qq?: AlertConfig }
 type HealthSummary = {
   status?: string
@@ -21,7 +27,16 @@ type HealthSummary = {
   qq?: { enabled?: boolean; connected?: boolean }
 }
 
-const props = defineProps<{ user: User | null; theme: Theme; palette: ThemeColors; split: number; groups: Group[]; iconPack: IconPack }>()
+const props = defineProps<{
+  user: User | null
+  theme: Theme
+  palette: ThemeColors
+  split: number
+  groups: Group[]
+  iconPack: IconPack
+  machines: Machine[]
+  hidden: HiddenConfig
+}>()
 const emit = defineEmits<{
   theme: [theme: Theme, colors?: ThemeColors]
   split: [value: number]
@@ -61,6 +76,27 @@ const qqGroupName = ref('')
 const port = ref<number | null>(null)
 const webEnabled = ref(true)
 const alerts = ref<AlertConfig | null>(null)
+const globalHideModel = ref('')
+const personalHideScope = ref<'MACHINE' | 'MODEL'>('MACHINE')
+const personalHideTarget = ref('')
+
+const knownModels = computed(() => {
+  const map = new Map<string, { key: string; label: string; count: number }>()
+  for (const m of props.machines) {
+    const key = machineModelKey(m)
+    if (!key) continue
+    const existing = map.get(key)
+    if (existing) existing.count++
+    else map.set(key, { key, label: machineModelLabel(m), count: 1 })
+  }
+  return [...map.values()].sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
+})
+
+const knownMachines = computed(() =>
+  [...props.machines]
+    .sort((a, b) => machineName(a).localeCompare(machineName(b), 'zh-CN'))
+    .map(m => ({ id: m.machineId, label: `${machineName(m)} · ${dimensionName(m.dimension)}` })),
+)
 
 const validAlerts = computed(() => {
   const value = alerts.value
@@ -239,8 +275,34 @@ async function saveGroup() {
 
 async function saveAlerts() {
   if (!alerts.value || !validAlerts.value) return
-  const { cooldownSeconds, aggregateWindowSeconds, sendRecovery, allowedFaultKinds } = alerts.value
-  await act('/admin/config', 'PATCH', { qq: { cooldownSeconds, aggregateWindowSeconds, sendRecovery, allowedFaultKinds } })
+  const { route, cooldownSeconds, aggregateWindowSeconds, sendRecovery, allowedFaultKinds } = alerts.value
+  const payload: Record<string, unknown> = { cooldownSeconds, aggregateWindowSeconds, sendRecovery, allowedFaultKinds }
+  if (route) payload.route = route
+  await act('/admin/config', 'PATCH', { qq: payload })
+}
+
+async function addGlobalHidden() {
+  if (!globalHideModel.value) return
+  const model = knownModels.value.find(m => m.key === globalHideModel.value)
+  await act('/admin/hidden/models', 'POST', { modelKey: globalHideModel.value, displayName: model?.label ?? globalHideModel.value })
+  if (!failure.value) globalHideModel.value = ''
+}
+
+async function removeGlobalHidden(modelKey: string) {
+  await act('/admin/hidden/models?modelKey=' + encodeURIComponent(modelKey), 'DELETE')
+}
+
+async function addPersonalHidden() {
+  if (!personalHideTarget.value) return
+  const label = personalHideScope.value === 'MACHINE'
+    ? knownMachines.value.find(m => m.id === personalHideTarget.value)?.label ?? personalHideTarget.value
+    : knownModels.value.find(m => m.key === personalHideTarget.value)?.label ?? personalHideTarget.value
+  await act('/me/hidden', 'POST', { scope: personalHideScope.value, targetKey: personalHideTarget.value, label })
+  if (!failure.value) personalHideTarget.value = ''
+}
+
+async function removePersonalHidden(id: number) {
+  await act('/me/hidden/' + id, 'DELETE')
 }
 
 watch(() => props.user?.playerId, load, { immediate: true })
@@ -448,7 +510,69 @@ onBeforeUnmount(() => {
         <p v-else class="muted" style="font-size: 12.5px">尚未创建机器分组。</p>
       </article>
 
+      <article v-if="user" class="settings-card panel">
+        <div class="settings-card-head">
+          <div class="settings-card-title">
+            <UiIcon name="eye-off" :size="15" />
+            <h2>个人隐藏的机器</h2>
+          </div>
+          <span class="count-chip">{{ hidden.personal.length }} 项</span>
+        </div>
+        <p class="muted" style="font-size: 12.5px">仅对你自己生效；默认不显示在机器列表，可在列表工具栏点击「显示所有机器」随时查看。</p>
+        <form class="form-stack" @submit.prevent="addPersonalHidden">
+          <div class="segmented" role="group" aria-label="个人隐藏粒度">
+            <button type="button" :aria-pressed="personalHideScope === 'MACHINE'" @click="personalHideScope = 'MACHINE'; personalHideTarget = ''">按单台机器</button>
+            <button type="button" :aria-pressed="personalHideScope === 'MODEL'" @click="personalHideScope = 'MODEL'; personalHideTarget = ''">按机器类型</button>
+          </div>
+          <div class="action-row">
+            <select v-if="personalHideScope === 'MACHINE'" v-model="personalHideTarget" aria-label="选择要隐藏的机器" style="flex: 1">
+              <option value="" disabled>选择一台机器…</option>
+              <option v-for="item in knownMachines" :key="item.id" :value="item.id">{{ item.label }}</option>
+            </select>
+            <select v-else v-model="personalHideTarget" aria-label="选择要隐藏的机器类型" style="flex: 1">
+              <option value="" disabled>选择一种机器类型…</option>
+              <option v-for="item in knownModels" :key="item.key" :value="item.key">{{ item.label }}（{{ item.count }} 台）</option>
+            </select>
+            <button class="primary small" type="submit" :disabled="!personalHideTarget">添加隐藏</button>
+          </div>
+        </form>
+        <ul v-if="hidden.personal.length" class="settings-list">
+          <li v-for="item in hidden.personal" :key="item.id">
+            <span>
+              <span class="tag-chip" style="margin-right: 6px">{{ item.scope === 'MODEL' ? '类型' : '单机' }}</span>
+              {{ item.label ?? item.targetKey }}
+            </span>
+            <button type="button" class="small danger-quiet" @click="removePersonalHidden(item.id)">取消隐藏</button>
+          </li>
+        </ul>
+        <p v-else class="muted" style="font-size: 12.5px">暂无个人隐藏项。</p>
+      </article>
+
       <template v-if="user?.role === 'admin'">
+        <article class="settings-card panel">
+          <div class="settings-card-head">
+            <div class="settings-card-title">
+              <UiIcon name="eye-off" :size="15" />
+              <h2>全局隐藏机器类型</h2>
+            </div>
+            <span class="count-chip">{{ hidden.globalModels.length }} 种</span>
+          </div>
+          <p class="muted" style="font-size: 12.5px">对全服所有玩家默认隐藏所选机器类型（如线缆、箱子或发电机），玩家仍可通过「显示所有机器」查看。</p>
+          <form class="action-row" @submit.prevent="addGlobalHidden">
+            <select v-model="globalHideModel" aria-label="全局隐藏机器类型" style="flex: 1">
+              <option value="" disabled>选择要全局隐藏的机器类型…</option>
+              <option v-for="item in knownModels" :key="item.key" :value="item.key">{{ item.label }}（{{ item.count }} 台）</option>
+            </select>
+            <button class="primary small" type="submit" :disabled="!globalHideModel">全局隐藏</button>
+          </form>
+          <ul v-if="hidden.globalModels.length" class="settings-list">
+            <li v-for="item in hidden.globalModels" :key="item.modelKey">
+              <span>{{ item.displayName ?? item.modelKey }} <small class="subtle mono">{{ item.modelKey }}</small></span>
+              <button type="button" class="small danger-quiet" @click="removeGlobalHidden(item.modelKey)">取消全局隐藏</button>
+            </li>
+          </ul>
+          <p v-else class="muted" style="font-size: 12.5px">暂无全局隐藏的机器类型。</p>
+        </article>
         <article class="settings-card panel">
           <div class="settings-card-head">
             <div class="settings-card-title">
@@ -545,6 +669,11 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <form class="form-stack" @submit.prevent="saveAlerts">
+            <label v-if="alerts.route">推送路由策略
+              <select v-model="alerts.route">
+                <option v-for="opt in qqRouteOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+              </select>
+            </label>
             <label>同机器同故障的冷却时间（秒）
               <input v-model.number="alerts.cooldownSeconds" type="number" required min="1" max="86400" step="1">
             </label>
@@ -554,7 +683,7 @@ onBeforeUnmount(() => {
             <label class="switch-line"><input v-model="alerts.sendRecovery" type="checkbox"><span>发送故障恢复通知</span></label>
             <fieldset class="fault-kind-options">
               <legend>推送的故障类型</legend>
-              <label v-for="[value, name] in faultKindOptions" :key="value" class="checkbox-line">
+              <label v-for="[value, name] in builtinFaultKindOptions" :key="value" class="checkbox-line">
                 <input v-model="alerts.allowedFaultKinds" type="checkbox" :value="value">{{ name }}
               </label>
             </fieldset>

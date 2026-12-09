@@ -21,6 +21,11 @@ public final class FaultObservation {
         OVERHEAT,
         COMPUTATION_LOSS,
         CONSUMABLE_MISSING,
+        STOPPED_RUNNING,
+        CHUNK_UNLOADED,
+        PROLONGED_IDLE,
+        LOW_ENERGY_DRAW,
+        MACHINE_REMOVED,
         OTHER
     }
 

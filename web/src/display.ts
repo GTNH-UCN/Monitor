@@ -6,13 +6,40 @@ const stateLabels: Record<string, string> = {
   idle: '待机', blocked: '已阻塞', faulted: '故障', not_applicable: '不适用', unknown: '未知',
 }
 
-const faultLabels: Record<string, string> = {
+const builtinFaultLabels: Record<string, string> = {
   electric_power_loss: '电力不足', steam_supply_loss: '蒸汽不足',
   structure_incomplete: '结构不完整', maintenance_failure: '维护故障', output_failure: '输出异常',
   overheat: '过热', computation_loss: '算力不足', consumable_missing: '缺少耗材', other: '其他故障',
 }
 
-export const faultKindOptions = Object.entries(faultLabels).map(([kind, label]) => [kind.toUpperCase(), label] as const)
+const customFaultLabels: Record<string, string> = {
+  stopped_running: '停止运行', chunk_unloaded: '区块卸载',
+  prolonged_idle: '长时间待机', low_energy_draw: '耗能过低', machine_removed: '机器已移除',
+}
+
+const faultLabels: Record<string, string> = { ...builtinFaultLabels, ...customFaultLabels }
+
+export const builtinFaultKindOptions = Object.entries(builtinFaultLabels)
+  .map(([kind, label]) => [kind.toUpperCase(), label] as const)
+
+export const faultKindOptions = Object.entries(faultLabels)
+  .map(([kind, label]) => [kind.toUpperCase(), label] as const)
+
+export const alertRuleTypeOptions = [
+  { value: 'STOPPED_RUNNING', label: '停止运行报警', desc: '机器原本正在运行，变为非运行状态并持续超过设定秒数时报警（适合油泵、采矿机等 24 小时设备）' },
+  { value: 'CHUNK_UNLOADED', label: '区块卸载报警', desc: '已加载的机器掉出加载区块并持续超过设定秒数时报警（适合监测常加载锚失效）' },
+  { value: 'PROLONGED_IDLE', label: '长时间待机报警', desc: '机器持续处于待机或阻塞状态超过设定秒数时报警（适合监测产线断料或卡料）' },
+  { value: 'LOW_ENERGY_DRAW', label: '耗能过低报警', desc: '机器运行中但耗能低于设定阈值并持续超过设定秒数时报警（适合监测多方块掉并行）' },
+  { value: 'MACHINE_REMOVED', label: '机器移除报警', desc: '监控中的机器被拆除时立即报警' },
+] as const
+
+export const qqRouteOptions = [
+  { value: 'online_private_fallback_group', label: '在线私聊优先，无人收到时回退群聊（推荐）' },
+  { value: 'group_only', label: '仅推送 QQ 群' },
+  { value: 'private_only', label: '仅推送在线玩家私聊' },
+  { value: 'private_and_group', label: '在线私聊并同步推送 QQ 群' },
+  { value: 'disabled', label: '停用推送' },
+] as const
 
 const deliveryLabels: Record<string, string> = {
   sent: '已送达', pending: '排队中', sending: '发送中', retry: '等待重试', collecting: '正在合并',
@@ -20,14 +47,32 @@ const deliveryLabels: Record<string, string> = {
   muted: '已静音', cancelled: '已取消', no_targets: '没有接收目标', expired: '已过期',
 }
 
+const deliveryCodeLabels: Record<string, string> = {
+  fallback_not_needed: '已由在线私聊接管',
+  no_target_available: '无可用推送目标',
+  cooldown: '命中冷却窗口',
+  muted: '已被静音规则屏蔽',
+  qq_disabled: 'QQ 推送已停用',
+  queue_expired: '排队超时过期',
+  target_unavailable: '目标离线或拒收',
+}
+
 export const lower = (value?: string | null) => value?.toLowerCase() ?? ''
 export const machineName = (machine: Machine) => machine.alias || machine.display?.name || machine.name || '未知机器'
+export const machineModelLabel = (machine: Machine) => machine.display?.name || machine.name || '未知机器'
+export function machineModelKey(machine: Machine) {
+  if (machine.modelKey) return machine.modelKey
+  if (machine.metaId != null) return 'meta:' + machine.metaId
+  if (machine.machineClass) return 'class:' + machine.machineClass
+  return ''
+}
 export const faultName = (fault?: Fault) => fault
   ? faultLabels[lower(fault.faultKind ?? fault.kind)] ?? fault.faultKind ?? fault.kind ?? '未知原因'
   : '未知原因'
 export const faultId = (fault: Fault) => String(fault.incidentId ?? fault.id ?? '')
 export const stateName = (value?: string | null) => stateLabels[lower(value)] ?? value ?? '未知'
 export const deliveryName = (value: string) => deliveryLabels[lower(value)] ?? value
+export const deliveryReason = (code?: string | null) => code ? deliveryCodeLabels[lower(code)] ?? code : ''
 export function machineState(machine: Machine) {
   const available = lower(machine.availability)
   return available === 'loaded' || available === '' ? lower(machine.activity) || 'unknown' : available

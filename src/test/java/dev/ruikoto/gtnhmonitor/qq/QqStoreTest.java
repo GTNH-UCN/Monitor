@@ -75,7 +75,7 @@ class QqStoreTest {
     }
 
     @Test
-    void allPrivateRejectionsActivateGroupButAnUnknownResultDoesNot() throws Exception {
+    void privateRejectionsAndUnknownResultsFallbackToGroupAndPrivateAndGroupSendsBoth() throws Exception {
         try (Connection c = database()) {
             QqConfig config = config(QqConfig.Route.ONLINE_PRIVATE_FALLBACK_GROUP);
             bind(c, config.appId, PLAYER, "person_abcdef");
@@ -91,13 +91,32 @@ class QqStoreTest {
             assertEquals(Target.Kind.GROUP, group.target.kind);
             QqStore.finish(c, config.appId, group, state(SendResult.State.SENT), START + 10003);
 
+            // 私聊返回 DELIVERY_UNKNOWN 时同样回退发群，避免漏报。
             record(c, config, 2, UUID.randomUUID(), START + 11000, STARTED);
             QqStore.Work unknown = claim(c, config, online, START + 21000);
             assertEquals(Target.Kind.PRIVATE, unknown.target.kind);
             QqStore.finish(c, config.appId, unknown, state(SendResult.State.DELIVERY_UNKNOWN), START + 21001);
-            assertNull(claim(c, config, online, START + 21002));
+            QqStore.Work fallbackGroup = claim(c, config, online, START + 21002);
+            assertNotNull(fallbackGroup);
+            assertEquals(Target.Kind.GROUP, fallbackGroup.target.kind);
+            QqStore.finish(c, config.appId, fallbackGroup, state(SendResult.State.SENT), START + 21003);
             assertTrue(QqStore.deliveries(c, 2).stream().anyMatch(d -> "DELIVERY_UNKNOWN".equals(d.status)));
-            assertTrue(QqStore.deliveries(c, 2).stream().anyMatch(d -> "fallback_not_needed".equals(d.platformCode)));
+            assertTrue(QqStore.deliveries(c, 2).stream().anyMatch(d -> "SENT".equals(d.status)));
+
+            // 自定义规则绕过默认 allowedFaultKinds，且 PRIVATE_AND_GROUP 同时发送私聊和群聊。
+            QqConfig both = config(QqConfig.Route.PRIVATE_AND_GROUP);
+            QqStore.inTransaction(c, tx -> {
+                QqStore.recordFault(tx, both, new QqFault(3, UUID.randomUUID(), "油泵", 0, 1, 64, 1,
+                    FaultObservation.Kind.STOPPED_RUNNING, STARTED, START + 30000, true), START + 30000);
+                return null;
+            });
+            QqStore.Work first = claim(c, both, online, START + 40000);
+            assertNotNull(first);
+            QqStore.finish(c, both.appId, first, state(SendResult.State.SENT), START + 40001);
+            QqStore.Work second = claim(c, both, online, START + 40002);
+            assertNotNull(second);
+            assertTrue(first.target.kind != second.target.kind);
+            assertTrue(second.content.contains("停止运行"));
         }
     }
 

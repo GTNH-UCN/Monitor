@@ -84,6 +84,10 @@ final class MonitorRuntime implements AutoCloseable {
     private volatile List<Map<String, Object>> coverage = Collections.emptyList();
     private volatile Map<Integer, String> machineLocalNameKeys = Collections.emptyMap();
     private volatile Map<UUID, MonitorHistory.Labels> labels = Collections.emptyMap();
+    private volatile List<MonitorHistory.GlobalHiddenModel> globalHiddenModels = Collections.emptyList();
+    private volatile List<MonitorHistory.AlertRule> alertRules = Collections.emptyList();
+    private final CustomAlertEvaluator alertEvaluator = new CustomAlertEvaluator();
+    private long nextAlertEvalAt;
     private MonitorHttpServer web;
     private FaultWrite retryFault;
     private long maintenanceAt;
@@ -240,6 +244,8 @@ final class MonitorRuntime implements AutoCloseable {
     MachineTeleport teleports() { return teleports; }
     void setTeleports(MachineTeleport teleports) { this.teleports = teleports; }
     Map<UUID, MonitorHistory.Labels> labels() { return labels; }
+    List<MonitorHistory.GlobalHiddenModel> globalHiddenModels() { return globalHiddenModels; }
+    List<MonitorHistory.AlertRule> alertRules() { return alertRules; }
     List<Map<String, Object>> coverage() { return coverage; }
     String status() { return status; }
     String storageError() { return storageError; }
@@ -506,7 +512,9 @@ final class MonitorRuntime implements AutoCloseable {
             opened.execute(connection -> {
                 QqStore.initialize(connection);
                 labels = MonitorHistory.labels(connection);
-                for (MachineSnapshot snapshot : MonitorHistory.lastMachines(connection, worldId)) {
+                globalHiddenModels = MonitorHistory.globalHiddenModels(connection);
+                alertRules = MonitorHistory.alertRules(connection);
+                for (MachineSnapshot snapshot : MonitorHistory.lastMachines(connection, worldId, now - TimeUnit.HOURS.toMillis(24))) {
                     synchronized (liveLock) {
                         if (live.size() >= MAX_LIVE) break;
                         if (live.putIfAbsent(snapshot.machineId, snapshot) == null) inactiveMachines.add(snapshot.machineId);
@@ -545,6 +553,49 @@ final class MonitorRuntime implements AutoCloseable {
         generation.incrementAndGet();
     }
 
+    void refreshGlobalHidden() throws Exception {
+        globalHiddenModels = requireDatabase().execute(MonitorHistory::globalHiddenModels);
+        generation.incrementAndGet();
+    }
+
+    void refreshAlertRules() throws Exception {
+        alertRules = requireDatabase().execute(MonitorHistory::alertRules);
+        nextAlertEvalAt = 0;
+    }
+
+    private void evictPurgedMachines(List<UUID> purged) {
+        if (purged == null || purged.isEmpty()) return;
+        synchronized (liveLock) {
+            for (UUID id : purged) {
+                live.remove(id);
+                inactiveMachines.remove(id);
+                dirty.remove(id);
+                alertEvaluator.forgetMachine(id);
+            }
+            generation.incrementAndGet();
+        }
+        try {
+            labels = requireDatabase().execute(MonitorHistory::labels);
+        } catch (Exception ex) {
+            LOG.warn("清理已移除机器后刷新标签缓存失败", ex);
+        }
+    }
+
+    String resolveMachineName(MachineSnapshot machine) {
+        MonitorHistory.Labels label = labels.get(machine.machineId);
+        if (label != null && label.alias != null) return label.alias;
+        DisplayAssets catalog = assets;
+        if (catalog != null) {
+            try {
+                String localized = catalog.machine(machine.metaId, machineLocalNameKey(machine.metaId)).name;
+                if (localized != null && !localized.isEmpty()) return localized;
+            } catch (IOException ex) {
+                LOG.warn("查询机器中文名失败，回退至服务端名称", ex);
+            }
+        }
+        return machine.name;
+    }
+
     private void enqueueTick() {
         if (!tickQueued.compareAndSet(false, true)) return;
         try {
@@ -578,6 +629,10 @@ final class MonitorRuntime implements AutoCloseable {
             if (current == null) return;
             reconcileQq(config, now);
             flush(current, config, now);
+            if (now >= nextAlertEvalAt) {
+                nextAlertEvalAt = now + 1000L;
+                evaluateCustomAlerts(current, now);
+            }
             storageError = null;
             if (now >= maintenanceAt) {
                 maintenanceAt = now + TimeUnit.MINUTES.toMillis(10);
@@ -587,6 +642,7 @@ final class MonitorRuntime implements AutoCloseable {
                 }));
                 storageUsage = current.maintenance(now, config.historyDays, config.dailyDays,
                     config.databaseMiB * 1024L * 1024L);
+                evictPurgedMachines(storageUsage.purgedMachines);
                 updateBackupUsage(current, config.databasePath.resolveSibling("backups"));
             }
             if (now >= backupAt) performBackup(current, config, now);
@@ -671,13 +727,32 @@ final class MonitorRuntime implements AutoCloseable {
                     return;
                 }
                 if (event.baseline || machine == null) return;
-                MonitorHistory.Labels label = labels.get(machine.machineId);
                 qq.recordFault(connection, new QqFault(incident, event.machineId,
-                    label == null || label.alias == null ? machine.name : label.alias, machine.dimension,
+                    resolveMachineName(machine), machine.dimension,
                     machine.x, machine.y, machine.z, event.kind, event.change, event.observedAt));
             });
             retryFault = null;
         }
+    }
+
+    private void evaluateCustomAlerts(MonitorDatabase db, long now) throws Exception {
+        List<MonitorHistory.AlertRule> rules = alertRules;
+        if (rules.isEmpty() && live.isEmpty()) return;
+        alertEvaluator.evaluate(rules, live, now, (machine, rule, observation) -> {
+            synchronized (faultStateLock) {
+                foldFault(openFaults, observation);
+            }
+            db.recordCustomAlert(observation, (connection, incident, event) -> {
+                if (event.change == FaultObservation.Change.REMOVED) {
+                    qq.removeFault(connection, incident);
+                    return;
+                }
+                if (!rule.notifyQq) return;
+                qq.recordFault(connection, new QqFault(incident, event.machineId,
+                    resolveMachineName(machine), machine.dimension,
+                    machine.x, machine.y, machine.z, event.kind, event.change, event.observedAt, true));
+            });
+        });
     }
 
     private void reportStorage(Throwable error) {

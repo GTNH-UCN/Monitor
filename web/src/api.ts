@@ -64,6 +64,7 @@ export interface Machine extends DisplayIcon {
   y: number
   z: number
   metaId?: number
+  modelKey?: string
   name: string
   machineClass?: string
   alias?: string
@@ -79,6 +80,7 @@ export interface Machine extends DisplayIcon {
   progress?: number
   maxProgress?: number
   observedAt: number
+  removedAt?: number | null
   recipe?: Recipe | null
   pendingOutputs?: Resource[]
   recipeSummary?: string
@@ -128,6 +130,41 @@ export interface Delivery {
 }
 
 export interface Group { id: string | number; name: string }
+
+export interface GlobalHiddenModel {
+  modelKey: string
+  displayName?: string | null
+  createdAt?: number
+}
+
+export interface UserHiddenMachine {
+  id: number
+  scope: 'MACHINE' | 'MODEL'
+  targetKey: string
+  label?: string | null
+  createdAt?: number
+}
+
+export interface HiddenConfig {
+  globalModels: GlobalHiddenModel[]
+  personal: UserHiddenMachine[]
+}
+
+export type AlertRuleType = 'STOPPED_RUNNING' | 'CHUNK_UNLOADED' | 'PROLONGED_IDLE' | 'LOW_ENERGY_DRAW' | 'MACHINE_REMOVED'
+
+export interface AlertRule {
+  id: number
+  name: string
+  scope: 'MACHINE' | 'MODEL'
+  targetKey: string
+  targetLabel?: string | null
+  ruleType: AlertRuleType
+  graceSeconds: number
+  threshold?: number | null
+  enabled: boolean
+  notifyQq: boolean
+  updatedAt?: number
+}
 export interface ChartPoint {
   observedAt?: number
   startedAt?: number

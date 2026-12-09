@@ -5,7 +5,7 @@ import {
   type Machine, type TeleportDestination, type User,
 } from './api'
 import {
-  coordinates, dimensionName, lower, machineName, machineState, progressPercent,
+  coordinates, dimensionName, duration, lower, machineName, machineState, progressPercent,
   quantity, resourceIcon, shortTime, stateName, teleportCommand,
 } from './display'
 import AssetIcon from './components/AssetIcon.vue'
@@ -27,6 +27,9 @@ const props = defineProps<{
   customFrom: string
   customTo: string
   draftRange: TimeRange | null
+  personalHiddenId?: number | null
+  hiddenReason?: string
+  now: number
 }>()
 
 const emit = defineEmits<{
@@ -38,6 +41,8 @@ const emit = defineEmits<{
   'update:editingRange': [value: boolean]
   'update:customFrom': [value: string]
   'update:customTo': [value: string]
+  toggleHide: [machine: Machine]
+  createAlert: [machine: Machine]
 }>()
 
 const editingLabels = ref(false)
@@ -58,6 +63,12 @@ onBeforeUnmount(() => { active = false })
 const state = computed(() => machineState(props.machine))
 const localizedName = computed(() => props.machine.display?.name || props.machine.name)
 const icon = computed(() => resourceIcon(props.machine, props.iconPack))
+const removedRemaining = computed(() => {
+  if (lower(props.machine.availability) !== 'removed') return ''
+  const removedAt = props.machine.removedAt ?? props.machine.observedAt
+  const remaining = removedAt + 86_400_000 - props.now
+  return remaining > 0 ? duration(remaining) : '即将清理'
+})
 const groupLabel = computed(() => {
   if (!props.machine.groupId) return ''
   return props.groups.find(g => String(g.id) === String(props.machine.groupId))?.name ?? ''
@@ -200,7 +211,31 @@ async function teleport() {
           <UiIcon name="teleport" :size="13" />
           {{ teleporting ? '正在传送…' : '传送过去' }}
         </button>
+        <button
+          v-if="user && lower(machine.availability) !== 'removed'"
+          type="button"
+          class="small quiet"
+          @click="$emit('toggleHide', machine)"
+        >
+          <UiIcon :name="personalHiddenId != null ? 'eye' : 'eye-off'" :size="13" />
+          {{ personalHiddenId != null ? '取消个人隐藏' : '隐藏此机器' }}
+        </button>
+        <button
+          v-if="user"
+          type="button"
+          class="small quiet"
+          @click="$emit('createAlert', machine)"
+        >
+          <UiIcon name="bell" :size="13" />
+          配置报警
+        </button>
       </div>
+      <p v-if="removedRemaining" class="inline-warning" style="font-size: 12px">
+        该机器已移除并自动隐藏，预计 {{ removedRemaining }} 后永久清理。
+      </p>
+      <p v-else-if="hiddenReason" class="muted" style="font-size: 12px">
+        当前处于「{{ hiddenReason }}」状态，默认列表中不展示。
+      </p>
       <p v-if="positionStatus" class="good-text" style="font-size: 12px" role="status">{{ positionStatus }}</p>
       <p v-if="positionError" class="inline-warning" style="font-size: 12px" role="alert">{{ positionError }}</p>
       <input

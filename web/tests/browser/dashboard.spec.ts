@@ -62,6 +62,8 @@ async function mockMonitor(page: Page, initiallySignedIn = true, role: 'viewer' 
       }
       case '/groups': return json(route, [])
       case '/silences': return json(route, [])
+      case '/hidden': return json(route, { globalModels: [], personal: [] })
+      case '/alert-rules': return json(route, [])
       case '/me/qq': return json(route, {})
       case '/me/favorites':
         if (mixedRevocation || !signedIn) return json(route, { message: '请登录' }, 401)
@@ -637,7 +639,86 @@ test('大尺寸机器图标自动裁去透明边距，并支持按型号聚合�
   await page.getByRole('button', { name: '按型号聚合' }).click()
   const groupHeader = page.getByRole('button', { name: /基础半流质发电机.*4 台/ })
   await expect(groupHeader).toBeVisible()
-  await expect(page.getByRole('button', { name: /基础半流质发电机.*-920/ })).toBeHidden()
+  await expect(page.getByRole('button', { name: /基础半流质发电机.*运行中/ })).toHaveCount(0)
   await groupHeader.click()
-  await expect(page.getByRole('button', { name: /基础半流质发电机.*-920/ })).toBeVisible()
+  await expect(page.getByRole('button', { name: /基础半流质发电机.*运行中/ })).toHaveCount(4)
+})
+
+test('列表仅显示维度不显示坐标，隐藏与已移除机器默认隐藏，点击显示所有可查看', async ({ page }) => {
+  await mockMonitor(page)
+  const visible = { ...machine, machineId: '11111111-1111-4111-8111-000000000001', metaId: 1001, name: '可见切割机', x: -111, y: 64, z: -222 }
+  const hiddenModel = { ...machine, machineId: '11111111-1111-4111-8111-000000000002', metaId: 1002, name: '全局隐藏箱子', x: -333, y: 64, z: -444 }
+  const removed = { ...machine, machineId: '11111111-1111-4111-8111-000000000003', metaId: 1003, name: '已拆高炉', availability: 'REMOVED', removedAt: Date.now() - 3600000 }
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: [visible, hiddenModel, removed] } }))
+  await page.route('**/api/v1/hidden', route => route.fulfill({
+    json: { globalModels: [{ modelKey: 'meta:1002', displayName: '全局隐藏箱子' }], personal: [] },
+  }))
+
+  await page.goto('/')
+  const listRegion = page.getByRole('region', { name: '机器列表' })
+  await expect(listRegion.getByRole('button', { name: /可见切割机.*运行中/ })).toBeVisible()
+  await expect(listRegion.getByText('-111, 64, -222')).toBeHidden()
+  await expect(listRegion.getByText('主世界')).toBeVisible()
+  await expect(listRegion.getByRole('button', { name: /全局隐藏箱子.*运行中/ })).toBeHidden()
+  await expect(listRegion.getByRole('button', { name: /已拆高炉.*已移除/ })).toBeHidden()
+
+  await page.getByRole('button', { name: /显示所有机器/ }).click()
+  await expect(listRegion.getByRole('button', { name: /全局隐藏箱子.*运行中/ })).toBeVisible()
+  await expect(listRegion.getByRole('button', { name: /已拆高炉.*已移除/ })).toBeVisible()
+
+  // 详情页依然完整保留精确坐标
+  await listRegion.getByRole('button', { name: /可见切割机.*运行中/ }).click()
+  await expect(page.getByRole('region', { name: '机器详情' }).getByText('-111, 64, -222')).toBeVisible()
+})
+
+test('普通用户可管理自定义报警规则，且从当前和历史故障跳转机器始终精确命中', async ({ page }) => {
+  await mockMonitor(page, true, 'viewer')
+  const machineA = { ...machine, machineId: 'aaaaaaaa-aaaa-4aaa-8aaa-000000000001', metaId: 201, name: '一号电弧炉', x: 10, y: 64, z: 10 }
+  const machineB = { ...machine, machineId: 'bbbbbbbb-bbbb-4bbb-8bbb-000000000002', metaId: 202, name: '大型蒸汽研磨机', x: 99, y: 64, z: 99 }
+  const faultB = { ...fault, id: 88, machineId: machineB.machineId, machineName: '大型蒸汽研磨机' }
+  let rules: Array<Record<string, unknown>> = []
+
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: [machineA, machineB] } }))
+  await page.route('**/api/v1/machines/' + machineA.machineId, route => route.fulfill({ json: machineA }))
+  await page.route('**/api/v1/machines/' + machineB.machineId, route => route.fulfill({ json: machineB }))
+  await page.route('**/api/v1/machines/*/history*', route => route.fulfill({ json: { buckets: [] } }))
+  await page.route('**/api/v1/faults?*', route => route.fulfill({ json: { items: [faultB] } }))
+  await page.route('**/api/v1/faults/88', route => route.fulfill({ json: faultB }))
+  await page.route('**/api/v1/alert-rules', route => {
+    if (route.request().method() === 'POST') {
+      const created = { id: 1, ...route.request().postDataJSON() }
+      rules = [created]
+      return route.fulfill({ json: created, status: 201 })
+    }
+    return route.fulfill({ json: rules })
+  })
+  await page.route('**/api/v1/alert-rules/1', route => {
+    if (route.request().method() === 'DELETE') {
+      rules = []
+      return route.fulfill({ status: 204 })
+    }
+    rules = [{ id: 1, ...route.request().postDataJSON() }]
+    return route.fulfill({ json: rules[0] })
+  })
+
+  await page.goto('/')
+  // 先选中机器 A，再搜索过滤掉机器 B
+  await page.getByRole('button', { name: /一号电弧炉.*运行中/ }).click()
+  await page.getByRole('searchbox', { name: '搜索机器' }).fill('电弧炉')
+
+  // 切换到「历史与统计」点击机器 B 的故障并点击「查看机器」
+  await page.getByRole('navigation').getByRole('button', { name: '历史与统计' }).click()
+  await page.getByRole('button', { name: /蒸汽不足.*大型蒸汽研磨机/ }).click()
+  await page.getByRole('button', { name: '查看机器' }).click()
+  const detail = page.getByRole('region', { name: '机器详情' })
+  await expect(detail.getByRole('heading', { name: '大型蒸汽研磨机' })).toBeVisible()
+  await expect(detail.getByText('99, 64, 99')).toBeVisible()
+
+  // 普通用户可在「报警规则」创建、停用并删除规则
+  await page.getByRole('navigation').getByRole('button', { name: '报警规则' }).click()
+  await page.getByLabel('目标机器').selectOption(machineB.machineId)
+  await page.getByRole('button', { name: '添加报警规则' }).click()
+  await expect(page.getByText('大型蒸汽研磨机 停止运行报警')).toBeVisible()
+  await page.getByRole('button', { name: '删除', exact: true }).click()
+  await expect(page.getByText('大型蒸汽研磨机 停止运行报警')).toBeHidden()
 })
