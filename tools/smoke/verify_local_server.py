@@ -37,10 +37,12 @@ RECIPE_COORDINATES = (1, 64, 0)
 STEAM_COORDINATES = (2, 64, 0)
 STEAM_OWNERLESS_COORDINATES = (3, 64, 0)
 STEAM_BASELINE_COORDINATES = (4, 64, 0)
+STEAM_SINGLE_COORDINATES = (5, 64, 0)
 MACERATOR_LV = 301
 END_STONE = 121
 GT_NBT_VERSION = 509054277
 STEAM_MACERATOR = 31041
+BRONZE_MACERATOR = 106
 FIXTURE_JAR = "gtmon-smoke-fixtures.jar"
 MULTIBLOCK_COORDINATES = (8, 64, 0)
 INDUSTRIAL_MACERATOR = 15539
@@ -310,17 +312,17 @@ def verify_guest_fault(port: int, machine_id: str, incident_id: int, state: str,
               f"{detail.get('machineName')}，预期 {machine_name}")
 
 
-def verify_shared_acknowledgement(port: int, viewer: dict[str, str], incident_id: int) -> None:
+def verify_acknowledgement_requires_binding(port: int, viewer: dict[str, str], incident_id: int) -> None:
     origin = {"Origin": f"http://{HOST}:{port}"}
     path = f"/api/v1/faults/{incident_id}/ack"
     status, _, _ = response(port, "POST", path, origin)
     check(status == 401, "没有网站会话也能确认故障")
     profile = viewer_profile(port, viewer)
     status, _, body = response(port, "POST", path, {**origin, **viewer, "X-CSRF-Token": profile["csrfToken"]})
-    check(status == 200 and json.loads(body).get("changed"), f"普通网站账号无法确认真实故障，HTTP {status}")
-    status, _, body = response(port, "GET", "/api/v1/audit?scope=shared", viewer)
-    check(status == 200 and any(row.get("action") == "acknowledge_fault" and row.get("actorName") == WEB_USERNAME
-                               for row in json.loads(body)["items"]), "真实故障确认未出现在共享操作日志")
+    check(status == 403 and json.loads(body).get("code") == "account_binding_required",
+          f"未完成绑定的网站账号能够确认真实故障，HTTP {status}")
+    status, _, body = response(port, "GET", f"/api/v1/faults/{incident_id}")
+    check(status == 200 and json.loads(body).get("acknowledgedAt") is None, "被拒绝的确认请求改变了故障状态")
 
 
 def verify_display_pack(port: int, machine_id: str) -> str:
@@ -459,6 +461,17 @@ def verify_steam(server: LocalServer, database: Path) -> None:
     verify_steam_incident(server, database, STEAM_BASELINE_COORDINATES, baseline=True)
     print("真实 GT 缺汽、原生通知异常和已有停机 NBT 均正确记录蒸汽不足", flush=True)
 
+    position = " ".join(map(str, STEAM_SINGLE_COORDINATES))
+    server.command(
+        f"setblock {position} gregtech:gt.blockmachines 0 replace "
+        f"{{mID:{BRONZE_MACERATOR}s,mProgresstime:6,mMaxProgresstime:200,mEUt:8,"
+        "mWorks:0b,mActive:1b,mStoredSteam:1800L}"
+    )
+    server.wait_for("青铜研磨机按每内部蒸汽单位 2 mB 记录运行功率", lambda: sql_rows(database,
+        "SELECT 1 FROM machines WHERE dimension=0 AND x=? AND y=? AND z=? AND meta_id=?"
+        " AND activity='RUNNING' AND energy_kind='STEAM' AND energy_per_tick=16",
+        (*STEAM_SINGLE_COORDINATES, BRONZE_MACERATOR)), seconds=25)
+
 
 def verify_steam_incident(server: LocalServer, database: Path, coordinates: tuple[int, int, int], *,
                           baseline: bool) -> None:
@@ -578,7 +591,7 @@ def verify_teleport(server: LocalServer, database: Path, game_port: int, web_por
               f"传送应拒绝 {error}，实际 HTTP {status} {body.decode('utf-8', 'replace')}")
 
     reject(401, "login_required", origin)
-    reject(403, "minecraft_not_linked", authenticated)
+    reject(403, "account_binding_required", authenticated)
     with joined_without_monitor(game_port, TELEPORT_USERNAME) as player:
         server.wait_for("隔离玩家通过 FML 进入游戏及开启真实指令校验",
                         lambda: "enabled online command check after isolated player login" in server.tail(), seconds=30)
@@ -602,13 +615,9 @@ def verify_teleport(server: LocalServer, database: Path, game_port: int, web_por
         check(bound.get("playerId") == str(player_id), "网站账号没有绑定到真实 FML 测试玩家 UUID")
         authenticated["X-CSRF-Token"] = bound["csrfToken"]
 
-        status, _, _ = response(web_port, "POST", path, {**origin, **cookie})
-        check(status == 403, "已绑定账号绕过传送 CSRF 校验")
-        status, _, body = response(web_port, "POST", path, authenticated)
-        destination = json.loads(body)
-        check(status == 200 and destination.get("dimension") == 0
-              and tuple(destination.get(key) for key in ("x", "y", "z")) == slab_landing,
-              f"网页传送没有避开着火和低顶支撑并选择半砖，HTTP {status} {destination}")
+        reject(403, "csrf_failed", {**origin, **cookie})
+        reject(403, "account_binding_required", authenticated)
+        player.command(f"/gtmon tp {machine_id}")
         player.wait_for_landing(slab_landing)
 
         block(x + 2, y - 1, z, "air")
@@ -619,17 +628,14 @@ def verify_teleport(server: LocalServer, database: Path, game_port: int, web_por
 
         block(x - 2, y - 1, z, "air")
         reset_player()
-        reject(409, "no_safe_landing", authenticated)
+        player.command(f"/gtmon tp {machine_id}")
+        player.wait_for_chat("机器附近没有可安全站立的落点")
         end_machine = server.wait_for("发现末地传送用 GT 机器", lambda: sql_rows(database,
             "SELECT machine_id FROM machines WHERE dimension=1 AND x=8 AND y=220 AND z=8 AND availability='LOADED'"),
             seconds=45)
-        end_path = f"/api/v1/machines/{end_machine[0]['machine_id']}/teleport"
+        end_id = end_machine[0]["machine_id"]
         end_landing = (10.5, 220.0, 8.5)
-        status, _, body = response(web_port, "POST", end_path, authenticated)
-        destination = json.loads(body)
-        check(status == 200 and destination.get("dimension") == 1
-              and tuple(destination.get(key) for key in ("x", "y", "z")) == end_landing,
-              f"从主世界传送到末地的安全位置失败，HTTP {status} {destination}")
+        player.command(f"/gtmon tp {end_id}")
         player.wait_for_landing(end_landing, dimension=1)
         # 再经实际聊天指令从末地离开，验证不会走原版的末地通关流程。
         blocks_before = server.tail().count("Block placed")
@@ -659,13 +665,11 @@ def verify_teleport(server: LocalServer, database: Path, game_port: int, web_por
     server.wait_for("传送测试玩家退出且悬空沙柱在测试期间保持原位",
                     lambda: "unsupported two-block sand column stayed in place" in server.tail()
                     and f"{TELEPORT_USERNAME} left the game" in server.tail(), seconds=30)
-    reject(409, "player_offline", authenticated)
-    status, _, body = response(web_port, "GET", "/api/v1/audit?scope=personal&action=teleport_machine", cookie)
-    events = json.loads(body).get("items", [])
-    check(status == 200 and Counter(row["target"] for row in events) ==
-          {machine_id: 3, end_machine[0]["machine_id"]: 1}, "两种传送的成功结果没有完整写入同一个人的审计记录")
-    print("真实 FML 玩家经网页和聊天指令完成两种传送，主世界与末地往返，"
-          "选择半砖和实心落点，拒绝危险区域和离线账号", flush=True)
+    server.wait_for("同一玩家的传送结果写入操作日志", lambda: Counter(row["target"] for row in sql_rows(
+        database, "SELECT target FROM audit_events WHERE scope='personal' AND action='teleport_machine'"
+        " AND result='done' AND actor=?", (str(player_id),))) == {machine_id: 3, end_id: 1}, seconds=15)
+    print("网页传送拒绝未双重绑定的账号；真实 FML 玩家经聊天指令选取半砖和实心落点、"
+          "拒绝危险区域并完成主世界与末地往返", flush=True)
 
 
 def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runtime: bool,
@@ -775,8 +779,8 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             check(status == 200 and json.loads(body).get("machineId") == machine_id,
                   f"访客查询真实机器详情失败，HTTP {status}")
             verify_guest_fault(web_port, machine_id, incident_id, "current", machine_name)
-            verify_shared_acknowledgement(web_port, viewer, incident_id)
-            print("访客可读真实电力故障，普通网站账号确认后写入共享日志", flush=True)
+            verify_acknowledgement_requires_binding(web_port, viewer, incident_id)
+            print("访客可读真实电力故障，未完成绑定的账号无法确认", flush=True)
             recipe_position = " ".join(map(str, RECIPE_COORDINATES))
             first.command(
                 f"setblock {recipe_position} gregtech:gt.blockmachines 0 replace "

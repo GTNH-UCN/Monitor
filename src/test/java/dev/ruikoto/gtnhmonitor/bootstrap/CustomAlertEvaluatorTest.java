@@ -223,6 +223,31 @@ class CustomAlertEvaluatorTest {
         assertEquals(Change.RECOVERED, events.get(3).change);
     }
 
+    @Test
+    void removalRuleUsesConfirmedTombstoneEvenWhenLoadedSnapshotWasNotEvaluated() throws Exception {
+        UUID world = UUID.randomUUID();
+        UUID machine = UUID.randomUUID();
+        UUID actor = UUID.randomUUID();
+        MonitorHistory.AlertRule rule;
+        MonitorHistory.AlertRule laterRule;
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("removal-alerts.db"), 1_000)) {
+            rule = db.execute(c -> MonitorHistory.createAlertRule(c, "原有拆除规则", "MODEL", "meta:1140", null,
+                "MACHINE_REMOVED", 0, null, true, true, actor, 1_000));
+            laterRule = db.execute(c -> MonitorHistory.createAlertRule(c, "拆除后创建的规则", "MODEL", "meta:1140", null,
+                "MACHINE_REMOVED", 0, null, true, true, actor, 3_000));
+        }
+        CustomAlertEvaluator evaluator = new CustomAlertEvaluator();
+        MachineSnapshot removed = snap(machine, world, 1140, Availability.REMOVED, Activity.NOT_APPLICABLE, null, 2_000);
+        List<Long> triggeredRules = new ArrayList<>();
+        evaluator.evaluate(Arrays.asList(rule, laterRule), Collections.singletonMap(machine, removed), 4_000,
+            (snapshot, matchedRule, event) -> {
+                assertEquals(Change.STARTED, event.change);
+                assertEquals(Kind.MACHINE_REMOVED, event.kind);
+                triggeredRules.add(matchedRule.id);
+            });
+        assertEquals(Collections.singletonList(rule.id), triggeredRules);
+    }
+
     private static MachineSnapshot snap(UUID id, UUID world, int metaId, Availability avail, Activity act, Long eut, long at) {
         return new MachineSnapshot(id, world, 0, 10, 64, 10, metaId, "TestMachine", "GtMachine", avail, act, true, true,
             MachineSnapshot.EnergyKind.EU, at, at, at, 0, 100, eut, null);

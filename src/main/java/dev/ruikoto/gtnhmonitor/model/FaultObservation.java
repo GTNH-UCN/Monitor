@@ -43,9 +43,11 @@ public final class FaultObservation {
     public final Kind kind;
     public final String gtReason;
     public final boolean baseline;
+    /** 启动期间尚未加载旧故障时，通用加工恢复可以保留已确认仍存在的维护故障。 */
+    public final boolean preserveMaintenance;
 
     /**
-     * 创建一条故障观察。机器拆除及类别为空的加工恢复适用于全部当前故障。
+     * 创建一条故障观察。类别为空的拆除或加工恢复适用于该机器的 GT 原生故障。
      * sequence 为当前服务器运行批次中此机器的观察序号，从 1 开始。
      */
     public FaultObservation(UUID machineId, long sequence, long gameTick, long observedAt, Change change, Kind kind,
@@ -55,6 +57,12 @@ public final class FaultObservation {
 
     public FaultObservation(UUID machineId, long sequence, long gameTick, long observedAt, Change change, Kind kind,
         String gtReason, boolean baseline) {
+        this(machineId, sequence, gameTick, observedAt, change, kind, gtReason, baseline, false);
+    }
+
+    /** 创建故障观察，并允许启动期间的通用加工恢复保留已有维护故障。 */
+    public FaultObservation(UUID machineId, long sequence, long gameTick, long observedAt, Change change, Kind kind,
+        String gtReason, boolean baseline, boolean preserveMaintenance) {
         this.machineId = Objects.requireNonNull(machineId);
         this.change = Objects.requireNonNull(change);
         if (sequence < 1 || gameTick < 0 || observedAt < 0) {
@@ -72,5 +80,6 @@ public final class FaultObservation {
         this.kind = kind;
         this.gtReason = gtReason;
         this.baseline = baseline;
+        this.preserveMaintenance = preserveMaintenance;
     }
 }

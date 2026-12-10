@@ -209,7 +209,9 @@ final class CustomAlertEvaluator {
                     && machine.energyPerTick != null && rule.threshold != null
                     && energyMagnitude(machine.energyPerTick) < rule.threshold;
             case "MACHINE_REMOVED":
-                return track.wasObserved && machine.availability == Availability.REMOVED;
+                // 拆除快照已经证明机器曾被采集，启用或编辑规则前的拆除不应重发告警。
+                return machine.availability == Availability.REMOVED && machine.removedAt != null
+                    && machine.removedAt >= rule.updatedAt;
             default:
                 return false;
         }

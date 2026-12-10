@@ -5,7 +5,7 @@ import {
   type IconPack, type Machine, type TeleportDestination, type User,
 } from './api'
 import {
-  coordinates, dimensionName, duration, faultId, faultKindName, faultName, isAccountBound,
+  coordinates, dimensionName, duration, faultEndLabel, faultId, faultKindName, faultName, isAccountBound,
   lower, machineHasFault, machineName, machineState, missingBindingsText, progressPercent,
   quantity, resourceIcon, shortTime, stateName, teleportCommand,
 } from './display'
@@ -490,7 +490,7 @@ async function teleport() {
                 <time>{{ shortTime(item.fault.startedAt) }}</time>
                 <span class="tag-chip fault">{{ faultName(item.fault) }}</span>
                 <span class="tag-chip" :class="item.fault.endedAt ? 'good' : 'fault'">
-                  {{ item.fault.endedAt ? '已恢复' : '进行中' }}
+                  {{ faultEndLabel(item.fault) || '进行中' }}
                 </span>
                 <span class="timeline-duration mono">{{ duration(Math.max(0, (item.fault.endedAt ?? now) - item.fault.startedAt)) }}</span>
               </div>

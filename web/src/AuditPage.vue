@@ -10,9 +10,9 @@ type Entry = {
   id: number; actorName?: string; occurredAt: number; action: string; target: string; result: string; scope: Scope
 }
 
-const props = defineProps<{ admin: boolean }>()
+const props = defineProps<{ admin: boolean; canReadShared: boolean }>()
 const emit = defineEmits<{ expired: [] }>()
-const scope = ref<Scope>('shared')
+const scope = ref<Scope>(props.canReadShared ? 'shared' : 'admin')
 const adminScope = ref<Scope | 'all'>('admin')
 const rows = ref<Entry[]>([])
 const nextCursor = ref('')
@@ -52,7 +52,11 @@ const results: Record<string, string> = {
   sent: '已送达', delivery_unknown: '投递结果待确认', rejected: '拒绝投递',
 }
 
-const scopes = computed<Scope[]>(() => props.admin ? ['shared', 'personal', 'admin'] : ['shared', 'personal'])
+const scopes = computed<Scope[]>(() => {
+  const available: Scope[] = props.canReadShared ? ['shared', 'personal'] : []
+  if (props.admin) available.push('admin')
+  return available
+})
 const queryScope = computed(() => scope.value === 'admin' ? adminScope.value : scope.value)
 const actionOptions = computed(() => queryScope.value === 'all'
   ? { ...actions.shared, ...actions.personal, ...actions.admin }
@@ -127,6 +131,9 @@ async function load(append = false) {
 watch(adminScope, () => {
   action.value = ''
   if (scope.value === 'admin') apply()
+})
+watch(() => props.canReadShared, canRead => {
+  if (!canRead && props.admin) scope.value = 'admin'
 })
 watch(scope, () => {
   from.value = ''

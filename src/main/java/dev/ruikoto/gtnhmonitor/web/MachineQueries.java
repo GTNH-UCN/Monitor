@@ -80,8 +80,9 @@ final class MachineQueries {
         String group = normalized(query.getOrDefault("groupId", ""));
         String type = normalized(query.getOrDefault("machineClass", ""));
         String capability = normalized(query.getOrDefault("capability", ""));
+        Map<String, JsonObject> allMachines = index();
         List<JsonObject> rows = new ArrayList<>();
-        for (JsonObject row : index().values()) {
+        for (JsonObject row : allMachines.values()) {
             if (!matches(row, "dimension", dimension) || !matches(row, "activity", activity)
                 || !matches(row, "availability", availability) || !matches(row, "energyKind", kind)
                 || !matches(row, "groupId", group) || !matches(row, "machineClass", type)
@@ -89,26 +90,35 @@ final class MachineQueries {
             if (!text.isEmpty() && !searchText(row).contains(text)) continue;
             rows.add(row);
         }
+        String sort = query.getOrDefault("sort", "id");
+        Comparator<JsonObject> byId = Comparator.comparing(row -> string(row, "machineId"));
         Comparator<JsonObject> order;
-        switch (query.getOrDefault("sort", "id")) {
-            case "id": order = Comparator.comparing(row -> ""); break;
-            case "name": order = Comparator.comparing(MachineQueries::displayName, String.CASE_INSENSITIVE_ORDER); break;
-            case "recent": order = Comparator.comparingLong(row -> -number(row, "observedAt")); break;
-            case "status": order = Comparator.comparing(row -> string(row, "activity")); break;
+        switch (sort) {
+            case "id": order = byId; break;
+            case "name":
+                order = Comparator.comparing(MachineQueries::displayName, String.CASE_INSENSITIVE_ORDER).thenComparing(byId);
+                break;
+            case "recent":
+                order = Comparator.comparingLong((JsonObject row) -> number(row, "observedAt")).reversed().thenComparing(byId);
+                break;
+            case "status":
+                order = Comparator.comparing((JsonObject row) -> string(row, "activity")).thenComparing(byId);
+                break;
             default: throw new BadRequest("未知的机器排序");
         }
-        rows.sort(order.thenComparing(row -> string(row, "machineId")));
+        rows.sort(order);
         int pageSize = pageSize(query.getOrDefault("limit", "100"));
         String after = query.getOrDefault("after", "");
         int start = 0;
         if (!after.isEmpty()) {
-            // UUID 升序可稳定恢复位置，即使这一台机器在两页之间被移除。
-            boolean idSort = query.getOrDefault("sort", "id").equals("id");
-            while (start < rows.size()) {
-                int comparison = string(rows.get(start), "machineId").compareTo(after);
-                if (idSort && comparison > 0) break;
-                start++;
-                if (comparison == 0) break;
+            if (sort.equals("id")) {
+                // 按 UUID 排序时，即使上一页的末项被移除也能接着读。
+                while (start < rows.size() && string(rows.get(start), "machineId").compareTo(after) <= 0) start++;
+            } else {
+                // 筛选条件可能在两页之间不再匹配末项，仍从全部快照取得它的排序位置。
+                JsonObject cursor = allMachines.get(after);
+                if (cursor == null) throw new BadRequest("分页游标已失效，请从第一页重新查询");
+                while (start < rows.size() && order.compare(rows.get(start), cursor) <= 0) start++;
             }
         }
         int end = Math.min(rows.size(), start + pageSize);

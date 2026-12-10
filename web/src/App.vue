@@ -150,6 +150,7 @@ const faultCursor = ref('')
 const pastFaultCursor = ref('')
 const faultPages = [1, 1]
 const faultRequests = [0, 0]
+const faultAppending = ref([false, false])
 const statistics = ref<Statistics | null>(null)
 const selectedId = ref('')
 const selectedFaultId = ref('')
@@ -181,7 +182,9 @@ const faultGroup = ref('')
 const faultKind = ref('')
 const faultSilence = ref('')
 
-watch(faultGroup, () => {
+function setFaultGroup(value: string | string[]) {
+  if (typeof value !== 'string' || value === faultGroup.value) return false
+  faultGroup.value = value
   resetFaultList(false)
   resetFaultList(true)
   selectedFaultId.value = ''
@@ -189,8 +192,12 @@ watch(faultGroup, () => {
   faultDetailError.value = ''
   faultDetailLoading.value = false
   mobileDetail.value = false
-  void refresh()
-})
+  return true
+}
+
+function changeFaultGroup(value: string | string[]) {
+  if (setFaultGroup(value)) void refresh()
+}
 
 const now = ref(Date.now())
 let pollTimer: ReturnType<typeof setTimeout> | undefined
@@ -284,6 +291,7 @@ function machineDistance(machine: Machine): number | null {
 
 function clearNearby() {
   nearbyEpoch++
+  nearbyLoading.value = false
   nearbyAnchor.value = null
   if (order.value === 'distance') {
     order.value = previousOrderBeforeNearby.value && previousOrderBeforeNearby.value !== 'distance'
@@ -368,6 +376,7 @@ function knownMachineName(id: string, storedName?: string) {
 
 const faultList = computed(() => tab.value === 'history' ? pastFaults.value : currentFaults.value)
 const activeFaultCursor = computed(() => tab.value === 'history' ? pastFaultCursor.value : faultCursor.value)
+const activeFaultAppending = computed(() => faultAppending.value[tab.value === 'history' ? 1 : 0])
 const hasLocalFaultFilter = computed(() => Boolean(faultText.value.trim() || acknowledged.value || faultKind.value
   || faultDimension.value || faultSilence.value))
 const selectedFault = computed(() => {
@@ -387,13 +396,13 @@ const activeFaultFilters = computed(() =>
   [faultText.value.trim(), faultDimension.value, faultGroup.value, faultKind.value, acknowledged.value, faultSilence.value]
     .filter(Boolean).length,
 )
-function resetFaultFilters() {
+function resetFaultFilters(refreshList = true) {
   faultText.value = ''
   faultDimension.value = ''
-  faultGroup.value = ''
   faultKind.value = ''
   acknowledged.value = ''
   faultSilence.value = ''
+  if (setFaultGroup('') && refreshList) void refresh()
 }
 const visibleFaults = computed(() => faultList.value.filter(fault => {
   const machine = machineMap.value.get(fault.machineId)
@@ -445,6 +454,7 @@ interface ModelBucket {
   items: Machine[]
   running: number
   faulted: number
+  blocked: number
   idle: number
   unloaded: number
   hidden: number
@@ -462,14 +472,15 @@ const groupedMachines = computed<ModelBucket[]>(() => {
     const key = modelBucketKey(machine)
     let bucket = map.get(key)
     if (!bucket) {
-      bucket = { key, label, icon: resourceIcon(machine, iconPack.value), items: [], running: 0, faulted: 0, idle: 0, unloaded: 0, hidden: 0 }
+      bucket = { key, label, icon: resourceIcon(machine, iconPack.value), items: [], running: 0, faulted: 0, blocked: 0, idle: 0, unloaded: 0, hidden: 0 }
       map.set(key, bucket)
     }
     bucket.items.push(machine)
     const st = machineState(machine)
     if (hiddenReason(machine)) bucket.hidden++
-    if (machineHasFault(machine) || st === 'blocked') bucket.faulted++
-    else if (st === 'running') bucket.running++
+    if (machineHasFault(machine)) bucket.faulted++
+    if (st === 'running') bucket.running++
+    else if (st === 'blocked') bucket.blocked++
     else if (st === 'idle') bucket.idle++
     else if (st === 'unloaded') bucket.unloaded++
   }
@@ -589,13 +600,14 @@ async function listFaults(
   past: boolean, append = false, epoch?: number, time = buildRange(), onFailure: (ex: unknown) => void = noteFailure,
 ) {
   const index = past ? 1 : 0
+  const cursor = past ? pastFaultCursor : faultCursor
+  if (faultAppending.value[index] || (append && !cursor.value)) return
   const requestId = ++faultRequests[index]
   const query = new URLSearchParams({ limit: '100', state: past ? 'history' : 'current' })
   if (past) { query.set('from', String(time[0])); query.set('to', String(time[1])) }
   if (faultGroup.value) query.set('groupId', faultGroup.value)
-  const cursor = past ? pastFaultCursor : faultCursor
   const target = past ? pastFaults : currentFaults
-  if (append && !cursor.value) return
+  if (append) faultAppending.value[index] = true
   try {
     const result = new Map((append ? target.value : []).map(row => [faultId(row), row]))
     let next = append ? cursor.value : ''
@@ -613,6 +625,8 @@ async function listFaults(
     faultPages[index] = append ? Math.min(25, faultPages[index] + 1) : fetched
   } catch (ex) {
     if (requestId === faultRequests[index] && (epoch === undefined || epoch === refreshEpoch)) onFailure(ex)
+  } finally {
+    if (append && requestId === faultRequests[index]) faultAppending.value[index] = false
   }
 }
 
@@ -879,7 +893,7 @@ function openFaultFromMachine(fault: Fault) {
   const id = faultId(fault)
   if (!id) return
   const targetTab: Tab = fault.endedAt ? 'history' : 'faults'
-  resetFaultFilters()
+  resetFaultFilters(false)
   const listRef = fault.endedAt ? pastFaults : currentFaults
   if (!listRef.value.some(row => faultId(row) === id)) {
     listRef.value = [fault, ...listRef.value]
@@ -1082,6 +1096,7 @@ function resetFaultList(past: boolean) {
   cursor.value = ''
   faultRequests[index]++
   faultPages[index] = 1
+  faultAppending.value[index] = false
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -1504,6 +1519,7 @@ onBeforeUnmount(() => {
                           <span class="count-chip">{{ bucket.items.length }} 台</span>
                           <span v-if="bucket.running" class="tag-chip good">{{ bucket.running }} 运行</span>
                           <span v-if="bucket.faulted" class="tag-chip fault">{{ bucket.faulted }} 故障</span>
+                          <span v-if="bucket.blocked" class="tag-chip accent">{{ bucket.blocked }} 阻塞</span>
                           <span v-if="bucket.idle" class="tag-chip">{{ bucket.idle }} 待机</span>
                           <span v-if="bucket.unloaded" class="tag-chip">{{ bucket.unloaded }} 未加载</span>
                           <span v-if="bucket.hidden" class="tag-chip accent">{{ bucket.hidden }} 隐藏</span>
@@ -1711,13 +1727,14 @@ onBeforeUnmount(() => {
                 search-placeholder="搜索维度…"
               />
               <SearchableSelect
-                v-model="faultGroup"
+                :model-value="faultGroup"
                 compact
                 clearable
                 :options="groupSelectOptions"
                 aria-label="故障分组"
                 placeholder="所有分组"
                 search-placeholder="搜索分组…"
+                @update:model-value="changeFaultGroup"
               />
               <SearchableSelect
                 v-model="faultKind"
@@ -1738,7 +1755,7 @@ onBeforeUnmount(() => {
                 <option value="no">未静音</option>
                 <option value="yes">已静音</option>
               </select>
-              <button v-if="activeFaultFilters" type="button" class="small quiet" @click="resetFaultFilters">
+              <button v-if="activeFaultFilters" type="button" class="small quiet" @click="resetFaultFilters()">
                 <UiIcon name="close" :size="12" />
                 清除筛选 ({{ activeFaultFilters }})
               </button>
@@ -1756,6 +1773,7 @@ onBeforeUnmount(() => {
           :fault-detail-loading="faultDetailLoading"
           :has-local-filter="hasLocalFaultFilter"
           :active-cursor="activeFaultCursor"
+          :appending="activeFaultAppending"
           :total-loaded="faultList.length"
           :is-history="tab === 'history'"
           :mobile-detail="mobileDetail"
@@ -1808,6 +1826,7 @@ onBeforeUnmount(() => {
         ref="audit"
         :key="user.csrfToken + ':' + user.role"
         :admin="user.role === 'admin'"
+        :can-read-shared="accountBound"
         @expired="signedOut"
       />
       <SettingsPage

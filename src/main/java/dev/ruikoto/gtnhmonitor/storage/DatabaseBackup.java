@@ -21,6 +21,8 @@ import java.util.List;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
+import org.sqlite.JDBC;
+import org.sqlite.SQLiteConfig;
 import org.sqlite.SQLiteConnection;
 
 /** 备份数据库通过 SQLite 快照接口生成，只轮换本模块的完整副本。 */
@@ -49,7 +51,11 @@ final class DatabaseBackup {
                     .backup("main", pending.toString(), null, 50, 40, 1024);
                 if (code != 0) throw new SQLException("SQLite 备份未完成，状态码 " + code);
             }
-            try (Connection check = MonitorDatabase.openReader(pending);
+            // 私有临时副本已写完，且不会再被修改。用 immutable 校验，避免生成无法随副本发布的 WAL 辅助文件。
+            SQLiteConfig validation = new SQLiteConfig();
+            validation.setReadOnly(true);
+            String copy = "jdbc:sqlite:" + pending.toUri().toASCIIString() + "?immutable=1";
+            try (Connection check = new JDBC().connect(copy, validation.toProperties());
                 Statement sql = check.createStatement();
                 ResultSet checkResult = sql.executeQuery("PRAGMA quick_check")) {
                 if (!checkResult.next() || !"ok".equals(checkResult.getString(1)) || checkResult.next()) {

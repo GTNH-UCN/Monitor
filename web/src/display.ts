@@ -71,6 +71,9 @@ export const faultName = (fault?: Fault) => fault
   : '未知原因'
 export const faultKindName = (kind?: string | null) => kind ? faultLabels[lower(kind)] ?? kind : ''
 export const faultId = (fault: Fault) => String(fault.incidentId ?? fault.id ?? '')
+export const faultEndLabel = (fault: Fault) => fault.endedAt
+  ? lower(fault.endChange) === 'removed' ? '机器已移除' : '已恢复'
+  : ''
 export const stateName = (value?: string | null) => stateLabels[lower(value)] ?? value ?? '未知'
 export const deliveryName = (value: string) => deliveryLabels[lower(value)] ?? value
 export const deliveryReason = (code?: string | null) => code ? deliveryCodeLabels[lower(code)] ?? code : ''

@@ -326,6 +326,53 @@ test('故障分组从服务端首页筛选，并提示其他筛选只匹配已�
   await expect(page.getByText('筛选仅匹配已载入记录。')).toBeHidden()
 })
 
+test('从机器打开故障详情时清除旧分组并保留所选故障', async ({ page }) => {
+  await mockMonitor(page, false)
+  const current = { ...fault, startedAt: Date.now() - 60_000, gtReason: 'test-machine-fault' }
+  await page.route('**/api/v1/groups', route => route.fulfill({ json: [{ id: 9, name: '蒸汽车间' }] }))
+  await page.route('**/api/v1/faults?*', route => route.fulfill({
+    json: { items: new URL(route.request().url()).searchParams.has('groupId') ? [] : [current] },
+  }))
+  await page.route('**/api/v1/faults/2', route => route.fulfill({ json: current }))
+  await page.goto('/')
+  const navigation = page.getByRole('navigation')
+  await navigation.getByRole('button', { name: /当前故障/ }).click()
+  const group = page.getByRole('combobox', { name: '故障分组' })
+  await group.click()
+  await page.getByRole('option', { name: '蒸汽车间' }).click()
+  await expect(group).toHaveText('蒸汽车间')
+
+  await navigation.getByRole('button', { name: '机器', exact: true }).click()
+  await page.locator('.machine-card').click()
+  await page.getByRole('region', { name: '机器详情' }).getByRole('button', { name: '详情', exact: true }).click()
+  await expect(group).toHaveText('所有分组')
+  await expect(page.getByRole('region', { name: '故障详情' }).getByText(current.gtReason)).toBeVisible()
+  await expect(page.getByRole('region', { name: '故障列表' }).locator('.fault-row')).toHaveAttribute('aria-pressed', 'true')
+})
+
+test('故障列表自动刷新时保留正在读取的追加页', async ({ page }) => {
+  await mockMonitor(page, false)
+  let requestedPages = 0
+  let releasePage!: () => void
+  const pendingPage = new Promise<void>(resolve => { releasePage = resolve })
+  await page.route('**/api/v1/faults?*', async route => {
+    if (new URL(route.request().url()).searchParams.has('cursor')) {
+      requestedPages++
+      await pendingPage
+      return route.fulfill({ json: { items: [{ ...fault, id: 1, kind: 'MAINTENANCE_FAILURE' }] } })
+    }
+    return route.fulfill({ json: { items: [fault], nextCursor: 'next' } })
+  })
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: /当前故障/ }).click()
+  await page.getByRole('button', { name: '加载更多', exact: true }).click()
+  await expect.poll(() => requestedPages).toBe(1)
+  await page.waitForResponse('**/api/v1/overview')
+  await expect(page.getByRole('button', { name: '正在加载更多…' })).toBeDisabled()
+  releasePage()
+  await expect(page.getByRole('region', { name: '故障列表' }).getByText('维护故障')).toBeVisible()
+})
+
 test('既有故障区分首次观测与未知的发生时间', async ({ page }) => {
   await mockMonitor(page)
   const baseline = { ...fault, baseline: true, availability: 'LOADED' }
@@ -594,25 +641,64 @@ test('管理员日志可筛选个人操作，撤销角色后清除所见管理�
   await expect(page.getByRole('heading', { name: '操作日志' })).toBeVisible()
 })
 
-test('管理设置保存全服告警规则并保留其他机器人参数', async ({ page }) => {
+test('尚未绑定 QQ 的管理员直接打开管理日志，绑定后恢复共享日志入口', async ({ page }) => {
+  await mockMonitor(page, true, 'admin')
+  let qqBound = false
+  await page.route('**/api/v1/auth/me', route => route.fulfill({ json: {
+    accountId: 'a', username: 'Alisa', role: 'admin', csrfToken: 'fixture-token', playerId: machine.machineId, qqBound,
+  } }))
+  await page.route('**/api/v1/audit?*', route => qqBound
+    ? route.fulfill({ json: { items: [] } })
+    : route.fulfill({ status: 403, json: { code: 'account_binding_required', message: '请先绑定 QQ' } }))
+  await page.route('**/api/v1/admin/audit?*', route => route.fulfill({ json: { items: [{
+    id: 1, actorName: 'Alisa', occurredAt: Date.now(), action: 'grant_admin', target: '权限审核', result: 'done', scope: 'admin',
+  }] } }))
+  await page.goto('/')
+  await page.getByRole('button', { name: '操作日志' }).click()
+  await expect(page.getByRole('button', { name: '管理操作', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByText('权限审核')).toBeVisible()
+  const shared = page.getByRole('button', { name: '共享操作', exact: true })
+  await expect(shared).toBeHidden()
+  await expect(page.getByRole('button', { name: '我的操作', exact: true })).toBeHidden()
+
+  qqBound = true
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await shared.click()
+  await expect(page.getByText('此处没有符合条件的操作。')).toBeVisible()
+})
+
+test('保存全服告警设置时保留其他参数和请求期间输入的新草稿', async ({ page }) => {
   await mockMonitor(page, true, 'admin')
   let qq = { enabled: true, cooldownSeconds: 600, aggregateWindowSeconds: 10, sendRecovery: true, allowedFaultKinds: ['STEAM_SUPPLY_LOSS'] }
-  await page.route('**/api/v1/admin/config', route => {
+  let releaseSave!: () => void
+  const pendingSave = new Promise<void>(resolve => { releaseSave = resolve })
+  await page.route('**/api/v1/admin/config', async route => {
     if (route.request().method() === 'PATCH') {
       expect(route.request().headers()['x-csrf-token']).toBe('fixture-token')
       expect(route.request().postDataJSON()).toEqual({
         qq: { cooldownSeconds: 420, aggregateWindowSeconds: 10, sendRecovery: true, allowedFaultKinds: ['STEAM_SUPPLY_LOSS', 'ELECTRIC_POWER_LOSS'] },
       })
+      await pendingSave
       qq = { ...qq, ...route.request().postDataJSON().qq }
     }
     return route.fulfill({ json: { web: { port: 18080, enabled: true }, qq } })
   })
   await page.goto('/')
   await page.getByRole('navigation').getByRole('button', { name: '设置' }).click()
-  await page.getByLabel('同机器同故障的冷却时间（秒）').fill('420')
+  const cooldown = page.getByLabel('同机器同故障的冷却时间（秒）')
+  await cooldown.fill('420')
   await page.getByRole('checkbox', { name: '电力不足' }).check()
+  const saving = page.waitForRequest(req => req.method() === 'PATCH' && req.url().endsWith('/api/v1/admin/config'))
   await page.getByRole('button', { name: '保存告警设置' }).click()
+  await saving
+  await cooldown.fill('600')
+  await page.getByRole('checkbox', { name: '电力不足' }).uncheck()
+  await expect(page.getByText('有未保存更改')).toBeHidden()
+  releaseSave()
   await expect(page.getByText('操作已提交')).toBeVisible()
+  await expect(page.getByText('有未保存更改')).toBeVisible()
+  await expect(cooldown).toHaveValue('600')
+  await expect(page.getByRole('checkbox', { name: '电力不足' })).not.toBeChecked()
   expect(qq.cooldownSeconds).toBe(420)
   expect(qq.enabled).toBe(true)
 })
@@ -637,6 +723,8 @@ test('大尺寸机器图标自动裁去透明边距，并支持按型号聚合�
     x: -920 + i,
     name: '基础半流质发电机',
     display: { name: '基础半流质发电机', icons: { vanilla: '/api/v1/resources/padded-gen' } },
+    activity: i === 3 ? 'BLOCKED' : 'RUNNING',
+    faultKind: i === 2 ? 'MAINTENANCE_FAILURE' : undefined,
   }))
   await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: fleet } }))
   await page.route('**/api/v1/resources/padded-gen', route => route.fulfill({
@@ -655,9 +743,12 @@ test('大尺寸机器图标自动裁去透明边距，并支持按型号聚合�
   await page.getByRole('button', { name: '按型号聚合' }).click()
   const groupHeader = page.getByRole('button', { name: /基础半流质发电机.*4 台/ })
   await expect(groupHeader).toBeVisible()
+  await expect(groupHeader).toContainText('3 运行')
+  await expect(groupHeader).toContainText('1 故障')
+  await expect(groupHeader).toContainText('1 阻塞')
   await expect(page.getByRole('button', { name: /基础半流质发电机.*运行中/ })).toHaveCount(0)
   await groupHeader.click()
-  await expect(page.getByRole('button', { name: /基础半流质发电机.*运行中/ })).toHaveCount(4)
+  await expect(page.getByRole('button', { name: /基础半流质发电机.*运行中/ })).toHaveCount(3)
 })
 
 test('列表仅显示维度不显示坐标，隐藏与已移除机器默认隐藏，点击显示所有可查看', async ({ page }) => {
@@ -907,9 +998,14 @@ test('设置页瀑布流隐藏下拉过滤已隐藏项，且 QQ 路由停用时�
   await expect(page.getByLabel('推送路由策略')).toHaveValue('group_only')
 
   // 点击一键启用推荐推送路由立即生效并消除警示
+  const aggregateWindow = page.getByLabel('消息聚合窗口（秒）')
+  await aggregateWindow.fill('20')
   await page.getByRole('button', { name: '一键启用推荐推送路由' }).click()
   await expect(page.getByText('当前全服推送路由已设为「停用推送」')).toBeHidden()
   expect(qqConfig.route).toBe('online_private_fallback_group')
+  expect(qqConfig.aggregateWindowSeconds).toBe(10)
+  await expect(page.getByLabel('推送路由策略')).toHaveValue('online_private_fallback_group')
+  await expect(aggregateWindow).toHaveValue('20')
 })
 
 test('机器详情页支持勾选查看故障记录并打开完整历史模态框分页加载', async ({ page }) => {
@@ -925,6 +1021,7 @@ test('机器详情页支持勾选查看故障记录并打开完整历史模态�
   const faultPage1 = Array.from({ length: 3 }, (_, i) => ({
     id: 50 - i, machineId: centrifuge.machineId, kind: 'ELECTRIC_POWER_LOSS', gtReason: 'drainEnergyForProcess',
     startedAt: now - (i + 1) * 300_000, endedAt: now - (i + 1) * 300_000 + 8_000,
+    endChange: i === 0 ? 'REMOVED' : 'RECOVERED',
   }))
   const faultPage2 = [{
     id: 40, machineId: centrifuge.machineId, kind: 'MAINTENANCE_FAILURE', gtReason: 'maintenance_required',
@@ -954,12 +1051,14 @@ test('机器详情页支持勾选查看故障记录并打开完整历史模态�
   await detail.getByRole('button', { name: '仅看故障' }).click()
   await expect(detail.locator('.timeline-row.is-state')).toHaveCount(0)
   await expect(detail.locator('.timeline-row.is-fault-resolved')).toHaveCount(3)
+  await expect(detail.getByText('机器已移除', { exact: true })).toBeVisible()
 
   // 打开完整记录模态框，加载下一页更早故障，并验证弹窗内的 SearchableSelect 可正常打开和筛选
   await detail.getByRole('button', { name: '查看完整记录' }).click()
   const modal = page.getByRole('dialog')
   await expect(modal.getByRole('heading', { name: /进阶离心机.*完整运行与故障记录/ })).toBeVisible()
   await expect(modal.getByText('drainEnergyForProcess').first()).toBeVisible()
+  await expect(modal.getByText('机器已移除', { exact: true })).toBeVisible()
   await modal.getByRole('button', { name: '加载更多更早记录' }).click()
   await expect(modal.getByText('maintenance_required')).toBeVisible()
   await modal.getByRole('combobox', { name: '筛选故障类型' }).click()
@@ -969,6 +1068,54 @@ test('机器详情页支持勾选查看故障记录并打开完整历史模态�
   await expect(modal.getByText('drainEnergyForProcess')).toHaveCount(0)
   await modal.getByRole('button', { name: '关闭', exact: true }).click()
   await expect(modal).toBeHidden()
+})
+
+test('完整记录重试只加载失败的分页，切换到失败的时间范围时清除旧记录', async ({ page }) => {
+  await mockMonitor(page, false)
+  const now = Date.now()
+  const initialFault = { ...fault, startedAt: now - 1000, gtReason: 'initial-range-fault' }
+  let stateRequests = 0
+  let faultRequests = 0
+  let releaseState!: () => void
+  const pendingState = new Promise<void>(resolve => { releaseState = resolve })
+  const isLargeRange = (params: URLSearchParams) => Number(params.get('to')) - Number(params.get('from')) > 86_400_000
+  await page.route('**/api/v1/machines/' + machine.machineId + '/history?*', async route => {
+    const params = new URL(route.request().url()).searchParams
+    if (params.has('cursor')) {
+      stateRequests++
+      await pendingState
+      return route.fulfill({ json: { events: [{ id: 1, observedAt: now - 3000, activity: 'RUNNING' }] } })
+    }
+    return route.fulfill({ json: { events: [{ id: 2, observedAt: now - 2000, activity: 'IDLE' }], nextCursor: 'state-page' } })
+  })
+  await page.route('**/api/v1/faults?*', route => {
+    const params = new URL(route.request().url()).searchParams
+    if (isLargeRange(params)) return route.fulfill({ status: 503, json: { message: '新窗口暂不可用' } })
+    if (!params.has('cursor')) return route.fulfill({ json: { items: [initialFault], nextCursor: 'fault-page' } })
+    if (++faultRequests === 1) return route.fulfill({ status: 503, json: { message: '故障下一页暂不可用' } })
+    return route.fulfill({ json: { items: [{ ...initialFault, id: 1, gtReason: 'reloaded-fault-page' }] } })
+  })
+  await page.goto('/')
+  await page.locator('.machine-card').click()
+  await page.getByRole('button', { name: '查看完整记录' }).click()
+  const modal = page.getByRole('dialog')
+  await expect(modal.getByText(initialFault.gtReason)).toBeVisible()
+
+  const failed = page.waitForResponse(url => url.status() === 503 && url.url().includes('cursor=fault-page'))
+  await modal.getByRole('button', { name: '加载更多更早记录' }).click()
+  await failed
+  await expect(modal.getByRole('button', { name: '正在加载更多…' })).toBeDisabled()
+  releaseState()
+  await expect(modal.getByRole('alert')).toHaveText('故障下一页暂不可用')
+  await modal.getByRole('button', { name: '加载更多更早记录' }).click()
+  await expect(modal.getByText('reloaded-fault-page')).toBeVisible()
+  expect(stateRequests).toBe(1)
+  expect(faultRequests).toBe(2)
+
+  await modal.getByRole('button', { name: '7 天', exact: true }).click()
+  await expect(modal.getByRole('alert')).toHaveText('新窗口暂不可用')
+  await expect(modal.locator('.timeline-row')).toHaveCount(0)
+  await expect(modal.getByText('已加载该时间窗口内全部匹配记录')).toBeHidden()
 })
 
 test('一键定位附近机器支持 4/8/16/32 格筛选、距离排序、离线提示与关闭恢复', async ({ page }) => {
@@ -1056,6 +1203,30 @@ test('一键定位附近机器支持 4/8/16/32 格筛选、距离排序、离线
   await expect(bar).toContainText('主世界')
   await bar.getByRole('button', { name: '32 格', exact: true }).click()
   await expect(page.locator('.machine-card .card-name')).toHaveText(['近处蒸馏塔', '中距离心机', '远处高炉'])
+})
+
+test('清除筛选后忽略在途定位，并可以重新查找附近机器', async ({ page }) => {
+  await mockMonitor(page, true)
+  let locateCalls = 0
+  let releaseLocation!: () => void
+  const waiting = new Promise<void>(resolve => { releaseLocation = resolve })
+  await page.route('**/api/v1/me/location', async route => {
+    if (++locateCalls === 1) await waiting
+    await route.fulfill({ json: { dimension: 0, x: machine.x, y: machine.y, z: machine.z, observedAt: Date.now() } })
+  })
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeVisible()
+  await page.getByRole('searchbox', { name: '搜索机器' }).fill(machine.name)
+  await page.getByRole('button', { name: '附近机器' }).click()
+  await expect.poll(() => locateCalls).toBe(1)
+  await page.getByRole('button', { name: /清除筛选/ }).click()
+  const response = page.waitForResponse('**/api/v1/me/location')
+  releaseLocation()
+  await response
+  const bar = page.getByRole('region', { name: '附近机器定位筛选' })
+  await expect(bar).toBeHidden()
+  await page.getByRole('button', { name: '附近机器' }).click()
+  await expect(bar).toBeVisible()
 })
 
 test('外层 Cloudflare Access 授权过期返回 HTML 时提示刷新重新验证且不误登出子组件', async ({ page }) => {

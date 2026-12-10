@@ -175,7 +175,7 @@ def simulate_browser(port, index, cookie, collector, end):
             client.get("/groups", collector)
             client.get("/auth/me", collector)
             if index < 15:
-                client.get("/me/favorites", collector)
+                client.get("/hidden", collector)
                 after = ""
                 fetched = 0
                 for _ in range(10):

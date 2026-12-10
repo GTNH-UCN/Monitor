@@ -216,11 +216,12 @@ final class MonitorRuntime implements AutoCloseable {
     private static void foldFault(Map<UUID, Set<Kind>> states, FaultObservation observation) {
         states.compute(observation.machineId, (id, old) -> {
             if (observation.kind == null) {
-                if (observation.change == FaultObservation.Change.REMOVED) return null;
                 if (old == null) return null;
                 EnumSet<Kind> remaining = EnumSet.noneOf(Kind.class);
                 for (Kind kind : old) {
-                    if (kind.isCustomAlert()) remaining.add(kind);
+                    if (kind.isCustomAlert() || (observation.preserveMaintenance && kind == Kind.MAINTENANCE_FAILURE)) {
+                        remaining.add(kind);
+                    }
                 }
                 return remaining.isEmpty() ? null : Collections.unmodifiableSet(remaining);
             }

@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 
 import com.google.gson.JsonObject;
@@ -157,6 +158,38 @@ class DashboardHttpTest {
             assertEquals("no-store", authMe.headers.get("cache-control"));
             assertNull(authMe.headers.get("etag"));
         }
+    }
+
+    @Test
+    void machinePaginationResumesWhenTheCursorNoLongerMatchesTheFilter() throws Exception {
+        UUID first = new UUID(0L, 1L);
+        UUID second = new UUID(0L, 2L);
+        JsonObject alpha = machine(first, "Alpha", "RUNNING");
+        JsonObject beta = machine(second, "Beta", "RUNNING");
+        AtomicReference<List<JsonObject>> snapshots = new AtomicReference<>(java.util.Arrays.asList(alpha, beta));
+        try (AuthDatabaseFixture fixture = new AuthDatabaseFixture(directory, Clock.systemUTC());
+            MonitorHttpServer web = MonitorHttpServer.start("127.0.0.1", 0, fixture.auth, snapshots::get)) {
+            String root = "http://127.0.0.1:" + web.address().getPort();
+            String path = "/machines?limit=1&sort=name&activity=running";
+            Result page = call(root, "GET", path, null, null, null);
+            assertEquals(first.toString(), page.json.get("nextCursor").getAsString());
+            snapshots.set(java.util.Arrays.asList(machine(first, "Alpha", "IDLE"), beta));
+            Result next = call(root, "GET", path + "&after=" + first, null, null, null);
+            assertEquals(second.toString(), next.json.getAsJsonArray("items").get(0).getAsJsonObject()
+                .get("machineId").getAsString());
+            snapshots.set(Collections.singletonList(beta));
+            assertEquals(400, call(root, "GET", path + "&after=" + first, null, null, null).status);
+            Result idSort = call(root, "GET", "/machines?sort=id&after=" + first, null, null, null);
+            assertEquals(1, idSort.json.getAsJsonArray("items").size());
+        }
+    }
+
+    private static JsonObject machine(UUID id, String name, String activity) {
+        JsonObject snapshot = new JsonObject();
+        snapshot.addProperty("machineId", id.toString());
+        snapshot.addProperty("name", name);
+        snapshot.addProperty("activity", activity);
+        return snapshot;
     }
 
     @Test

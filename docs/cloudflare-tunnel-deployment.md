@@ -127,7 +127,7 @@ sudo journalctl -u cloudflared.service -n 30 --no-pager
 ### 4.2 本机回环与 Host 头校验
 
 ```bash
-curl -i -H 'Host: gtnh.rkto.cc' -H 'Accept-Encoding: gzip' http://127.0.0.1:18080/api/v1/machines?limit=500
+curl --compressed -i -H 'Host: gtnh.rkto.cc' -H 'Accept-Encoding: gzip' 'http://127.0.0.1:18080/api/v1/machines?limit=500'
 curl -i -H 'Host: gtnh.rkto.cc' http://127.0.0.1:18080/healthz
 ```
 

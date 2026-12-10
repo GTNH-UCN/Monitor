@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { isUnauthorized, message, request, type ChartPoint, type Fault, type History, type Machine, type Page } from '../api'
 import {
-  coordinates, dimensionName, duration, faultId, faultKindOptions, faultName, lower,
+  coordinates, dimensionName, duration, faultEndLabel, faultId, faultKindOptions, faultName, lower,
   machineName, matchesSearchText, shortTime, stateName,
 } from '../display'
 import SearchableSelect, { type SelectOption } from './SearchableSelect.vue'
@@ -116,6 +116,11 @@ async function fetchInitial() {
   loading.value = true
   loadingMore.value = false
   loadError.value = ''
+  stateEvents.value = []
+  stateCursor.value = ''
+  faults.value = []
+  faultCursor.value = ''
+  gapCount.value = 0
   try {
     const queryBase = `from=${win.from}&to=${win.to}&limit=100`
     const [histRes, faultRes] = await Promise.all([
@@ -164,11 +169,14 @@ async function loadMore() {
         faultCursor.value = res.nextCursor ?? ''
       }))
     }
-    await Promise.all(tasks)
-  } catch (ex) {
+    const results = await Promise.allSettled(tasks)
     if (!mounted || seq !== requestSeq) return
-    if (isUnauthorized(ex)) emit('expired')
-    else loadError.value = message(ex)
+    if (results.some(result => result.status === 'rejected' && isUnauthorized(result.reason))) {
+      emit('expired')
+    } else {
+      const failed = results.find(result => result.status === 'rejected')
+      if (failed) loadError.value = message(failed.reason)
+    }
   } finally {
     if (mounted && seq === requestSeq) loadingMore.value = false
   }
@@ -203,7 +211,7 @@ const timeline = computed<TimelineItem[]>(() => {
       const kindCode = fault.faultKind ?? fault.kind ?? ''
       if (faultKindFilter.value && kindCode.toUpperCase() !== faultKindFilter.value.toUpperCase()) continue
       const label = faultName(fault)
-      const haystack = `${label} ${kindCode} ${fault.gtReason ?? ''} ${fault.endedAt ? '已恢复' : '进行中'}`
+      const haystack = `${label} ${kindCode} ${fault.gtReason ?? ''} ${faultEndLabel(fault) || '进行中'}`
       if (query && !matchesSearchText(haystack, query)) continue
       result.push({
         kind: 'fault',
@@ -410,7 +418,7 @@ onBeforeUnmount(() => {
                   <time>{{ shortTime(item.fault.startedAt) }}</time>
                   <span class="tag-chip fault">{{ faultName(item.fault) }}</span>
                   <span class="tag-chip" :class="item.fault.endedAt ? 'good' : 'fault'">
-                    {{ item.fault.endedAt ? '已恢复' : '进行中' }}
+                    {{ faultEndLabel(item.fault) || '进行中' }}
                   </span>
                   <span class="timeline-duration mono">持续 {{ faultDurationText(item.fault) }}</span>
                   <span v-if="item.fault.acknowledgedAt" class="tag-chip">已确认</span>
@@ -445,7 +453,7 @@ onBeforeUnmount(() => {
       <footer class="history-modal-footer">
         <span class="muted" style="font-size: 12px">
           <template v-if="canLoadMore">仍有更早记录可继续加载</template>
-          <template v-else>已加载该时间窗口内全部匹配记录</template>
+          <template v-else-if="!loading && !loadError">已加载该时间窗口内全部匹配记录</template>
         </span>
         <div class="action-row">
           <button

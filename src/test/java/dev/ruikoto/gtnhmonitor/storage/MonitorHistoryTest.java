@@ -22,6 +22,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -30,6 +31,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -254,6 +256,47 @@ class MonitorHistoryTest {
     }
 
     @Test
+    void duplicateGroupNamesReportInvalidInputWithoutChangingGroups() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("monitor.db"), 0)) {
+            MonitorHistory.Group original = db.execute(c -> MonitorHistory.createGroup(c, "EU 北区", player, 100));
+            MonitorHistory.Group other = db.execute(c -> MonitorHistory.createGroup(c, "南区", player, 101));
+            assertThrows(IllegalArgumentException.class,
+                () -> db.execute(c -> MonitorHistory.createGroup(c, "eu 北区", player, 102)));
+            assertThrows(IllegalArgumentException.class,
+                () -> db.execute(c -> MonitorHistory.renameGroup(c, other.id, "eu 北区", player, 103)));
+            assertTrue(db.<Boolean>execute(c -> MonitorHistory.renameGroup(c, original.id, "eu 北区", player, 104)));
+            List<MonitorHistory.Group> groups = db.read(MonitorHistory::groups);
+            assertEquals(2, groups.size());
+            assertEquals("eu 北区", groups.get(0).name);
+            assertEquals("南区", groups.get(1).name);
+        }
+    }
+
+    @Test
+    void listsAndCancelsActiveSilencesBeyondTheHistoryPageLimit() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("monitor.db"), 0)) {
+            db.execute(c -> {
+                try (PreparedStatement sql = c.prepareStatement(
+                    "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<200)"
+                        + " INSERT INTO silences(kind,until_at,actor,created_at)"
+                        + " SELECT 'STEAM_SUPPLY_LOSS',200,?,100 FROM rows")) {
+                    sql.setString(1, player.toString());
+                    sql.executeUpdate();
+                }
+                MonitorHistory.Silence created = MonitorHistory.setSilence(c, null, ELECTRIC_POWER_LOSS, 300,
+                    player, 101);
+                assertTrue(MonitorHistory.isSilenced(c, machine, ELECTRIC_POWER_LOSS, 101));
+                List<MonitorHistory.Silence> visible = MonitorHistory.silences(c, 101);
+                assertEquals(201, visible.size());
+                assertEquals(created.id, visible.get(200).id);
+                assertTrue(MonitorHistory.deleteSilence(c, visible.get(200).id, player, 102));
+                assertFalse(MonitorHistory.isSilenced(c, machine, ELECTRIC_POWER_LOSS, 102));
+                return null;
+            });
+        }
+    }
+
+    @Test
     void dailyChartIncludesRetainedDaysBeyondTheIncidentPageLimit() throws Exception {
         try (MonitorDatabase db = MonitorDatabase.open(base.resolve("monitor.db"), 0)) {
             db.execute(c -> {
@@ -290,6 +333,9 @@ class MonitorHistoryTest {
             assertEquals(3_000L, db.lastBackupAt(backups).longValue());
             assertEquals(Files.size(second) + Files.size(third), db.backupBytes(backups));
             assertTrue(Files.exists(unrelated));
+            try (Stream<Path> files = Files.list(backups)) {
+                assertEquals(3, files.count());
+            }
             Path restored = Files.copy(third, base.resolve("restored.db"));
             try (MonitorDatabase copy = MonitorDatabase.open(restored, 4_000)) {
                 assertEquals(db.serverId(), copy.serverId());

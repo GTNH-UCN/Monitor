@@ -21,6 +21,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
 
+import dev.ruikoto.gtnhmonitor.gt.MaintenanceDetail;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.SendResult;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.Target;
@@ -716,16 +717,20 @@ public final class QqStore {
 
     private static List<Incident> loadIncidents(Connection connection, long deliveryId) throws SQLException {
         List<Incident> result = new ArrayList<>();
+        // 待发期间可能已补齐部分工具，领取时以当前故障记录为准。
         try (PreparedStatement query = query(connection, "SELECT f.incident_id,f.machine,f.name,f.dimension,f.x,f.y,f.z,"
-            + " f.kind,f.detail,f.started,f.recovered FROM qq_delivery d JOIN qq_delivery_faults df ON df.delivery=d.id"
+            + " f.kind,coalesce(i.gt_reason,f.detail),f.started,f.recovered"
+            + " FROM qq_delivery d JOIN qq_delivery_faults df ON df.delivery=d.id"
             + " JOIN qq_faults f ON f.app=d.app AND f.incident_id=df.incident_id"
+            + " LEFT JOIN fault_incidents i ON i.id=f.incident_id AND f.kind='MAINTENANCE_FAILURE'"
             + " WHERE d.id=? AND df.state<>'MUTED' ORDER BY f.incident_id", deliveryId); ResultSet rows = query.executeQuery()) {
             while (rows.next()) {
+                String reason = rows.getString(9);
                 Long recovered = rows.getObject(11) == null ? null : rows.getLong(11);
                 result.add(new Incident(
                     rows.getLong(1), UUID.fromString(rows.getString(2)), rows.getString(3), rows.getInt(4),
                     rows.getInt(5), rows.getInt(6), rows.getInt(7), FaultObservation.Kind.valueOf(rows.getString(8)),
-                    rows.getString(9), rows.getLong(10), recovered));
+                    MaintenanceDetail.isToolDetail(reason) ? cleanText(reason, 80) : null, rows.getLong(10), recovered));
             }
         }
         return result;

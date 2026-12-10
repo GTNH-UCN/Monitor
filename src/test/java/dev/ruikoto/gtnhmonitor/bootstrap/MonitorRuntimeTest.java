@@ -124,6 +124,35 @@ class MonitorRuntimeTest {
     }
 
     @Test
+    void startupProgressRecoversSavedShutdownWithoutClearingLiveMaintenance() throws Exception {
+        Path server = Files.createDirectory(base.resolve("startup-recovery"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        long now = System.currentTimeMillis();
+        MachineSnapshot machine = machine(UUID.randomUUID(), 0, now);
+        FaultObservation.Kind power = FaultObservation.Kind.ELECTRIC_POWER_LOSS;
+        FaultObservation.Kind maintenance = FaultObservation.Kind.MAINTENANCE_FAILURE;
+        try (MonitorRuntime first = new MonitorRuntime(config, server)) {
+            MonitorRuntime.await(first.reload());
+            first.publish(machine);
+            first.fault(machine, new FaultObservation(machine.machineId, 2, 1, now, FaultObservation.Change.STARTED,
+                power, "power_loss"));
+            first.fault(machine, new FaultObservation(machine.machineId, 3, 1, now, FaultObservation.Change.STARTED,
+                maintenance, "缺 1 项：扳手"));
+        }
+        try (MonitorRuntime second = new MonitorRuntime(config, server)) {
+            second.fault(machine, new FaultObservation(machine.machineId, 2, 1, now + 1,
+                FaultObservation.Change.RECOVERED, null, null, false, true));
+            MonitorRuntime.await(second.reload());
+            assertEquals(EnumSet.of(maintenance), second.openNativeKinds(machine.machineId));
+        }
+        try (MonitorRuntime third = new MonitorRuntime(config, server)) {
+            MonitorRuntime.await(third.reload());
+            assertEquals(EnumSet.of(maintenance), third.openNativeKinds(machine.machineId));
+        }
+    }
+
+    @Test
     void makesRoomForNewObservationsAfterTheLiveIndexFillsWithOldMachines() throws Exception {
         Path server = Files.createDirectory(base.resolve("server"));
         UUID world = UUID.randomUUID();

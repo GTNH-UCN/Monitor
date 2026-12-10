@@ -49,6 +49,7 @@ import gregtech.api.interfaces.metatileentity.IMetaTileEntity;
 import gregtech.api.interfaces.tileentity.IGregTechTileEntity;
 import gregtech.api.metatileentity.BaseMetaTileEntity;
 import gregtech.api.metatileentity.implementations.MTEBasicMachine;
+import gregtech.api.metatileentity.implementations.MTEBasicMachineBronze;
 import gregtech.api.metatileentity.implementations.MTEExtendedPowerMultiBlockBase;
 import gregtech.api.metatileentity.implementations.MTEMultiBlockBase;
 import gregtech.api.util.GTRecipe;
@@ -397,10 +398,6 @@ public final class MachineTracker implements AutoCloseable {
         int progress = basic ? ((MTEBasicMachine) machine).mProgresstime : multi == null ? 0 : multi.mProgresstime;
         int max = basic ? ((MTEBasicMachine) machine).mMaxProgresstime : multi == null ? 0 : multi.mMaxProgresstime;
         boolean steam = machine instanceof MTESteamMultiBlockBase || tile.isSteampowered();
-        Long energy = null;
-        if (basic) energy = (long) ((MTEBasicMachine) machine).mEUt;
-        else if (multi instanceof MTEExtendedPowerMultiBlockBase) energy = ((MTEExtendedPowerMultiBlockBase<?>) multi).lEUt;
-        else if (multi != null) energy = (long) multi.mEUt;
         if (observeRecovery && multi != null && max > 0 && progress > 0 && progress != tracked.lastProgress
             && tile.isActive() && tracked.lastFaultTick != tick
             && (!tracked.active.isEmpty() || tracked.startupRecoveryPending)) {
@@ -441,6 +438,14 @@ public final class MachineTracker implements AutoCloseable {
             tracked.pendingOutputs = Collections.emptyList();
             tracked.steamPerTick = null;
         }
+        Long energy = null;
+        if (steam) {
+            // GT 单方块青铜/钢制机器以内部蒸汽单位扣减，每单位对应 2 mB。
+            energy = machine instanceof MTEBasicMachineBronze && running
+                ? Long.valueOf(2L * ((MTEBasicMachineBronze) machine).mEUt) : tracked.steamPerTick;
+        } else if (basic) energy = (long) ((MTEBasicMachine) machine).mEUt;
+        else if (multi instanceof MTEExtendedPowerMultiBlockBase) energy = ((MTEExtendedPowerMultiBlockBase<?>) multi).lEUt;
+        else if (multi != null) energy = (long) multi.mEUt;
         // 通用 ProcessingLogic 的运行期并行数来自成功配方。lastParallel 可能只保存旧 NBT 值。
         int parallel = basic ? 1 : 0;
         if (multi != null) parallel = tracked.parallel > 0 ? tracked.parallel : multi.lastParallel;
@@ -449,7 +454,7 @@ public final class MachineTracker implements AutoCloseable {
             tile.getMetaTileID(), machine.getLocalName(), machine.getClass().getName(), Availability.LOADED, activity,
             tile.isAllowedToWork(), multi == null ? null : multi.mMachine,
             steam ? EnergyKind.STEAM : processing ? EnergyKind.EU : EnergyKind.UNKNOWN, System.currentTimeMillis(),
-            ++sequence, tick, Math.max(0, progress), Math.max(0, max), steam ? tracked.steamPerTick : energy,
+            ++sequence, tick, Math.max(0, progress), Math.max(0, max), energy,
             parallel, tracked.runSequence,
             running ? tracked.recipe : null, max > 0 ? tracked.pendingOutputs : Collections.emptyList());
         snapshots.accept(tracked.snapshot);
@@ -475,13 +480,11 @@ public final class MachineTracker implements AutoCloseable {
         // SQLite 尚未载入旧故障时，一条加工恢复证据覆盖机器的所有停机类型；若仍存在实时维护缺陷，则不误消维护故障。
         EnumSet<Kind> recovered = EnumSet.copyOf(tracked.active);
         if (tracked.startupRecoveryPending) {
+            tracked.startupRecoveryPending = false;
             if (!faultsRestored.getAsBoolean()) {
-                if (keepMaintenance) return;
-                tracked.startupRecoveryPending = false;
-                changeFault(tracked, Change.RECOVERED, null, null, false);
+                changeFault(tracked, Change.RECOVERED, null, null, false, keepMaintenance);
                 return;
             }
-            tracked.startupRecoveryPending = false;
             recovered.addAll(storedFaults.apply(tracked.id));
         }
         if (keepMaintenance) recovered.remove(Kind.MAINTENANCE_FAILURE);
@@ -504,16 +507,25 @@ public final class MachineTracker implements AutoCloseable {
     }
 
     private void changeFault(Tracked tracked, Change change, Kind kind, String reason, boolean baseline) {
+        changeFault(tracked, change, kind, reason, baseline, false);
+    }
+
+    private void changeFault(Tracked tracked, Change change, Kind kind, String reason, boolean baseline,
+        boolean preserveMaintenance) {
         if (change == Change.STARTED) {
             tracked.active.add(kind);
             tracked.lastFaultTick = tick;
         } else if (change == Change.RECOVERED && kind != null) {
             tracked.active.remove(kind);
+        } else if (preserveMaintenance) {
+            tracked.active.retainAll(EnumSet.of(Kind.MAINTENANCE_FAILURE));
         } else {
             tracked.active.clear();
+            tracked.lastMaintenanceReason = null;
         }
         faults.accept(tracked.snapshot, new FaultObservation(
-            tracked.id, ++sequence, tick, System.currentTimeMillis(), change, kind, reason, baseline));
+            tracked.id, ++sequence, tick, System.currentTimeMillis(), change, kind, reason, baseline,
+            preserveMaintenance));
     }
 
     private static Kind classify(BaseMetaTileEntity tile, IMetaTileEntity machine, ShutDownReason reason) {

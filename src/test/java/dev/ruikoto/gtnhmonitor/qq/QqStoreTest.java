@@ -438,6 +438,40 @@ class QqStoreTest {
     }
 
     @Test
+    void maintenanceAlertReadsLatestToolDetailWhenClaimedAndRetried() throws Exception {
+        QqConfig config = new QqConfig(true, "1234", "fake_secret", "测试服", QqConfig.Route.GROUP_ONLY,
+            600, 10, true, 20, 10, EnumSet.of(FaultObservation.Kind.MAINTENANCE_FAILURE), 30);
+        try (MonitorDatabase monitor = MonitorDatabase.open(directory.resolve("maintenance.db"), START)) {
+            monitor.execute(tx -> {
+                QqStore.initialize(tx);
+                registerGroup(tx, config.appId);
+                return null;
+            });
+            monitor.record(new FaultObservation(MACHINE, 1, 1, START, STARTED,
+                FaultObservation.Kind.MAINTENANCE_FAILURE, "缺 3 项：扳手、焊锡、撬棍"), (tx, id, event) -> {
+                    QqStore.recordFault(tx, config, new QqFault(id, MACHINE, "工业高炉", 0, 12, 64, -34,
+                        event.kind, event.change, event.observedAt, false, event.gtReason), START);
+                });
+            monitor.record(new FaultObservation(MACHINE, 2, 2, START + 1000, STARTED,
+                FaultObservation.Kind.MAINTENANCE_FAILURE, "缺 2 项：焊锡、撬棍", true));
+            QqStore.Work first = monitor.execute(tx -> claim(tx, config, Collections.emptySet(), START + 10000));
+            assertNotNull(first);
+            assertTrue(first.content.contains("维护故障（缺 2 项：焊锡、撬棍）"), first.content);
+            monitor.execute(tx -> {
+                QqStore.finish(tx, config.appId, first, state(SendResult.State.RETRY), START + 10001);
+                return null;
+            });
+
+            monitor.record(new FaultObservation(MACHINE, 3, 3, START + 11000, STARTED,
+                FaultObservation.Kind.MAINTENANCE_FAILURE, "缺 1 项：撬棍", true));
+            QqStore.Work retry = monitor.execute(tx -> claim(tx, config, Collections.emptySet(), START + 12001));
+            assertNotNull(retry);
+            assertEquals(first.id, retry.id);
+            assertTrue(retry.content.contains("维护故障（缺 1 项：撬棍）"), retry.content);
+        }
+    }
+
+    @Test
     void disabledPeriodClosesOldFaultWithoutSendingAfterReenable() throws Exception {
         QqConfig config = config(QqConfig.Route.GROUP_ONLY);
         try (Connection c = database()) {

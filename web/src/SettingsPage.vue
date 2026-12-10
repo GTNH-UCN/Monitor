@@ -188,18 +188,15 @@ const parsedHealth = computed<HealthSummary | null>(() =>
   health.value && typeof health.value === 'object' ? (health.value as HealthSummary) : null,
 )
 
-const alertsDirty = computed(() => {
-  const saved = config.value?.qq
-  const draft = alerts.value
-  if (!saved || !draft) return false
-  if ((saved.route ?? '') !== (draft.route ?? '')) return true
-  if (saved.cooldownSeconds !== draft.cooldownSeconds) return true
-  if (saved.aggregateWindowSeconds !== draft.aggregateWindowSeconds) return true
-  if (saved.sendRecovery !== draft.sendRecovery) return true
-  const a = [...saved.allowedFaultKinds].sort()
-  const b = [...draft.allowedFaultKinds].sort()
-  return a.length !== b.length || a.some((val, idx) => val !== b[idx])
-})
+function sameAlertDraft(left: AlertConfig | null, right: AlertConfig | null) {
+  if (!left || !right) return left === right
+  return left.route === right.route && left.cooldownSeconds === right.cooldownSeconds
+    && left.aggregateWindowSeconds === right.aggregateWindowSeconds && left.sendRecovery === right.sendRecovery
+    && left.allowedFaultKinds.length === right.allowedFaultKinds.length
+    && left.allowedFaultKinds.every(kind => right.allowedFaultKinds.includes(kind))
+}
+
+const alertsDirty = computed(() => Boolean(config.value?.qq && alerts.value && !sameAlertDraft(config.value.qq, alerts.value)))
 
 const runtimeDirty = computed(() => {
   if (!config.value) return false
@@ -301,9 +298,17 @@ async function copyCode(key: string, text: string) {
   }
 }
 
-type FormRefreshMode = 'none' | 'runtime' | 'alerts' | 'all'
+type FormRefreshMode = 'none' | 'runtime' | 'alerts' | 'route' | 'all'
 
-async function load(refreshMode: FormRefreshMode = 'none') {
+function captureDrafts() {
+  return {
+    port: port.value,
+    webEnabled: webEnabled.value,
+    alerts: alerts.value ? { ...alerts.value, allowedFaultKinds: [...alerts.value.allowedFaultKinds] } : null,
+  }
+}
+
+async function load(refreshMode: FormRefreshMode = 'none', submitted?: ReturnType<typeof captureDrafts>) {
   const user = props.user
   if (!user) return
   const epoch = ++loadSequence
@@ -322,22 +327,32 @@ async function load(refreshMode: FormRefreshMode = 'none') {
     return
   }
   const [personal, groupList, sessionResult, settings, status, known] = data
-  // 在 await 返回后、覆写 config.value 前重新读取 dirty 状态，避免请求在途期间用户的最新草稿被旧快照覆盖。
-  const preserveRuntime = refreshMode !== 'runtime' && refreshMode !== 'all' && runtimeDirty.value
-  const preserveAlerts = refreshMode !== 'alerts' && refreshMode !== 'all' && alertsDirty.value
   if (qqRevision === qqPreferenceRevision) {
     qq.value = personal.status === 'fulfilled' ? personal.value : null
     if (qq.value?.bound) qqCode.value = null
   }
   qqGroups.value = groupList.status === 'fulfilled' ? items(groupList.value) : []
   sessions.value = sessionResult.status === 'fulfilled' ? sessionResult.value : []
-  config.value = settings.status === 'fulfilled' ? settings.value : null
-  if (!preserveRuntime) {
-    port.value = config.value?.web?.port ?? config.value?.webPort ?? null
-    webEnabled.value = config.value?.web?.enabled ?? config.value?.webEnabled ?? true
-  }
-  if (!preserveAlerts) {
-    alerts.value = config.value?.qq ? { ...config.value.qq, allowedFaultKinds: [...config.value.qq.allowedFaultKinds] } : null
+  if (settings.status === 'fulfilled') {
+    // 读取结果只能替换已提交的草稿。保存期间新输入的值留待下次提交。
+    const preserveRuntime = submitted && (refreshMode === 'runtime' || refreshMode === 'all')
+      ? submitted.port !== port.value || submitted.webEnabled !== webEnabled.value
+      : runtimeDirty.value
+    const alertsChanged = submitted ? !sameAlertDraft(submitted.alerts, alerts.value) : false
+    const preserveAlerts = submitted && (refreshMode === 'alerts' || refreshMode === 'all')
+      ? alertsChanged
+      : alertsDirty.value || (refreshMode === 'route' && alertsChanged)
+    config.value = settings.value
+    if (!preserveRuntime) {
+      port.value = config.value?.web?.port ?? config.value?.webPort ?? null
+      webEnabled.value = config.value?.web?.enabled ?? config.value?.webEnabled ?? true
+    }
+    const savedAlerts = config.value?.qq
+    if (!preserveAlerts) {
+      alerts.value = savedAlerts ? { ...savedAlerts, allowedFaultKinds: [...savedAlerts.allowedFaultKinds] } : null
+    } else if (refreshMode === 'route' && savedAlerts && alerts.value && alerts.value.route === submitted?.alerts?.route) {
+      alerts.value.route = savedAlerts.route
+    }
   }
   health.value = status.status === 'fulfilled' ? status.value : null
   bindings.value = known.status === 'fulfilled' ? items(known.value) : []
@@ -355,12 +370,13 @@ async function act<T>(path: string, method: string, data?: unknown, readBack = t
   if (!token) return null
   feedback.value = ''
   failure.value = ''
+  const submitted = refreshMode === 'none' ? undefined : captureDrafts()
   try {
     const result = await request<T>(path, method, token, data)
     if (!active) return null
     feedback.value = '操作已提交'
     if (readBack) {
-      await load(refreshMode)
+      await load(refreshMode, submitted)
       if (active) emit('refresh')
     }
     return result
@@ -512,7 +528,7 @@ async function enableRecommendedRoute() {
   if (routeQuickPending.value) return
   routeQuickPending.value = true
   try {
-    await act('/admin/config', 'PATCH', { qq: { route: 'online_private_fallback_group' } }, true, 'alerts')
+    await act('/admin/config', 'PATCH', { qq: { route: 'online_private_fallback_group' } }, true, 'route')
     if (active && !failure.value) {
       feedback.value = '已启用默认推送路由（在线私聊优先，无人收到时回退群聊）'
     }

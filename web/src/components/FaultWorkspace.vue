@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Fault, User } from '../api'
-import { deliveryName, deliveryReason, dimensionName, duration, faultId, faultName, lower, shortTime } from '../display'
+import { deliveryName, deliveryReason, dimensionName, duration, faultEndLabel, faultId, faultName, lower, shortTime } from '../display'
 import UiIcon from './UiIcon.vue'
 
 defineProps<{
@@ -13,6 +13,7 @@ defineProps<{
   faultDetailLoading: boolean
   hasLocalFilter: boolean
   activeCursor: string
+  appending: boolean
   totalLoaded: number
   isHistory: boolean
   mobileDetail: boolean
@@ -98,8 +99,8 @@ function maintenanceDetail(fault: Fault) {
       </div>
 
       <p v-if="hasLocalFilter && activeCursor" class="empty" style="padding: 12px">筛选仅匹配已载入记录。</p>
-      <button v-if="activeCursor && totalLoaded < 2500" type="button" class="load-more subtle-btn" @click="$emit('loadMore')">
-        加载更多
+      <button v-if="activeCursor && totalLoaded < 2500" type="button" class="load-more subtle-btn" :disabled="appending" @click="$emit('loadMore')">
+        {{ appending ? '正在加载更多…' : '加载更多' }}
       </button>
       <p v-else-if="activeCursor" class="empty" style="padding: 14px">
         已显示最近 2500 条，{{ isHistory ? '请缩小查询时间范围。' : '可按分组缩小查询范围。' }}
@@ -128,8 +129,7 @@ function maintenanceDetail(fault: Fault) {
                 class="state-pill"
                 :data-state="selectedFault.endedAt ? 'running' : lower(selectedFault.availability) === 'unloaded' ? 'unloaded' : 'faulted'"
               >
-                {{ selectedFault.endedAt ? (lower(selectedFault.endChange) === 'removed' ? '机器已移除' : '已恢复')
-                  : lower(selectedFault.availability) === 'unloaded' ? '等待重新观测' : '未恢复' }}
+                {{ faultEndLabel(selectedFault) || (lower(selectedFault.availability) === 'unloaded' ? '等待重新观测' : '未恢复') }}
               </span>
             </div>
             <div class="detail-subtitle">

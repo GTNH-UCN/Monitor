@@ -353,6 +353,7 @@ public final class MonitorDatabase implements AutoCloseable {
         boolean oneKind = observation.kind != null;
         String kindFilter = oneKind ? " AND kind=?"
             : nativeOnlyWhenWildcard ? " AND kind NOT IN " + CUSTOM_KINDS_SQL : "";
+        if (observation.preserveMaintenance) kindFilter += " AND kind<>'MAINTENANCE_FAILURE'";
         try (PreparedStatement update = connection.prepareStatement(
             "UPDATE fault_incidents SET ended_at=max(started_at, ?), end_change=?"
                 + " WHERE machine_id=? AND ended_at IS NULL" + kindFilter + " RETURNING id,kind")) {

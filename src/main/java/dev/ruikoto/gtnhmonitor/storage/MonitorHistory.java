@@ -336,11 +336,11 @@ public final class MonitorHistory {
         long[] order = new long[1];
         MonitorDatabase.transaction(connection, () -> {
             try (PreparedStatement sql = connection.prepareStatement(
-                "INSERT INTO public_groups(name,created_at) VALUES(?,?) RETURNING id")) {
+                "INSERT INTO public_groups(name,created_at) VALUES(?,?) ON CONFLICT(name) DO NOTHING RETURNING id")) {
                 sql.setString(1, cleanName);
                 sql.setLong(2, now);
                 try (ResultSet row = sql.executeQuery()) {
-                    if (!row.next()) throw new SQLException("无法登记分组");
+                    if (!row.next()) throw new IllegalArgumentException("分组名称已被使用");
                     order[0] = row.getLong(1);
                 }
             }
@@ -362,10 +362,10 @@ public final class MonitorHistory {
                 }
             }
             if (previous.equals(cleanName)) return true;
-            try (PreparedStatement sql = connection.prepareStatement("UPDATE public_groups SET name=? WHERE id=?")) {
+            try (PreparedStatement sql = connection.prepareStatement("UPDATE OR IGNORE public_groups SET name=? WHERE id=?")) {
                 sql.setString(1, cleanName);
                 sql.setLong(2, id);
-                sql.executeUpdate();
+                if (sql.executeUpdate() == 0) throw new IllegalArgumentException("分组名称已被使用");
             }
             audit(connection, actor, now, "rename_group", previous + " → " + cleanName);
             return true;
@@ -440,9 +440,8 @@ public final class MonitorHistory {
 
     public static List<Silence> silences(Connection connection, long now) throws SQLException {
         try (PreparedStatement sql = connection.prepareStatement(
-            "SELECT * FROM silences WHERE until_at>? ORDER BY until_at,id LIMIT ?")) {
+            "SELECT * FROM silences WHERE until_at>? ORDER BY until_at,id")) {
             sql.setLong(1, now);
-            sql.setInt(2, MAX_ROWS);
             try (ResultSet rows = sql.executeQuery()) {
                 List<Silence> result = new ArrayList<>();
                 while (rows.next()) result.add(new Silence(rows));
