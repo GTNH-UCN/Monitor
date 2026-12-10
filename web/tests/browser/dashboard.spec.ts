@@ -879,6 +879,61 @@ test('设置页常规会话轮询不重复加载设置，手动刷新读取一�
   expect(configReads).toBe(2)
 })
 
+test('设置读取失败时显示实际状态，保留已读数据并在刷新后恢复', async ({ page }) => {
+  await mockMonitor(page, true, 'admin')
+  let mode: 'unavailable' | 'healthy' | 'empty' | 'unauthorized' = 'unavailable'
+  const reply = (route: Route, healthy: unknown, empty: unknown) => mode === 'unavailable'
+    ? route.fulfill({ status: 503, json: { message: '服务暂不可用' } })
+    : mode === 'unauthorized'
+      ? route.fulfill({ status: 401, json: { message: '会话已失效' } })
+      : route.fulfill({ json: mode === 'healthy' ? healthy : empty })
+  await page.route('**/api/v1/me/qq', route => reply(route,
+    { botEnabled: true, bound: true, enabled: true, available: true, maskedOpenId: 'QQ-示例甲' },
+    { botEnabled: true, bound: false }))
+  await page.route('**/api/v1/admin/qq/groups', route => reply(route,
+    [{ id: 'g1', alias: '原有告警群', enabled: true, available: true }], []))
+  await page.route('**/api/v1/admin/sessions', route => reply(route,
+    [{ id: 'session1', username: '另一台设备', createdAt: Date.now(), expiresAt: Date.now() + 10_000 }], []))
+  await page.route('**/api/v1/admin/qq/bindings', route => reply(route,
+    [{ playerId: machine.machineId, maskedOpenId: 'QQ-示例乙' }], []))
+  await page.route('**/api/v1/admin/config', route => route.fulfill({ json: { web: { enabled: true, port: 18080 } } }))
+  await page.route('**/api/v1/admin/health', route => route.fulfill({ json: { status: 'ok', storageReady: true } }))
+
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: '设置' }).click()
+  const groupError = page.getByText(/^告警群组读取失败/)
+  const sessionError = page.getByText(/^会话列表读取失败/)
+  const personalError = page.getByText(/^QQ 绑定状态读取失败/)
+  const bindingsError = page.getByText(/^玩家 QQ 绑定列表读取失败/)
+  for (const error of [groupError, sessionError, personalError, bindingsError]) await expect(error).toBeVisible()
+  await expect(page.getByText('当前未绑定', { exact: true })).toBeHidden()
+  await expect(page.getByText('尚未登记 QQ 告警群。')).toBeHidden()
+  await expect(page.getByText('没有可显示的会话。')).toBeHidden()
+
+  const refresh = page.getByRole('button', { name: '刷新', exact: true })
+  mode = 'healthy'
+  await refresh.click()
+  const lastSnapshots = ['QQ-示例甲', '原有告警群', '另一台设备', 'QQ-示例乙']
+  for (const value of lastSnapshots) await expect(page.getByText(value)).toBeVisible()
+
+  mode = 'unavailable'
+  await refresh.click()
+  for (const error of [groupError, sessionError, personalError, bindingsError]) await expect(error).toContainText('显示上次读取结果')
+  for (const value of lastSnapshots) await expect(page.getByText(value)).toBeVisible()
+
+  mode = 'empty'
+  await refresh.click()
+  for (const error of [groupError, sessionError, personalError, bindingsError]) await expect(error).toBeHidden()
+  await expect(page.getByText('当前未绑定', { exact: true })).toBeVisible()
+  await expect(page.getByText('尚未登记 QQ 告警群。')).toBeVisible()
+  await expect(page.getByText('没有可显示的会话。')).toBeVisible()
+
+  mode = 'unauthorized'
+  await refresh.click()
+  await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeHidden()
+  await expect(page.getByRole('heading', { name: '有效会话' })).toBeHidden()
+})
+
 test('大尺寸机器图标自动裁去透明边距，并支持按型号聚合折叠同类机器', async ({ page }) => {
   await mockMonitor(page, false)
   // 构造 64×64 带大片透明边距的 PNG（仅中心 24×24 为实色），模拟旧资源包图标
@@ -1047,7 +1102,7 @@ test('未同时绑定游戏账号和 QQ 的登录用户无法使用登录后功�
   await expect(page.getByRole('navigation').getByRole('button', { name: '报警规则' })).toBeVisible()
 })
 
-test('KPI 区块未加载与自定义故障筛选准确，报警规则编辑切换范围清空目标', async ({ page }) => {
+test('KPI 区块未加载不含状态未知机器，自定义故障筛选准确', async ({ page }) => {
   await mockMonitor(page)
   const alertMachine = {
     ...machine, machineId: 'cccccccc-cccc-4ccc-8ccc-000000000001', metaId: 1140,
@@ -1057,19 +1112,26 @@ test('KPI 区块未加载与自定义故障筛选准确，报警规则编辑切�
     ...machine, machineId: 'cccccccc-cccc-4ccc-8ccc-000000000002', metaId: 1141,
     name: '远端采矿机', availability: 'UNLOADED', activity: 'RUNNING',
   }
+  const unknownMachine = {
+    ...machine, machineId: 'cccccccc-cccc-4ccc-8ccc-000000000003', metaId: 1142,
+    name: '尚待观测的油泵', availability: 'UNKNOWN', activity: 'UNKNOWN',
+  }
   await page.route('**/api/v1/overview', route => route.fulfill({
-    json: { discovered: 2, loaded: 1, running: 0, faulted: 1, updatedAt: machine.observedAt },
+    json: { discovered: 3, loaded: 1, unloaded: 1, running: 0, faulted: 1, updatedAt: machine.observedAt },
   }))
   await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({
-    json: { items: [alertMachine, unloadedMachine] },
+    json: { items: [alertMachine, unloadedMachine, unknownMachine] },
   }))
 
   await page.goto('/')
   const listRegion = page.getByRole('region', { name: '机器列表' })
   // 点击「区块未加载」筛选出未加载机器
-  await page.getByRole('button', { name: /区块未加载.*1/ }).click()
+  const unloadedKpi = page.getByRole('button', { name: /^区块未加载/ })
+  await expect(unloadedKpi.locator('.kpi-value')).toHaveText('1')
+  await unloadedKpi.click()
   await expect(listRegion.getByRole('button', { name: /远端采矿机.*区块未加载/ })).toBeVisible()
   await expect(listRegion.getByRole('button', { name: /油泵一号.*停止运行/ })).toBeHidden()
+  await expect(listRegion.getByRole('button', { name: /尚待观测的油泵/ })).toBeHidden()
 
   // 点击「有故障」可筛选出仅带自定义 faultKind 的油泵
   await page.getByRole('button', { name: /有故障.*1/ }).click()
@@ -1489,6 +1551,20 @@ test('清除筛选后忽略在途定位，并可以重新查找附近机器', as
   await expect(bar).toBeHidden()
   await page.getByRole('button', { name: '附近机器' }).click()
   await expect(bar).toBeVisible()
+})
+
+test('Cloudflare 返回 HTML 网关错误后会自动重试，且不提示重新验证', async ({ page }) => {
+  await mockMonitor(page, false)
+  let overviewCalls = 0
+  await page.route('**/api/v1/overview', route => ++overviewCalls === 1
+    ? route.fulfill({ status: 502, contentType: 'text/html; charset=utf-8', body: '<html>Bad Gateway</html>' })
+    : route.fulfill({ json: { discovered: 1, loaded: 1, unloaded: 0, running: 1, faulted: 0, updatedAt: Date.now() } }))
+  await page.goto('/')
+  await expect(page.getByRole('alert')).toHaveText('暂时无法连接监控服务')
+  await expect(page.getByRole('button', { name: '刷新重新验证' })).toBeHidden()
+  await expect(page.getByRole('button', { name: '刷新', exact: true })).toBeEnabled()
+  await expect(page.getByRole('alert')).toBeHidden()
+  expect(overviewCalls).toBeGreaterThanOrEqual(2)
 })
 
 test('外层 Cloudflare Access 授权过期时保留提示，已发出的旧轮询不会恢复轮询或登出', async ({ page }) => {

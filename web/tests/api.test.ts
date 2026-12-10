@@ -110,4 +110,18 @@ describe('api request ETag cache and Cloudflare Access handling', () => {
     expect(onExpired).toHaveBeenCalledTimes(2)
     expect(isUnauthorized(new ApiError(401, '请先登录', 'login_required'))).toBe(true)
   })
+
+  it('recovers after an HTML gateway error without marking Access as expired', async () => {
+    const onExpired = vi.fn()
+    setAccessExpiredHandler(onExpired)
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response('<html><body>Bad Gateway</body></html>', {
+        status: 502, headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      }))
+      .mockResolvedValueOnce(Response.json({ discovered: 2 })))
+
+    await expect(request('/overview')).rejects.toMatchObject({ status: 502, code: '' })
+    await expect(request('/overview')).resolves.toEqual({ discovered: 2 })
+    expect(onExpired).not.toHaveBeenCalled()
+  })
 })

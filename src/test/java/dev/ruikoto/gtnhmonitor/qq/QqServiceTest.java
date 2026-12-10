@@ -185,6 +185,60 @@ class QqServiceTest {
     }
 
     @Test
+    void expiredBindingReplyReleasesItsReservedQuotaBeforeSendingAnother() throws Exception {
+        long start = 1770000100000L;
+        AtomicLong now = new AtomicLong(start);
+        AtomicLong reservedAt = new AtomicLong();
+        CountDownLatch lateReservation = new CountDownLatch(1);
+        LocalTransport transport = new LocalTransport();
+        QqConfig config = new QqConfig(true, "1234", "fake_secret", "测试服", QqConfig.Route.PRIVATE_ONLY,
+            600, 10, true, 1, 1, EnumSet.of(ELECTRIC_POWER_LOSS), 30);
+        UUID player = UUID.randomUUID();
+        try (Connection c = QqStoreTest.openDatabase(directory.resolve("expired-reply.db"))) {
+            QqService.Storage simulatedDelay = new QqService.Storage() {
+                private int phase;
+
+                @Override
+                public synchronized <T> T execute(QqStore.Transaction<T> task) throws Exception {
+                    T result = task.run(c);
+                    if (phase == 0 && count(c, "SELECT COUNT(*) FROM qq_receipts WHERE message_id='stale'") == 1) {
+                        // 让回复接近有效期，随后在配额占位提交时跨过到期点。
+                        now.set(start + 119_999);
+                        phase = 1;
+                    } else if (phase == 1 && count(c, "SELECT COUNT(*) FROM qq_dispatch") == 1) {
+                        reservedAt.set(count(c, "SELECT attempted_at FROM qq_dispatch"));
+                        now.set(start + 120_000);
+                        phase = 2;
+                        lateReservation.countDown();
+                    }
+                    return result;
+                }
+            };
+            try (QqService service = new QqService(simulatedDelay, Collections::emptySet, (db, machine, kind, at) -> false,
+                admin -> true, now::get, ignored -> transport)) {
+                service.fenceConfiguration(config);
+                assertTrue(service.configure(config).get(8, TimeUnit.SECONDS));
+                QqTransport.Listener socket = transport.listeners.poll(8, TimeUnit.SECONDS);
+                assertNotNull(socket);
+                socket.message("{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}");
+                socket.message("{\"op\":0,\"t\":\"READY\",\"s\":1,\"d\":{\"session_id\":\"mock_session\"}}");
+                String code = service.bindingCode(player).get(8, TimeUnit.SECONDS);
+                socket.message(frame(2, "C2C_MESSAGE_CREATE", "stale", "/绑定 ABCDEFGHIJKLMNOPQRSTUVWX", "mock_user", null));
+                assertTrue(lateReservation.await(8, TimeUnit.SECONDS));
+                assertEquals(start + 119_999, reservedAt.get());
+
+                socket.message("{\"op\":11,\"d\":null}");
+                socket.message(frame(3, "C2C_MESSAGE_CREATE", "fresh", "/绑定 " + code, "mock_user", null));
+                Sent sent = transport.waitForMessage();
+                assertEquals("fresh", sent.replyTo);
+                assertTrue(sent.content.contains("已绑定"));
+                service.stop().get(8, TimeUnit.SECONDS);
+                assertEquals(1L, count(c, "SELECT COUNT(*) FROM qq_dispatch"));
+            }
+        }
+    }
+
+    @Test
     void cancelledAccountCannotPublishItsGatewayAfterStorageFinishes() throws Exception {
         long now = 1770000100000L;
         LocalTransport original = new LocalTransport();

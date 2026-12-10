@@ -184,6 +184,26 @@ class DashboardHttpTest {
         }
     }
 
+    @Test
+    void overviewCountsUnloadedSeparatelyFromUnknownAndRemovedMachines() throws Exception {
+        List<JsonObject> snapshots = new ArrayList<>();
+        for (String availability : new String[] {"LOADED", "UNLOADED", "UNKNOWN", "REMOVED"}) {
+            JsonObject snapshot = machine(UUID.randomUUID(), availability, "RUNNING");
+            snapshot.addProperty("availability", availability);
+            snapshots.add(snapshot);
+        }
+        try (AuthDatabaseFixture fixture = new AuthDatabaseFixture(directory, Clock.systemUTC());
+            MonitorHttpServer web = MonitorHttpServer.start("127.0.0.1", 0, fixture.auth, () -> snapshots)) {
+            String root = "http://127.0.0.1:" + web.address().getPort();
+            Result overview = call(root, "GET", "/overview", null, null, null);
+            assertEquals(200, overview.status);
+            assertEquals(3, overview.json.get("discovered").getAsInt());
+            assertEquals(1, overview.json.get("loaded").getAsInt());
+            assertEquals(1, overview.json.get("unloaded").getAsInt());
+            assertEquals(1, overview.json.get("running").getAsInt());
+        }
+    }
+
     private static JsonObject machine(UUID id, String name, String activity) {
         JsonObject snapshot = new JsonObject();
         snapshot.addProperty("machineId", id.toString());

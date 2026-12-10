@@ -194,6 +194,31 @@ class MonitorRuntimeTest {
     }
 
     @Test
+    void storageRetryRefreshesReadinessWithoutLosingListenerFailure() throws Exception {
+        Path server = Files.createDirectory(base.resolve("storage-retry-status"));
+        Path config = server.resolve("gtnhmonitor.json");
+        try (ServerSocket occupied = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+            MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            Files.write(config, ("{\"web\":{\"port\":" + occupied.getLocalPort() + "}}")
+                .getBytes(StandardCharsets.UTF_8));
+            Path database = MonitorConfig.load(config, server).databasePath;
+            Files.createDirectories(database);
+            assertEquals("正在加载监控配置", runtime.status());
+            MonitorRuntime.await(runtime.reload());
+            assertFalse(runtime.storageReady());
+            String unavailable = runtime.status();
+            assertTrue(unavailable.contains("HTTP 启动失败"));
+            assertTrue(unavailable.endsWith("数据库未就绪"));
+
+            Files.move(database, database.resolveSibling("原占位目录"));
+            runStorageTick(runtime, System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(31));
+
+            assertTrue(runtime.storageReady());
+            assertEquals(unavailable.replace("数据库未就绪", "数据库就绪"), runtime.status());
+        }
+    }
+
+    @Test
     void failedManualBackupKeepsAutomaticDueTimeAndAutomaticFailureRetries() throws Exception {
         Path server = Files.createDirectory(base.resolve("backup-retry"));
         Path config = server.resolve("gtnhmonitor.json");

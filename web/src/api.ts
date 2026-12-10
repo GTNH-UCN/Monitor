@@ -216,6 +216,7 @@ export interface History {
 export interface Overview {
   discovered: number
   loaded: number
+  unloaded?: number
   running: number
   faulted: number
   updatedAt: number
@@ -260,7 +261,8 @@ export async function request<T>(path: string, method = 'GET', csrf?: string, bo
   const isRedirect = response.type === 'opaqueredirect'
     || response.redirected
     || (response.status >= 300 && response.status < 400 && response.status !== 304)
-  if (isRedirect || contentType.includes('text/html')) {
+  const isLoginHtml = contentType.includes('text/html') && (response.ok || response.status === 401 || response.status === 403)
+  if (isRedirect || isLoginHtml) {
     accessExpiredListener?.()
     throw new ApiError(401, '外层访问授权已过期，请刷新页面重新完成验证。', 'access_expired')
   }

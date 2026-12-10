@@ -98,7 +98,7 @@ final class MonitorRuntime implements AutoCloseable {
     private long lastStorageError;
     private volatile long configRevision;
     private final AtomicLong generation = new AtomicLong();
-    private volatile String status = "正在加载监控配置";
+    private volatile String statusMessage = "正在加载监控配置";
     private volatile String storageError;
     private volatile UUID worldId;
     private volatile MachineTracker.SampleStats samplingStats;
@@ -160,8 +160,8 @@ final class MonitorRuntime implements AutoCloseable {
     void start() {
         reload().whenComplete((result, error) -> {
             if (error != null) {
-                status = "配置初始化失败，请查看服务端日志";
-                LOG.error(status, error);
+                statusMessage = "配置初始化失败，请查看服务端日志";
+                LOG.error(statusMessage, error);
             }
         });
         clock.scheduleWithFixedDelay(this::enqueueTick, 200, 200, TimeUnit.MILLISECONDS);
@@ -274,7 +274,10 @@ final class MonitorRuntime implements AutoCloseable {
     Map<UUID, MonitorHistory.Labels> labels() { return labels; }
     List<MonitorHistory.AlertRule> alertRules() { return alertRules; }
     List<Map<String, Object>> coverage() { return coverage; }
-    String status() { return status; }
+    String status() {
+        String message = statusMessage;
+        return activeConfig == null ? message : message + (storageReady() ? "，数据库就绪" : "，数据库未就绪");
+    }
     String storageError() { return storageError; }
     Long backupBytes() { return backupBytes; }
     StorageMaintenance.Result storageUsage() { return storageUsage; }
@@ -347,11 +350,11 @@ final class MonitorRuntime implements AutoCloseable {
                     web = MonitorHttpServer.start(config.webBindAddress, config.webPort, auth, dashboard);
                 }
             } catch (IOException ex) {
-                status = serviceStatus("HTTP 启动失败：" + ex.getMessage());
+                statusMessage = listenerStatus("HTTP 启动失败：" + ex.getMessage());
                 throw ex;
             }
-            status = serviceStatus(null);
-            return status;
+            statusMessage = listenerStatus(null);
+            return status();
         });
     }
 
@@ -514,14 +517,15 @@ final class MonitorRuntime implements AutoCloseable {
             }
         }
         reconcileQq(candidate, System.currentTimeMillis());
-        status = serviceStatus(webError);
-        LOG.info("配置已应用，{}", status);
-        return status;
+        statusMessage = listenerStatus(webError);
+        String result = status();
+        LOG.info("配置已应用，{}", result);
+        return result;
     }
 
-    private String serviceStatus(String webError) {
+    private String listenerStatus(String webError) {
         return (web == null ? "HTTP 未监听" : "HTTP 监听 " + web.address())
-            + (database == null ? "，数据库未就绪" : "，数据库就绪") + (webError == null ? "" : "。" + webError);
+            + (webError == null ? "" : "（" + webError + "）");
     }
 
     private void reconcileQq(MonitorConfig candidate, long now) {

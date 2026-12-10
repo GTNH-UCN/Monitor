@@ -771,14 +771,20 @@ public final class QqStore {
         return newestLimit == 0 ? now : newestLimit + 60000;
     }
 
-    static void logDispatch(Connection connection, String app, Target target, long now) throws SQLException {
-        logDispatch(connection, app, target, now, null);
+    static long logDispatch(Connection connection, String app, Target target, long now) throws SQLException {
+        return logDispatch(connection, app, target, now, null);
     }
 
-    private static void logDispatch(Connection connection, String app, Target target, long now, Long reservation)
+    private static long logDispatch(Connection connection, String app, Target target, long now, Long reservation)
         throws SQLException {
-        execute(connection, "INSERT INTO qq_dispatch(app,target_kind,openid,attempted_at,reservation) VALUES(?,?,?,?,?)",
+        return number(connection, "INSERT INTO qq_dispatch(app,target_kind,openid,attempted_at,reservation)"
+            + " VALUES(?,?,?,?,?) RETURNING rowid",
             app, target.kind, target.openId, now, reservation);
+    }
+
+    /** 只撤销已确认未发送的互动回复占位，不改变故障领取或其他投递记录。 */
+    static void releaseReplyDispatch(Connection connection, String app, long id) throws SQLException {
+        execute(connection, "DELETE FROM qq_dispatch WHERE app=? AND rowid=? AND reservation IS NULL", app, id);
     }
 
     static Target testTarget(Connection connection, String app, String idOrAlias) throws SQLException {

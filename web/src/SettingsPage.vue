@@ -21,6 +21,7 @@ type Challenge = { code: string; expiresAt?: number }
 type AlertConfig = { enabled?: boolean; route?: string; cooldownSeconds: number; aggregateWindowSeconds: number; sendRecovery: boolean; allowedFaultKinds: string[] }
 type RuntimeConfig = { web?: { enabled?: boolean; port?: number }; webEnabled?: boolean; webPort?: number; qq?: AlertConfig }
 type TestResult = { state?: string; platformCode?: string | null; traceId?: string | null }
+type SettingsRead = 'qq' | 'groups' | 'sessions' | 'config' | 'health' | 'bindings'
 type HealthSummary = {
   status?: string
   storageReady?: boolean
@@ -56,12 +57,13 @@ const gridEl = ref<HTMLElement | null>(null)
 const colors = ref<ThemeColors>({ ...props.palette })
 const feedback = ref('')
 const failure = ref('')
+const readErrors = ref<Partial<Record<SettingsRead, string>>>({})
 const copiedKey = ref('')
 const qq = ref<QQBinding | null>(null)
 const qqPreferencePending = ref(false)
 let qqPreferenceRevision = 0
-const qqGroups = ref<QQGroup[]>([])
-const sessions = ref<Session[]>([])
+const qqGroups = ref<QQGroup[] | null>(null)
+const sessions = ref<Session[] | null>(null)
 const gameCode = ref<Challenge | null>(null)
 const qqCode = ref<Challenge | null>(null)
 const currentPassword = ref('')
@@ -78,7 +80,7 @@ let loadSequence = 0
 const groupCode = ref<Challenge | null>(null)
 const config = ref<RuntimeConfig | null>(null)
 const health = ref<unknown>(null)
-const bindings = ref<QQBinding[]>([])
+const bindings = ref<QQBinding[] | null>(null)
 const groupName = ref('')
 const editGroup = ref<Group | null>(null)
 const qqGroupName = ref('')
@@ -308,6 +310,19 @@ function captureDrafts() {
   }
 }
 
+function readSucceeded<T>(section: SettingsRead, result: PromiseSettledResult<T>): result is PromiseFulfilledResult<T> {
+  if (result.status === 'rejected') {
+    readErrors.value[section] = message(result.reason)
+    return false
+  }
+  delete readErrors.value[section]
+  return true
+}
+
+function readFailure(label: string, reason: string, hasSnapshot: boolean) {
+  return `${label}读取失败：${reason}${hasSnapshot ? '（显示上次读取结果）' : ''}`
+}
+
 async function load(refreshMode: FormRefreshMode = 'none', submitted?: ReturnType<typeof captureDrafts>) {
   const user = props.user
   if (!user) return
@@ -327,13 +342,13 @@ async function load(refreshMode: FormRefreshMode = 'none', submitted?: ReturnTyp
     return
   }
   const [personal, groupList, sessionResult, settings, status, known] = data
-  if (qqRevision === qqPreferenceRevision) {
-    qq.value = personal.status === 'fulfilled' ? personal.value : null
+  if (qqRevision === qqPreferenceRevision && readSucceeded('qq', personal)) {
+    qq.value = personal.value
     if (qq.value?.bound) qqCode.value = null
   }
-  qqGroups.value = groupList.status === 'fulfilled' ? items(groupList.value) : []
-  sessions.value = sessionResult.status === 'fulfilled' ? sessionResult.value : []
-  if (settings.status === 'fulfilled') {
+  if (readSucceeded('groups', groupList)) qqGroups.value = items(groupList.value)
+  if (readSucceeded('sessions', sessionResult)) sessions.value = sessionResult.value
+  if (readSucceeded('config', settings)) {
     // 读取结果只能替换已提交的草稿。保存期间新输入的值留待下次提交。
     const preserveRuntime = submitted && (refreshMode === 'runtime' || refreshMode === 'all')
       ? submitted.port !== port.value || submitted.webEnabled !== webEnabled.value
@@ -354,8 +369,8 @@ async function load(refreshMode: FormRefreshMode = 'none', submitted?: ReturnTyp
       alerts.value.route = savedAlerts.route
     }
   }
-  health.value = status.status === 'fulfilled' ? status.value : null
-  bindings.value = known.status === 'fulfilled' ? items(known.value) : []
+  if (readSucceeded('health', status)) health.value = status.value
+  if (readSucceeded('bindings', known)) bindings.value = items(known.value)
   nextTick(observeMasonryCards)
 }
 
@@ -453,6 +468,7 @@ async function saveQqPreference(enabled: boolean) {
     const binding = await request<QQBinding>('/me/qq/preferences', 'PATCH', csrf, { enabled })
     if (!active) return
     qq.value = binding
+    delete readErrors.value.qq
     if (binding.bound && binding.enabled === enabled) feedback.value = '通知偏好已保存'
     else failure.value = '通知偏好未保存，请检查当前绑定状态。'
   } catch (ex) {
@@ -460,6 +476,7 @@ async function saveQqPreference(enabled: boolean) {
     if (!isUnauthorized(ex) && !isAccessExpired(ex) && active) {
       try {
         qq.value = await request<QQBinding>('/me/qq')
+        delete readErrors.value.qq
       } catch (readError) {
         if (isUnauthorized(readError)) showFailure(readError)
         else failure.value += ' 未能重新读取绑定状态。'
@@ -803,14 +820,16 @@ onBeforeUnmount(() => {
             <h2>QQ 通知</h2>
           </div>
           <span v-if="qq?.bound" class="tag-chip good">已绑定</span>
-          <span v-else-if="user.playerId" class="tag-chip">未绑定</span>
+          <span v-else-if="qq" class="tag-chip">未绑定</span>
         </div>
 
         <p v-if="!user.playerId" class="muted">绑定游戏 ID 后可关联 QQ。</p>
         <template v-else>
+          <p v-if="readErrors.qq" class="inline-warning" role="status">{{ readFailure('QQ 绑定状态', readErrors.qq, qq !== null) }}</p>
+          <p v-else-if="!qq" class="muted" role="status">正在读取 QQ 绑定状态…</p>
           <p v-if="qq?.botEnabled === false" class="muted">QQ 机器人已关闭。</p>
           <p v-else-if="qq?.bound && qq.available === false" class="inline-warning">这个 QQ 暂时无法接收通知。</p>
-          <p>{{ qq?.bound || qq?.maskedOpenId || qq?.nickname ? '已绑定 ' + (qq.nickname ?? qq.maskedOpenId ?? '') : '当前未绑定' }}</p>
+          <p v-if="qq">{{ qq.bound || qq.maskedOpenId || qq.nickname ? '已绑定 ' + (qq.nickname ?? qq.maskedOpenId ?? '') : '当前未绑定' }}</p>
 
           <div class="action-row">
             <button type="button" class="subtle-btn" :disabled="!qq || qq.botEnabled === false" @click="getQqCode">获取绑定码</button>
@@ -983,7 +1002,7 @@ onBeforeUnmount(() => {
               <UiIcon name="shield" :size="15" />
               <h2>告警群组</h2>
             </div>
-            <span class="count-chip">{{ qqGroups.length }} 个</span>
+            <span v-if="qqGroups" class="count-chip">{{ qqGroups.length }} 个</span>
           </div>
 
           <div v-if="qqBotDisabled" class="callout-banner fault" role="alert">
@@ -1026,7 +1045,8 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <ul v-if="qqGroups.length" class="settings-list">
+          <p v-if="readErrors.groups" class="inline-warning" role="status">{{ readFailure('告警群组', readErrors.groups, qqGroups !== null) }}</p>
+          <ul v-if="qqGroups?.length" class="settings-list">
             <li v-for="row in qqGroups" :key="row.id">
               <strong>{{ row.alias ?? row.name ?? row.maskedOpenId ?? 'QQ群' }}</strong>
               <span class="tag-chip" :class="row.enabled === false || row.available === false ? '' : qqRouteDisabled ? 'accent' : 'good'">
@@ -1042,7 +1062,9 @@ onBeforeUnmount(() => {
               <button type="button" class="small danger-quiet" @click="removeQqGroup(row)">移除</button>
             </li>
           </ul>
-          <p v-else class="muted" style="font-size: 12.5px">尚未登记 QQ 告警群。</p>
+          <p v-else-if="!readErrors.groups" class="muted" style="font-size: 12.5px">
+            {{ qqGroups ? '尚未登记 QQ 告警群。' : '正在读取告警群组…' }}
+          </p>
         </article>
 
         <article class="settings-card panel">
@@ -1054,6 +1076,7 @@ onBeforeUnmount(() => {
             <span v-if="parsedHealth?.status" class="tag-chip good">{{ parsedHealth.status }}</span>
           </div>
 
+          <p v-if="readErrors.config" class="inline-warning" role="status">{{ readFailure('运行配置', readErrors.config, config !== null) }}</p>
           <div v-if="config" class="form-stack">
             <p class="muted" style="font-size: 12.5px">更改本地监听端口后，需从新端口打开网页（如经反向代理或内网隧道转发，请同步更新上游端口）。</p>
             <label>网页端口<input v-model.number="port" type="number" min="1024" max="65535" step="1"></label>
@@ -1071,8 +1094,9 @@ onBeforeUnmount(() => {
               <span v-if="runtimeDirty" class="tag-chip accent">有未保存更改</span>
             </div>
           </div>
-          <p v-else class="muted">配置服务暂不可用。</p>
+          <p v-else-if="!readErrors.config" class="muted">正在读取运行配置…</p>
 
+          <p v-if="readErrors.health" class="inline-warning" role="status">{{ readFailure('运行状态', readErrors.health, health !== null) }}</p>
           <div v-if="parsedHealth" class="health-grid">
             <div class="health-tile">
               <span>存储引擎</span>
@@ -1149,23 +1173,27 @@ onBeforeUnmount(() => {
               <UiIcon name="shield" :size="15" />
               <h2>有效会话</h2>
             </div>
-            <span class="count-chip">{{ sessions.length }} 个</span>
+            <span v-if="sessions" class="count-chip">{{ sessions.length }} 个</span>
           </div>
 
-          <ul v-if="sessions.length" class="settings-list">
+          <p v-if="readErrors.sessions" class="inline-warning" role="status">{{ readFailure('会话列表', readErrors.sessions, sessions !== null) }}</p>
+          <ul v-if="sessions?.length" class="settings-list">
             <li v-for="session in sessions" :key="session.id">
               <strong>{{ session.username }}</strong>
               <time>{{ shortTime(session.expiresAt) }}</time>
               <button type="button" class="small danger-quiet" @click="revokeSession(session)">撤销</button>
             </li>
           </ul>
-          <p v-else class="muted" style="font-size: 12.5px">没有可显示的会话。</p>
+          <p v-else-if="!readErrors.sessions" class="muted" style="font-size: 12.5px">
+            {{ sessions ? '没有可显示的会话。' : '正在读取会话列表…' }}
+          </p>
 
-          <template v-if="bindings.length">
+          <template v-if="bindings?.length || readErrors.bindings">
             <div class="settings-card-head" style="padding-top: 8px; border-top: 1px solid var(--line)">
               <h2>玩家 QQ 绑定</h2>
             </div>
-            <ul class="settings-list">
+            <p v-if="readErrors.bindings" class="inline-warning" role="status">{{ readFailure('玩家 QQ 绑定列表', readErrors.bindings, bindings !== null) }}</p>
+            <ul v-if="bindings?.length" class="settings-list">
               <li v-for="binding in bindings" :key="binding.playerId">
                 <span class="mono" style="font-size: 12px">{{ binding.playerId }}</span>
                 <span class="muted">{{ binding.maskedOpenId ?? '—' }}</span>

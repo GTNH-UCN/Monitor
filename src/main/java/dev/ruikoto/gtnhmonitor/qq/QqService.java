@@ -489,7 +489,7 @@ public final class QqService implements AutoCloseable {
         gateway.step(now);
         try {
             if (resultWork != null) flushResult(now);
-            boolean replied = sendReply(now);
+            boolean replied = sendReply();
             if (!replied && faultSendingEnabled && !closing) dispatchFault();
             if (now >= nextStatus) {
                 pending = storage.execute(c -> QqStore.pendingCount(c, config.appId));
@@ -501,29 +501,43 @@ public final class QqService implements AutoCloseable {
         }
     }
 
-    private boolean sendReply(long now) throws Exception {
+    private boolean sendReply() throws Exception {
         if (!accountAvailable()) return false;
+        String app = config.appId;
         for (Iterator<Reply> iterator = replies.iterator(); iterator.hasNext();) {
             Reply reply = iterator.next();
+            long now = time.getAsLong();
             if (reply.expires <= now) {
                 iterator.remove();
                 continue;
             }
             if (reply.nextAt > now) continue;
-            Long readyAt = write(c -> {
+            ReplyDispatch dispatch = write(c -> {
                 if (!accountAvailable()) return null;
-                long allowedAt = QqStore.limitUntil(c, config, reply.target, now);
-                if (allowedAt <= now) QqStore.logDispatch(c, config.appId, reply.target, now);
-                return allowedAt;
+                long claimAt = time.getAsLong();
+                if (claimAt >= reply.expires) return new ReplyDispatch(reply.expires, 0);
+                long allowedAt = QqStore.limitUntil(c, config, reply.target, claimAt);
+                long id = allowedAt <= claimAt ? QqStore.logDispatch(c, app, reply.target, claimAt) : 0;
+                return new ReplyDispatch(allowedAt, id);
             });
-            if (readyAt == null || !accountAvailable()) return false;
-            if (readyAt > now) {
-                reply.nextAt = readyAt;
+            if (dispatch == null) return false;
+            if (dispatch.id == 0) {
+                if (dispatch.readyAt >= reply.expires) iterator.remove();
+                else reply.nextAt = dispatch.readyAt;
+                continue;
+            }
+            long sendAt = time.getAsLong();
+            boolean canSend = accountAvailable();
+            if (!canSend || sendAt >= reply.expires) {
+                write(c -> {
+                    QqStore.releaseReplyDispatch(c, app, dispatch.id);
+                    return null;
+                });
+                if (!canSend) return false;
+                iterator.remove();
                 continue;
             }
             iterator.remove();
-            long sendAt = time.getAsLong();
-            if (sendAt >= reply.expires) continue;
             SendResult result = transport.send(reply.target, reply.content, reply.messageId, sendAt);
             if (result.state == SendResult.State.RETRY && ++reply.attempts < 4) {
                 // 仅在平台明确未送达时，用原消息 ID 在回复有效期内退避重试。
@@ -785,6 +799,17 @@ public final class QqService implements AutoCloseable {
             this.messageId = messageId;
             this.content = content;
             this.expires = expires;
+        }
+    }
+
+    private static final class ReplyDispatch {
+
+        final long readyAt;
+        final long id;
+
+        ReplyDispatch(long readyAt, long id) {
+            this.readyAt = readyAt;
+            this.id = id;
         }
     }
 

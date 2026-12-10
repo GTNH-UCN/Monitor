@@ -269,8 +269,9 @@ const hiddenNonRemovedCount = computed(() =>
   machines.value.filter(m => lower(m.availability) !== 'removed' && hiddenReason(m) !== '').length,
 )
 const unloadedCount = computed(() => {
-  if (!overview.value) return null
-  return Math.max(0, overview.value.discovered - overview.value.loaded)
+  if (overview.value?.unloaded != null) return overview.value.unloaded
+  if (!machines.value.length && overview.value?.discovered !== 0) return null
+  return machines.value.filter(machine => lower(machine.availability) === 'unloaded').length
 })
 const browserDimensions = computed(() => [...new Set(machines.value.map(machine => machine.dimension))].sort((a, b) => a - b))
 const browserModels = computed(() => machineModelOptions(machines.value))

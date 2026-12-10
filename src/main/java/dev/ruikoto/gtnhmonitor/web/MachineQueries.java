@@ -40,6 +40,7 @@ final class MachineQueries {
         Collection<JsonObject> rows = index().values();
         int discovered = 0;
         int loaded = 0;
+        int unloaded = 0;
         int running = 0;
         int faulted = 0;
         long observedAt = 0;
@@ -48,12 +49,14 @@ final class MachineQueries {
             if (matches(row, "availability", "removed")) continue;
             discovered++;
             if (matches(row, "availability", "loaded")) loaded++;
+            if (matches(row, "availability", "unloaded")) unloaded++;
             if (matches(row, "activity", "running") && matches(row, "availability", "loaded")) running++;
             if (matches(row, "activity", "faulted") || !string(row, "faultKind").isEmpty()) faulted++;
         }
         JsonObject result = new JsonObject();
         result.addProperty("discovered", discovered);
         result.addProperty("loaded", loaded);
+        result.addProperty("unloaded", unloaded);
         result.addProperty("running", running);
         result.addProperty("faulted", faulted);
         result.addProperty("updatedAt", observedAt);
