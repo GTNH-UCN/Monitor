@@ -58,8 +58,34 @@ const deliveryCodeLabels: Record<string, string> = {
 }
 
 export const lower = (value?: string | null) => value?.toLowerCase() ?? ''
-export const machineName = (machine: Machine) => machine.alias || machine.display?.name || machine.name || '未知机器'
-export const machineModelLabel = (machine: Machine) => machine.display?.name || machine.name || '未知机器'
+export function machineOriginalName(machine: Machine) {
+  return machine.display?.name?.trim() || machine.name?.trim() || ''
+}
+export function machineAliasWithOriginal(alias?: string | null, original?: string | null) {
+  const cleanAlias = alias?.trim() || ''
+  const cleanOriginal = original?.trim() || ''
+  if (!cleanAlias) return cleanOriginal || '未知机器'
+  if (!cleanOriginal || cleanOriginal === cleanAlias
+    || cleanAlias.endsWith(`(${cleanOriginal})`)
+    || cleanAlias.endsWith(`（${cleanOriginal}）`)) {
+    return cleanAlias
+  }
+  return `${cleanAlias} (${cleanOriginal})`
+}
+export function machineNameParts(machine: Machine): { primary: string; original: string } {
+  const cleanAlias = machine.alias?.trim() || ''
+  const cleanOriginal = machineOriginalName(machine)
+  if (!cleanAlias) return { primary: cleanOriginal || '未知机器', original: '' }
+  if (!cleanOriginal || cleanOriginal === cleanAlias
+    || cleanAlias.endsWith(`(${cleanOriginal})`)
+    || cleanAlias.endsWith(`（${cleanOriginal}）`)) {
+    return { primary: cleanAlias, original: '' }
+  }
+  return { primary: cleanAlias, original: cleanOriginal }
+}
+export const machineName = (machine: Machine) =>
+  machineAliasWithOriginal(machine.alias, machineOriginalName(machine))
+export const machineModelLabel = (machine: Machine) => machineOriginalName(machine) || '未知机器'
 export function machineModelKey(machine: Machine) {
   if (machine.modelKey) return machine.modelKey
   if (machine.metaId != null) return 'meta:' + machine.metaId

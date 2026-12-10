@@ -642,19 +642,35 @@ final class MonitorRuntime implements AutoCloseable {
         }
     }
 
+    static String formatMachineName(String alias, String original) {
+        String cleanAlias = alias == null ? "" : alias.trim();
+        String cleanOriginal = original == null ? "" : original.trim();
+        if (cleanAlias.isEmpty()) return cleanOriginal;
+        if (cleanOriginal.isEmpty() || cleanOriginal.equals(cleanAlias)
+            || cleanAlias.endsWith("(" + cleanOriginal + ")")
+            || cleanAlias.endsWith("（" + cleanOriginal + "）")) {
+            return cleanAlias;
+        }
+        return cleanAlias + " (" + cleanOriginal + ")";
+    }
+
     String resolveMachineName(MachineSnapshot machine) {
         MonitorHistory.Labels label = labels.get(machine.machineId);
-        if (label != null && label.alias != null && !label.alias.trim().isEmpty()) return label.alias.trim();
+        String original = null;
         DisplayAssets catalog = assets;
         if (catalog != null) {
             try {
                 String localized = catalog.machine(machine.metaId, machineLocalNameKey(machine.metaId)).name;
-                if (localized != null && !localized.trim().isEmpty()) return localized.trim();
+                if (localized != null && !localized.trim().isEmpty()) original = localized.trim();
             } catch (IOException ex) {
                 LOG.warn("查询机器中文名失败，回退至服务端名称", ex);
             }
         }
-        if (machine.name != null && !machine.name.trim().isEmpty()) return machine.name.trim();
+        if (original == null && machine.name != null && !machine.name.trim().isEmpty()) {
+            original = machine.name.trim();
+        }
+        String formatted = formatMachineName(label != null ? label.alias : null, original);
+        if (!formatted.isEmpty()) return formatted;
         return "meta:" + machine.metaId;
     }
 

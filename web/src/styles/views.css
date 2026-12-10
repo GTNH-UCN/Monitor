@@ -5,6 +5,7 @@
   position: sticky;
   top: 0;
   z-index: 40;
+  padding-top: env(safe-area-inset-top, 0px);
   background: var(--header-bg);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -163,7 +164,7 @@
 .main-view {
   max-width: 1640px;
   margin: 0 auto;
-  padding: 16px 24px 28px;
+  padding: 16px 24px calc(28px + env(safe-area-inset-bottom, 0px));
   display: grid;
   gap: 14px;
 }
@@ -602,6 +603,12 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.card-original-name,
+.detail-original-name {
+  font-weight: 450;
+  color: var(--muted);
 }
 
 .card-sub {

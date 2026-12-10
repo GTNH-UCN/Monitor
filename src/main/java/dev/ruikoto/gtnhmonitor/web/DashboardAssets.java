@@ -26,8 +26,7 @@ final class DashboardAssets {
             }
             String path = exchange.getRequestURI().getRawPath();
             if (path.equals("/")) path = "/index.html";
-            if (!(path.equals("/index.html")
-                || (path.matches("/assets/[A-Za-z0-9_.-]{1,200}") && !path.contains("..")))) {
+            if (!isAllowedAssetPath(path)) {
                 exchange.sendResponseHeaders(404, -1);
                 return;
             }
@@ -43,8 +42,7 @@ final class DashboardAssets {
                     + "form-action 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'");
             headers.set("X-Content-Type-Options", "nosniff");
             headers.set("Referrer-Policy", "no-referrer");
-            headers.set("Cache-Control",
-                path.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache");
+            headers.set("Cache-Control", cacheControl(path));
             headers.set("ETag", asset.etag);
             if (asset.compressible) headers.set("Vary", "Accept-Encoding");
 
@@ -93,9 +91,30 @@ final class DashboardAssets {
         }
     }
 
+    private static boolean isAllowedAssetPath(String path) {
+        if (path.equals("/index.html")
+            || path.equals("/manifest.webmanifest")
+            || path.equals("/sw.js")
+            || path.equals("/favicon.svg")
+            || path.equals("/apple-touch-icon.png")) {
+            return true;
+        }
+        return !path.contains("..")
+            && (path.matches("/assets/[A-Za-z0-9_.-]{1,200}") || path.matches("/icons/[A-Za-z0-9_.-]{1,200}"));
+    }
+
+    private static String cacheControl(String path) {
+        if (path.startsWith("/assets/")) return "public, max-age=31536000, immutable";
+        if (path.startsWith("/icons/") || path.equals("/favicon.svg") || path.equals("/apple-touch-icon.png")) {
+            return "public, max-age=86400";
+        }
+        return "no-cache";
+    }
+
     private static boolean isTextAsset(String path) {
         String lower = path.toLowerCase(Locale.ROOT);
-        return lower.endsWith(".html") || lower.endsWith(".js") || lower.endsWith(".css") || lower.endsWith(".svg");
+        return lower.endsWith(".html") || lower.endsWith(".js") || lower.endsWith(".css") || lower.endsWith(".svg")
+            || lower.endsWith(".webmanifest") || lower.endsWith(".json");
     }
 
     private static String mime(String path) {
@@ -104,9 +123,12 @@ final class DashboardAssets {
             case "html": return "text/html; charset=utf-8";
             case "css": return "text/css; charset=utf-8";
             case "js": return "application/javascript; charset=utf-8";
+            case "webmanifest": return "application/manifest+json; charset=utf-8";
+            case "json": return "application/json; charset=utf-8";
             case "png": return "image/png";
             case "webp": return "image/webp";
             case "svg": return "image/svg+xml";
+            case "ico": return "image/x-icon";
             case "woff2": return "font/woff2";
             default: return "application/octet-stream";
         }

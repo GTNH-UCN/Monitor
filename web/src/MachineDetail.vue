@@ -6,7 +6,7 @@ import {
 } from './api'
 import {
   coordinates, dimensionName, duration, faultEndLabel, faultId, faultKindName, faultName, isAccountBound,
-  lower, machineHasFault, machineName, machineState, missingBindingsText, progressPercent,
+  lower, machineHasFault, machineNameParts, machineState, missingBindingsText, progressPercent,
   quantity, resourceIcon, shortTime, stateName, teleportCommand,
 } from './display'
 import AssetIcon from './components/AssetIcon.vue'
@@ -80,7 +80,7 @@ watch(() => props.machine.machineId, () => {
 onBeforeUnmount(() => { active = false })
 
 const state = computed(() => machineState(props.machine))
-const localizedName = computed(() => props.machine.display?.name || props.machine.name)
+const nameParts = computed(() => machineNameParts(props.machine))
 const icon = computed(() => resourceIcon(props.machine, props.iconPack))
 const removedRemaining = computed(() => {
   if (lower(props.machine.availability) !== 'removed') return ''
@@ -270,14 +270,16 @@ async function teleport() {
       <AssetIcon :src="icon" size="xl" fallback="machine" eager />
       <div class="detail-hero-info">
         <div class="detail-hero-top">
-          <h2>{{ machineName(machine) }}</h2>
+          <h2>
+            <template v-if="nameParts.original">{{ nameParts.primary }}<span class="detail-original-name"> ({{ nameParts.original }})</span></template>
+            <template v-else>{{ nameParts.primary }}</template>
+          </h2>
           <span class="state-pill" :data-state="state">{{ stateName(state) }}</span>
           <span v-if="machineHasFault(machine) && machine.faultKind" class="tag-chip fault">
             {{ faultKindName(machine.faultKind) }}
           </span>
         </div>
         <div class="detail-subtitle">
-          <span v-if="machine.alias && machine.alias !== localizedName">{{ localizedName }}</span>
           <span v-if="machine.metaId != null" class="tag-chip mono">GT #{{ machine.metaId }}</span>
           <span v-if="groupLabel" class="tag-chip accent">{{ groupLabel }}</span>
           <span v-if="energyKind === 'eu'" class="tag-chip eu">

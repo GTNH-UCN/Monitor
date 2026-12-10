@@ -12,6 +12,7 @@ import {
 } from './display'
 import SearchableSelect, { type SelectOption } from './components/SearchableSelect.vue'
 import UiIcon from './components/UiIcon.vue'
+import { canInstall, installing, installPwa, isStandalone } from './pwa'
 
 type Theme = 'dark' | 'light' | 'custom'
 type Session = { id: string; username: string; createdAt: number; expiresAt: number }
@@ -767,6 +768,23 @@ onBeforeUnmount(() => {
             @input="$emit('split', Number(($event.target as HTMLInputElement).value))"
           >
         </label>
+
+        <div class="action-row" style="justify-content: space-between; padding-top: 8px; border-top: 1px solid var(--line)">
+          <span class="muted" style="font-size: 12.5px">桌面应用 (PWA)</span>
+          <span v-if="isStandalone" class="tag-chip good">已以独立应用运行</span>
+          <button
+            v-else-if="canInstall"
+            type="button"
+            class="small subtle-btn"
+            :disabled="installing"
+            @click="installPwa"
+          >
+            {{ installing ? '正在拉起安装…' : '安装应用' }}
+          </button>
+          <span v-else class="subtle" style="font-size: 12px; text-align: right">
+            在浏览器菜单中选择「安装应用」或「添加到主屏幕」即可独立窗口打开
+          </span>
+        </div>
       </article>
 
       <article v-if="user" class="settings-card panel">

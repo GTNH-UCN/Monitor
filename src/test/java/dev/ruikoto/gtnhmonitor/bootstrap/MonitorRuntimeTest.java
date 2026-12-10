@@ -381,6 +381,17 @@ class MonitorRuntimeTest {
         }
     }
 
+    @Test
+    void formatsMachineAliasWithOriginalNameWithoutDuplication() {
+        assertEquals("石油蒸馏 (进阶蒸馏室)", MonitorRuntime.formatMachineName("石油蒸馏", "进阶蒸馏室"));
+        assertEquals("进阶蒸馏室", MonitorRuntime.formatMachineName(null, "进阶蒸馏室"));
+        assertEquals("进阶蒸馏室", MonitorRuntime.formatMachineName("  ", "进阶蒸馏室"));
+        assertEquals("进阶蒸馏室", MonitorRuntime.formatMachineName("进阶蒸馏室", "进阶蒸馏室"));
+        assertEquals("石油蒸馏 (进阶蒸馏室)", MonitorRuntime.formatMachineName("石油蒸馏 (进阶蒸馏室)", "进阶蒸馏室"));
+        assertEquals("石油蒸馏（进阶蒸馏室）", MonitorRuntime.formatMachineName("石油蒸馏（进阶蒸馏室）", "进阶蒸馏室"));
+        assertEquals("自定义台", MonitorRuntime.formatMachineName("自定义台", null));
+    }
+
     private static MachineSnapshot machine(UUID world, int position, long now) {
         return new MachineSnapshot(UUID.randomUUID(), world, 0, position, 64, 0, 301, "Macerator",
             "fixture.BasicMachine", Availability.LOADED, Activity.RUNNING, true, null, EnergyKind.EU, now,

@@ -212,9 +212,11 @@ final class RuntimeDashboard implements DashboardBackend {
                     MonitorHistory.Rank rank = statistics.machineRanks.get(i);
                     JsonObject row = ranks.get(i).getAsJsonObject();
                     row.addProperty("machinePresent", runtime.live().containsKey(rank.machineId));
-                    if (rank.displayMetaId != null) {
-                        row.addProperty("name", displayName(rank.displayMetaId, rank.name));
-                    }
+                    String original = rank.displayMetaId != null
+                        ? displayName(rank.displayMetaId, rank.originalName)
+                        : rank.originalName;
+                    String formatted = MonitorRuntime.formatMachineName(rank.alias, original);
+                    if (!formatted.isEmpty()) row.addProperty("name", formatted);
                 }
                 return Response.ok(result);
             }
@@ -332,8 +334,9 @@ final class RuntimeDashboard implements DashboardBackend {
         row.remove("acknowledgedBy");
         MachineSnapshot current = runtime.live().get(fault.machineId);
         MonitorHistory.Labels label = runtime.labels().get(fault.machineId);
-        row.addProperty("machineName", label != null && label.alias != null && !label.alias.trim().isEmpty()
-            ? label.alias.trim() : displayName(fault.metaId, fault.name));
+        String original = displayName(fault.metaId, fault.name);
+        String formatted = MonitorRuntime.formatMachineName(label != null ? label.alias : null, original);
+        row.addProperty("machineName", formatted.isEmpty() ? original : formatted);
         row.addProperty("availability", current == null ? "UNKNOWN" : current.availability.name());
         row.addProperty("machinePresent", current != null);
         boolean silenced = false;

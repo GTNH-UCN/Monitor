@@ -39,6 +39,7 @@ GTNH Monitor 内置 HTTP 服务 (127.0.0.1:18080)
    - 建议开启合适的 Session Duration（如 7 天或 30 天），减少日常重登频次；外层授权过期时，前端会自动识别 `302` 重定向或 HTML 登录页并提示「刷新重新验证」，不会误清空站内登录态。
 4. **缓存规则（推荐）**：
    - `/assets/*` 与 `/api/v1/resources/*`（内容哈希不可变静态文件与图标）：允许边缘缓存，尊重源站 `Cache-Control: public, max-age=31536000, immutable`。
+   - `/manifest.webmanifest` 与 `/sw.js`：保持默认遵循源站 `Cache-Control: no-cache`，切勿强制设为 `immutable`，以免前端升级后 PWA 清单与 Service Worker 无法及时刷新。
    - `/api/v1/*` 其余接口：保持默认不缓存（Bypass），由浏览器与源站直接协商弱 ETag/`304`。
 
 ---

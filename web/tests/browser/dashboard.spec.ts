@@ -1613,3 +1613,155 @@ test('外层 Cloudflare Access 授权过期时保留提示，已发出的旧轮�
   await expect(refresh).toBeDisabled()
   await expect(alert.getByRole('button', { name: '刷新重新验证' })).toBeVisible()
 })
+
+test('命名机器在看板、详情、故障和历史弹窗中均附带原名，且编辑框保留纯别名', async ({ page }) => {
+  await mockMonitor(page)
+  const aliased = {
+    ...machine,
+    machineId: '55555555-5555-4555-8555-000000000001',
+    metaId: 1126,
+    name: 'Advanced Distillery',
+    display: { name: '进阶蒸馏室' },
+    alias: '石油蒸馏',
+  }
+  const aliasedFault = {
+    ...fault,
+    id: 91,
+    machineId: aliased.machineId,
+    machineName: '石油蒸馏 (进阶蒸馏室)',
+    gtReason: 'distillery_stalled',
+  }
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: [aliased] } }))
+  await page.route('**/api/v1/machines/' + aliased.machineId, route => route.fulfill({ json: aliased }))
+  await page.route('**/api/v1/machines/' + aliased.machineId + '/history*', route => route.fulfill({ json: { buckets: [] } }))
+  await page.route('**/api/v1/faults?*', route => route.fulfill({ json: { items: [aliasedFault] } }))
+  await page.route('**/api/v1/faults/91', route => route.fulfill({ json: aliasedFault }))
+
+  await page.goto('/')
+  const card = page.locator('.machine-card')
+  await expect(card.locator('.card-name')).toHaveText('石油蒸馏 (进阶蒸馏室)')
+  await card.click()
+
+  const detail = page.getByRole('region', { name: '机器详情' })
+  await expect(detail.getByRole('heading', { name: '石油蒸馏 (进阶蒸馏室)' })).toBeVisible()
+  // 副标题不重复显示原名
+  await expect(detail.locator('.detail-subtitle')).not.toContainText('进阶蒸馏室')
+
+  await detail.getByRole('button', { name: '编辑', exact: true }).click()
+  await expect(detail.getByLabel('别名')).toHaveValue('石油蒸馏')
+  await detail.getByRole('button', { name: '取消', exact: true }).click()
+
+  await detail.getByRole('button', { name: '查看完整记录' }).click()
+  const modal = page.getByRole('dialog')
+  await expect(modal.getByRole('heading', { name: /石油蒸馏 \(进阶蒸馏室\).*完整运行与故障记录/ })).toBeVisible()
+  await modal.getByRole('button', { name: '关闭', exact: true }).click()
+
+  await page.getByRole('navigation').getByRole('button', { name: /当前故障/ }).click()
+  await expect(page.getByRole('region', { name: '故障列表' }).getByText(/石油蒸馏 \(进阶蒸馏室\)/)).toBeVisible()
+})
+
+test('收藏机器在常规、按型号聚合模式下靠前排列，附近模式保持物理距离顺序', async ({ page }) => {
+  await mockMonitor(page, true)
+  const boiler = {
+    ...machine, machineId: '66666666-6666-4666-8666-000000000001',
+    metaId: 201, name: '大型青铜锅炉', display: { name: '大型青铜锅炉' }, x: 100, y: 64, z: 100,
+  }
+  const distA = {
+    ...machine, machineId: '66666666-6666-4666-8666-000000000002',
+    metaId: 301, name: '进阶蒸馏室', display: { name: '进阶蒸馏室' }, alias: 'A 蒸馏', x: 104, y: 64, z: 100,
+  }
+  const distB = {
+    ...machine, machineId: '66666666-6666-4666-8666-000000000003',
+    metaId: 301, name: '进阶蒸馏室', display: { name: '进阶蒸馏室' }, alias: 'Z 石油蒸馏', x: 120, y: 64, z: 100,
+  }
+  const centA = {
+    ...machine, machineId: '66666666-6666-4666-8666-000000000004',
+    metaId: 362, name: '进阶离心机', display: { name: '进阶离心机' }, alias: '甲离心机', x: 108, y: 64, z: 100,
+  }
+  const centB = {
+    ...machine, machineId: '66666666-6666-4666-8666-000000000005',
+    metaId: 362, name: '进阶离心机', display: { name: '进阶离心机' }, alias: '乙离心机', x: 112, y: 64, z: 100,
+  }
+  const fleet = [boiler, distA, distB, centA, centB]
+  const favSet = new Set<string>([distB.machineId])
+
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: fleet } }))
+  await page.route('**/api/v1/me/favorites', route => route.fulfill({ json: [...favSet] }))
+  await page.route('**/api/v1/me/favorites/*', route => {
+    const id = route.request().url().split('/').pop()!
+    if (route.request().method() === 'PUT') favSet.add(id)
+    else favSet.delete(id)
+    return route.fulfill({ status: 204 })
+  })
+  await page.route('**/api/v1/me/location', route => route.fulfill({
+    json: { dimension: 0, x: 100, y: 64, z: 100, observedAt: Date.now() },
+  }))
+
+  await page.goto('/')
+  // 常规视图：已收藏的 Z 石油蒸馏排在最前面
+  await expect(page.locator('.machine-card .card-name').first()).toHaveText('Z 石油蒸馏 (进阶蒸馏室)')
+
+  // 按型号聚合模式：含收藏的「进阶蒸馏室」组靠前排，且组内收藏的 Z 石油蒸馏排在 A 蒸馏前面
+  await page.getByRole('button', { name: '按型号聚合' }).click()
+  const headers = page.locator('.model-group-header')
+  await expect(headers).toHaveCount(2)
+  await expect(headers.nth(0)).toContainText('进阶蒸馏室')
+  await expect(headers.nth(0)).toContainText('1 收藏')
+  await expect(headers.nth(1)).toContainText('进阶离心机')
+  await headers.nth(0).click()
+  await expect(page.locator('.model-group-card').first().locator('.card-name')).toHaveText([
+    'Z 石油蒸馏 (进阶蒸馏室)',
+    'A 蒸馏 (进阶蒸馏室)',
+  ])
+
+  // 取消蒸馏室收藏并收藏单台「大型青铜锅炉」：青铜锅炉排在未收藏多台组之前
+  await page.getByRole('button', { name: '取消收藏 Z 石油蒸馏 (进阶蒸馏室)' }).click()
+  await page.getByRole('button', { name: '收藏 大型青铜锅炉' }).click()
+  const children = page.locator('.model-groups > *')
+  await expect(children.first()).toContainText('大型青铜锅炉')
+
+  // 切回普通视图并开启「附近机器」：即使大型青铜锅炉与远处设备收藏，仍保持严格物理距离排序
+  await page.getByRole('button', { name: '按型号聚合' }).click()
+  await expect(page.getByRole('button', { name: '取消收藏 大型青铜锅炉', exact: true })).toBeVisible()
+  // 同时收藏最远的 Z 石油蒸馏 (x=120)
+  await page.getByRole('button', { name: '收藏 Z 石油蒸馏 (进阶蒸馏室)', exact: true }).click()
+  await expect(page.getByRole('button', { name: '取消收藏 Z 石油蒸馏 (进阶蒸馏室)', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '附近机器' }).click()
+  await page.getByRole('region', { name: '附近机器定位筛选' }).getByRole('button', { name: '32 格', exact: true }).click()
+  await expect(page.locator('.machine-card .card-name')).toHaveText([
+    '大型青铜锅炉',
+    'A 蒸馏 (进阶蒸馏室)',
+    '甲离心机 (进阶离心机)',
+    '乙离心机 (进阶离心机)',
+    'Z 石油蒸馏 (进阶蒸馏室)',
+  ])
+})
+
+test('支持 PWA manifest、Service Worker、动态 theme-color 与移动端无溢出', async ({ page }) => {
+  await mockMonitor(page, false)
+  await page.setViewportSize({ width: 390, height: 870 })
+  await page.goto('/')
+
+  const manifestLink = page.locator('link[rel="manifest"]')
+  await expect(manifestLink).toHaveAttribute('href', '/manifest.webmanifest')
+  await expect(manifestLink).toHaveAttribute('crossorigin', 'use-credentials')
+  await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#0d0f12')
+
+  await page.getByRole('button', { name: '浅色' }).click()
+  await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#f3f5f8')
+
+  const manifestResp = await page.request.get('/manifest.webmanifest')
+  expect(manifestResp.status()).toBe(200)
+  const manifest = await manifestResp.json()
+  expect(manifest.display).toBe('standalone')
+  expect(manifest.name).toBe('GTNH 机器监测')
+  expect(manifest.icons.some((i: { purpose?: string }) => i.purpose === 'maskable')).toBe(true)
+
+  const swResp = await page.request.get('/sw.js')
+  expect(swResp.status()).toBe(200)
+  expect(await swResp.text()).toContain('gtnh-monitor-static-v1')
+
+  await page.getByRole('navigation').getByRole('button', { name: '设置' }).click()
+  await expect(page.getByText('桌面应用 (PWA)')).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+})

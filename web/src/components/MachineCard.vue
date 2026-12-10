@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { IconPack, Machine } from '../api'
 import {
-  dimensionName, faultKindName, lower, machineHasFault, machineName, machineState,
+  dimensionName, faultKindName, lower, machineHasFault, machineName, machineNameParts, machineState,
   progressPercent, quantity, resourceIcon, stateName,
 } from '../display'
 import AssetIcon from './AssetIcon.vue'
@@ -31,6 +31,7 @@ const alertBadge = computed(() => {
   return faultKindName(props.machine.faultKind)
 })
 const title = computed(() => machineName(props.machine))
+const nameParts = computed(() => machineNameParts(props.machine))
 const icon = computed(() => resourceIcon(props.machine, props.iconPack))
 const progress = computed(() => lower(props.machine.availability) === 'loaded' ? progressPercent(props.machine) : null)
 const energyKind = computed(() => lower(props.machine.energyKind))
@@ -61,7 +62,10 @@ const distanceText = computed(() => {
         <div class="card-head">
           <AssetIcon :src="icon" size="lg" fallback="machine" />
           <div class="card-title-group">
-            <strong class="card-name" :title="title">{{ title }}</strong>
+            <strong class="card-name" :title="title">
+              <template v-if="nameParts.original">{{ nameParts.primary }}<span class="card-original-name"> ({{ nameParts.original }})</span></template>
+              <template v-else>{{ nameParts.primary }}</template>
+            </strong>
             <span class="card-sub">
               <span class="card-dim">{{ dimensionName(machine.dimension) }}</span>
               <span v-if="distanceText" class="tag-chip distance-chip">{{ distanceText }}</span>
@@ -93,7 +97,10 @@ const distanceText = computed(() => {
       <template v-else>
         <AssetIcon :src="icon" size="md" fallback="machine" />
         <div class="card-title-group">
-          <strong class="card-name" :title="title">{{ title }}</strong>
+          <strong class="card-name" :title="title">
+            <template v-if="nameParts.original">{{ nameParts.primary }}<span class="card-original-name"> ({{ nameParts.original }})</span></template>
+            <template v-else>{{ nameParts.primary }}</template>
+          </strong>
           <span class="card-sub">
             <span class="card-dim">{{ dimensionName(machine.dimension) }}</span>
             <span v-if="distanceText" class="tag-chip distance-chip">{{ distanceText }}</span>

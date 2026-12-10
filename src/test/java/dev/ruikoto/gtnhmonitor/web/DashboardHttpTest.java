@@ -226,6 +226,32 @@ class DashboardHttpTest {
             assertEquals(304, cached.status);
             assertEquals(0, cached.body.length);
             assertEquals(404, rawCall(root, "GET", "/assets/..", Collections.emptyMap()).status);
+            assertEquals(404, rawCall(root, "GET", "/icons/..", Collections.emptyMap()).status);
+
+            RawResult manifest = rawCall(root, "GET", "/manifest.webmanifest", Collections.singletonMap("Accept-Encoding", "gzip"));
+            assertEquals(200, manifest.status);
+            assertEquals("application/manifest+json; charset=utf-8", manifest.headers.get("content-type"));
+            assertEquals("no-cache", manifest.headers.get("cache-control"));
+
+            RawResult sw = rawCall(root, "GET", "/sw.js", Collections.singletonMap("Accept-Encoding", "gzip"));
+            assertEquals(200, sw.status);
+            assertEquals("application/javascript; charset=utf-8", sw.headers.get("content-type"));
+            assertEquals("no-cache", sw.headers.get("cache-control"));
+
+            RawResult favicon = rawCall(root, "GET", "/favicon.svg", Collections.emptyMap());
+            assertEquals(200, favicon.status);
+            assertEquals("image/svg+xml", favicon.headers.get("content-type"));
+            assertEquals("public, max-age=86400", favicon.headers.get("cache-control"));
+
+            for (String iconPath : new String[] {
+                "/apple-touch-icon.png", "/icons/icon-192.png", "/icons/icon-512.png", "/icons/icon-maskable-512.png"
+            }) {
+                RawResult icon = rawCall(root, "GET", iconPath, Collections.emptyMap());
+                assertEquals(200, icon.status, iconPath);
+                assertEquals("image/png", icon.headers.get("content-type"), iconPath);
+                assertEquals("public, max-age=86400", icon.headers.get("cache-control"), iconPath);
+                assertTrue(icon.body.length > 0, iconPath);
+            }
         }
     }
 

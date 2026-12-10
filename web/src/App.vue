@@ -98,9 +98,14 @@ watch(nearbyRadius, value => save('nearbyRadius', String(value)))
 
 function syncBodyBackground() {
   if (typeof document === 'undefined') return
-  if (theme.value === 'light') document.body.style.background = '#f3f5f8'
-  else if (theme.value === 'custom') document.body.style.background = palette.value.background
-  else document.body.style.background = '#0d0f12'
+  const color = theme.value === 'light'
+    ? '#f3f5f8'
+    : theme.value === 'custom'
+      ? palette.value.background
+      : '#0d0f12'
+  document.body.style.background = color
+  const themeColorMeta = document.querySelector('meta[name="theme-color"]')
+  if (themeColorMeta) themeColorMeta.setAttribute('content', color)
 }
 watch([theme, palette], syncBodyBackground, { immediate: true, deep: true })
 
@@ -383,7 +388,9 @@ function resetMachineFilters() {
 
 function knownMachineName(id: string, storedName?: string) {
   const machine = machineMap.value.get(id)
-  return machine?.alias || machine?.display?.name || storedName || machine?.name || '机器 ' + id.slice(0, 8)
+  if (!machine) return storedName || '机器 ' + id.slice(0, 8)
+  if (machine.alias?.trim() || machine.display?.name?.trim()) return machineName(machine)
+  return storedName || machineName(machine)
 }
 
 function hasMachineSnapshot(row: { machineId: string; machinePresent?: boolean; availability?: string }) {
@@ -454,7 +461,10 @@ const visibleMachines = computed(() => {
       const dl = machineDistance(left) ?? Number.POSITIVE_INFINITY
       const dr = machineDistance(right) ?? Number.POSITIVE_INFINITY
       if (Math.abs(dl - dr) > 1e-4) return dl - dr
+      return machineName(left).localeCompare(machineName(right), 'zh-CN')
     }
+    const favDiff = Number(favorites.value.has(right.machineId)) - Number(favorites.value.has(left.machineId))
+    if (favDiff) return favDiff
     if (order.value === 'recent') return right.observedAt - left.observedAt
     if (order.value === 'status') {
       const comparison = machineState(left).localeCompare(machineState(right))
@@ -469,6 +479,7 @@ interface ModelBucket {
   label: string
   icon?: string
   items: Machine[]
+  favorites: number
   running: number
   faulted: number
   blocked: number
@@ -482,6 +493,8 @@ function modelBucketKey(machine: Machine) {
   return machineModelKey(machine) || `name:${label}`
 }
 
+const isDistanceOrder = computed(() => order.value === 'distance' && Boolean(nearbyAnchor.value))
+
 const groupedMachines = computed<ModelBucket[]>(() => {
   const map = new Map<string, ModelBucket>()
   for (const machine of visibleMachines.value) {
@@ -489,10 +502,11 @@ const groupedMachines = computed<ModelBucket[]>(() => {
     const key = modelBucketKey(machine)
     let bucket = map.get(key)
     if (!bucket) {
-      bucket = { key, label, icon: resourceIcon(machine, iconPack.value), items: [], running: 0, faulted: 0, blocked: 0, idle: 0, unloaded: 0, hidden: 0 }
+      bucket = { key, label, icon: resourceIcon(machine, iconPack.value), items: [], favorites: 0, running: 0, faulted: 0, blocked: 0, idle: 0, unloaded: 0, hidden: 0 }
       map.set(key, bucket)
     }
     bucket.items.push(machine)
+    if (favorites.value.has(machine.machineId)) bucket.favorites++
     const st = machineState(machine)
     if (hiddenReason(machine)) bucket.hidden++
     if (machineHasFault(machine)) bucket.faulted++
@@ -501,7 +515,7 @@ const groupedMachines = computed<ModelBucket[]>(() => {
     else if (st === 'idle') bucket.idle++
     else if (st === 'unloaded') bucket.unloaded++
   }
-  if (order.value === 'distance' && nearbyAnchor.value) {
+  if (isDistanceOrder.value) {
     return [...map.values()].sort((a, b) => {
       const da = machineDistance(a.items[0]) ?? Number.POSITIVE_INFINITY
       const db = machineDistance(b.items[0]) ?? Number.POSITIVE_INFINITY
@@ -509,7 +523,34 @@ const groupedMachines = computed<ModelBucket[]>(() => {
       return a.label.localeCompare(b.label, 'zh-CN')
     })
   }
-  return [...map.values()].sort((a, b) => b.items.length - a.items.length || a.label.localeCompare(b.label, 'zh-CN'))
+  return [...map.values()].sort((a, b) =>
+    (Number(b.favorites > 0) - Number(a.favorites > 0))
+    || (b.items.length - a.items.length)
+    || a.label.localeCompare(b.label, 'zh-CN'),
+  )
+})
+
+const groupedRenderSections = computed(() => {
+  const all = groupedMachines.value
+  if (isDistanceOrder.value) {
+    return [{
+      key: 'distance',
+      groups: all.filter(b => b.items.length > 1),
+      singles: all.filter(b => b.items.length === 1),
+    }]
+  }
+  return [
+    {
+      key: 'fav',
+      groups: all.filter(b => b.items.length > 1 && b.favorites > 0),
+      singles: all.filter(b => b.items.length === 1 && b.favorites > 0),
+    },
+    {
+      key: 'rest',
+      groups: all.filter(b => b.items.length > 1 && b.favorites === 0),
+      singles: all.filter(b => b.items.length === 1 && b.favorites === 0),
+    },
+  ].filter(sec => sec.groups.length || sec.singles.length)
 })
 
 function isModelGroupExpanded(key: string) {
@@ -1540,8 +1581,8 @@ onBeforeUnmount(() => {
 
             <!-- 按型号聚合模式：多台同类折叠成型号组卡，单台直接展示避免双重嵌套 -->
             <div v-else-if="groupByModel" class="model-groups">
-              <template v-for="bucket in groupedMachines" :key="bucket.key">
-                <section v-if="bucket.items.length > 1" class="model-group-card">
+              <template v-for="section in groupedRenderSections" :key="section.key">
+                <section v-for="bucket in section.groups" :key="bucket.key" class="model-group-card">
                   <button
                     type="button"
                     class="model-group-header"
@@ -1554,6 +1595,10 @@ onBeforeUnmount(() => {
                         <strong>{{ bucket.label }}</strong>
                         <span class="model-group-stats">
                           <span class="count-chip">{{ bucket.items.length }} 台</span>
+                          <span v-if="bucket.favorites" class="tag-chip accent">
+                            <UiIcon name="star-fill" :size="11" />
+                            {{ bucket.favorites }} 收藏
+                          </span>
                           <span v-if="bucket.running" class="tag-chip good">{{ bucket.running }} 运行</span>
                           <span v-if="bucket.faulted" class="tag-chip fault">{{ bucket.faulted }} 故障</span>
                           <span v-if="bucket.blocked" class="tag-chip accent">{{ bucket.blocked }} 阻塞</span>
@@ -1587,28 +1632,28 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
                 </section>
+                <div
+                  v-if="section.singles.length"
+                  class="machine-collection"
+                  style="padding: 0"
+                  :data-layout="density"
+                >
+                  <MachineCard
+                    v-for="bucket in section.singles"
+                    :key="bucket.items[0].machineId"
+                    :machine="bucket.items[0]"
+                    :selected="selectedId === bucket.items[0].machineId"
+                    :favorite="favorites.has(bucket.items[0].machineId)"
+                    :layout="density"
+                    :icon-pack="iconPack"
+                    :group-name="bucket.items[0].groupId ? groupMap.get(String(bucket.items[0].groupId)) : undefined"
+                    :hidden-reason="hiddenReason(bucket.items[0])"
+                    :distance="nearbyAnchor ? machineDistance(bucket.items[0]) : null"
+                    @select="choose"
+                    @toggle-favorite="favorite"
+                  />
+                </div>
               </template>
-              <div
-                v-if="groupedMachines.some(b => b.items.length === 1)"
-                class="machine-collection"
-                style="padding: 0"
-                :data-layout="density"
-              >
-                <MachineCard
-                  v-for="bucket in groupedMachines.filter(b => b.items.length === 1)"
-                  :key="bucket.items[0].machineId"
-                  :machine="bucket.items[0]"
-                  :selected="selectedId === bucket.items[0].machineId"
-                  :favorite="favorites.has(bucket.items[0].machineId)"
-                  :layout="density"
-                  :icon-pack="iconPack"
-                  :group-name="bucket.items[0].groupId ? groupMap.get(String(bucket.items[0].groupId)) : undefined"
-                  :hidden-reason="hiddenReason(bucket.items[0])"
-                  :distance="nearbyAnchor ? machineDistance(bucket.items[0]) : null"
-                  @select="choose"
-                  @toggle-favorite="favorite"
-                />
-              </div>
             </div>
 
             <!-- 常规网格 / 列表模式 -->

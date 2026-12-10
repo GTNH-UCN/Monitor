@@ -1,6 +1,9 @@
 import { expect, test } from 'vitest'
 import type { Machine } from '../src/api'
-import { machineModelOptions, machineState, matchesMachine, matchesSearchText, progressPercent, quantity, validTheme } from '../src/display'
+import {
+  machineModelOptions, machineName, machineNameParts, machineState, matchesMachine, matchesSearchText,
+  progressPercent, quantity, validTheme,
+} from '../src/display'
 import { computeTrimTransform } from '../src/utils/iconTrim'
 
 const machine: Machine = {
@@ -58,4 +61,26 @@ test('透明边距较大的图标自动计算居中放大系数，已满幅图�
 
   const tinyPlaceholder = computeTrimTransform(1, 1, 0, 0, 0, 0)
   expect(tinyPlaceholder).toEqual({ scale: 1, tx: 0, ty: 0 })
+})
+
+test('设置机器别名后附带括号展示原名，且避免重复括号', () => {
+  expect(machineName(machine)).toBe('大型蒸汽研磨机')
+  expect(machineNameParts(machine)).toEqual({ primary: '大型蒸汽研磨机', original: '' })
+
+  const aliased = { ...machine, alias: '石油蒸馏', name: 'Distillation Tower', display: { name: '进阶蒸馏室' } }
+  expect(machineName(aliased)).toBe('石油蒸馏 (进阶蒸馏室)')
+  expect(machineNameParts(aliased)).toEqual({ primary: '石油蒸馏', original: '进阶蒸馏室' })
+
+  const rawOnly = { ...machine, alias: '石油蒸馏', name: '进阶蒸馏室' }
+  expect(machineName(rawOnly)).toBe('石油蒸馏 (进阶蒸馏室)')
+
+  const sameAsOriginal = { ...machine, alias: '进阶蒸馏室', display: { name: '进阶蒸馏室' } }
+  expect(machineName(sameAsOriginal)).toBe('进阶蒸馏室')
+  expect(machineNameParts(sameAsOriginal)).toEqual({ primary: '进阶蒸馏室', original: '' })
+
+  const alreadyHalfWidth = { ...machine, alias: '石油蒸馏 (进阶蒸馏室)', display: { name: '进阶蒸馏室' } }
+  expect(machineName(alreadyHalfWidth)).toBe('石油蒸馏 (进阶蒸馏室)')
+
+  const alreadyFullWidth = { ...machine, alias: '石油蒸馏（进阶蒸馏室）', display: { name: '进阶蒸馏室' } }
+  expect(machineName(alreadyFullWidth)).toBe('石油蒸馏（进阶蒸馏室）')
 })

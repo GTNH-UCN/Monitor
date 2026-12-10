@@ -327,8 +327,8 @@ public final class MonitorHistory {
         }
         List<Rank> ranks = new ArrayList<>();
         try (PreparedStatement sql = connection.prepareStatement(
-            "SELECT d.machine_id,COALESCE(l.alias,m.name) AS name,"
-                + " CASE WHEN l.alias IS NULL THEN m.meta_id END AS display_meta_id," + totals
+            "SELECT d.machine_id,COALESCE(l.alias,m.name) AS name,l.alias AS alias,"
+                + " m.name AS original_name,m.meta_id AS display_meta_id," + totals
                 + " FROM daily_rollups d LEFT JOIN machines m ON m.machine_id=d.machine_id"
                 + " LEFT JOIN machine_labels l ON l.machine_id=d.machine_id"
                 + " WHERE d.started_at>=? AND d.started_at<? GROUP BY d.machine_id"
@@ -1226,6 +1226,8 @@ public final class MonitorHistory {
 
         public final UUID machineId;
         public final String name;
+        public final transient String alias;
+        public final transient String originalName;
         public final transient Integer displayMetaId;
         public final long observedMs;
         public final long runningMs;
@@ -1234,6 +1236,8 @@ public final class MonitorHistory {
         private Rank(ResultSet row) throws SQLException {
             machineId = UUID.fromString(row.getString("machine_id"));
             name = row.getString("name");
+            alias = row.getString("alias");
+            originalName = row.getString("original_name");
             displayMetaId = getInteger(row, "display_meta_id");
             observedMs = row.getLong("observed_ms");
             runningMs = row.getLong("running_ms");
