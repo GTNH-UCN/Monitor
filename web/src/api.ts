@@ -222,31 +222,53 @@ export interface Overview {
 
 const ETAG_CACHE_MAX = 64
 const etagCache = new Map<string, { etag: string; data: unknown }>()
+let cacheEpoch = 0
+let accessExpiredListener: (() => void) | null = null
 
 export function clearApiCache() {
+  cacheEpoch++
   etagCache.clear()
+}
+
+export function isUnauthorized(ex: unknown): boolean {
+  return ex instanceof ApiError && ex.status === 401 && ex.code !== 'access_expired'
+}
+
+export function isAccessExpired(ex: unknown): boolean {
+  return ex instanceof ApiError && ex.code === 'access_expired'
+}
+
+export function setAccessExpiredHandler(handler: (() => void) | null) {
+  accessExpiredListener = handler
 }
 
 export async function request<T>(path: string, method = 'GET', csrf?: string, body?: unknown): Promise<T> {
   const isGet = method === 'GET'
+  const epoch = cacheEpoch
   const headers = new Headers({ Accept: 'application/json' })
   const cached = isGet ? etagCache.get(path) : undefined
   if (cached) headers.set('If-None-Match', cached.etag)
   if (csrf) headers.set('X-CSRF-Token', csrf)
   if (body !== undefined) headers.set('Content-Type', 'application/json')
   const response = await fetch('/api/v1' + path, {
-    method, headers, credentials: 'same-origin', cache: 'no-store',
+    method, headers, credentials: 'same-origin', cache: 'no-store', redirect: 'manual',
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(10000),
   })
-  const contentType = response.headers.get('content-type') ?? ''
-  if (response.redirected || contentType.includes('text/html')) {
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
+  const isRedirect = response.type === 'opaqueredirect'
+    || response.redirected
+    || (response.status >= 300 && response.status < 400 && response.status !== 304)
+  if (isRedirect || contentType.includes('text/html')) {
+    accessExpiredListener?.()
     throw new ApiError(401, '外层访问授权已过期，请刷新页面重新完成验证。', 'access_expired')
   }
   if (response.status === 304) {
     if (cached !== undefined) {
-      etagCache.delete(path)
-      etagCache.set(path, cached)
+      if (epoch === cacheEpoch) {
+        etagCache.delete(path)
+        etagCache.set(path, cached)
+      }
       return cached.data as T
     }
     throw new ApiError(304, '缓存状态异常，请刷新重试', 'cache_miss')
@@ -254,12 +276,12 @@ export async function request<T>(path: string, method = 'GET', csrf?: string, bo
   if (response.status === 204) return undefined as T
   const value = await response.json().catch(() => null)
   if (!response.ok) {
-    if (isGet && (response.status === 401 || response.status === 403 || response.status === 404)) {
+    if (isGet && epoch === cacheEpoch && (response.status === 401 || response.status === 403 || response.status === 404)) {
       etagCache.delete(path)
     }
     throw new ApiError(response.status, value?.message ?? '暂时无法连接监控服务', value?.code)
   }
-  if (isGet) {
+  if (isGet && epoch === cacheEpoch) {
     const etag = response.headers.get('etag')
     if (etag) {
       etagCache.delete(path)
@@ -268,6 +290,8 @@ export async function request<T>(path: string, method = 'GET', csrf?: string, bo
         const oldest = etagCache.keys().next().value
         if (oldest !== undefined) etagCache.delete(oldest)
       }
+    } else {
+      etagCache.delete(path)
     }
   }
   return value as T

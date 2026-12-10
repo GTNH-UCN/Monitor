@@ -79,9 +79,10 @@ final class DashboardApi {
             } else {
                 byte[] raw = GSON.toJson(response.body).getBytes(StandardCharsets.UTF_8);
                 String rawPath = exchange.getRequestURI().getRawPath();
+                String apiPath = rawPath.startsWith(API + "/") ? rawPath.substring(API.length()) : "";
                 boolean cacheableGet = "GET".equals(exchange.getRequestMethod()) && response.status == 200
-                    && !(API + "/me/location").equals(rawPath);
-                headers.set("Vary", "Accept-Encoding");
+                    && etagCacheablePath(apiPath);
+                headers.set("Vary", "Accept-Encoding, Cookie");
                 if (cacheableGet) {
                     String etag = HttpCompression.weakEtag(raw);
                     headers.set("ETag", etag);
@@ -295,6 +296,12 @@ final class DashboardApi {
     private static void setCookie(HttpExchange exchange, String name, String value, long maxAge, boolean secure) {
         exchange.getResponseHeaders().add("Set-Cookie", name + "=" + value
             + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" + maxAge + (secure ? "; Secure" : ""));
+    }
+
+    private static boolean etagCacheablePath(String path) {
+        // 仅对非凭据类只读数据接口启用 ETag / 304；/auth/me、/me/location、/admin/sessions 等敏感接口严格保持 no-store。
+        return path.matches("/overview|/statistics|/faults(?:/[^/]+)?|/machines(?:/[^/]+(?:/history)?)?|"
+            + "/groups|/silences|/hidden|/me/favorites|/alert-rules|/admin/health|/admin/coverage");
     }
 
     private static boolean guestRead(String method, String path) {

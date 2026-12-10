@@ -17,7 +17,9 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import net.minecraft.block.Block;
+import net.minecraft.block.BlockDoor;
 import net.minecraft.block.BlockFalling;
+import net.minecraft.block.BlockFenceGate;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.init.Blocks;
 import net.minecraft.network.play.server.S07PacketRespawn;
@@ -167,7 +169,7 @@ final class MachineTeleport {
         int maxHeight = probe.maxHeight();
         int bestScore = Integer.MAX_VALUE;
         int bestX = 0;
-        int bestFeetY = 0;
+        double bestFeetY = 0;
         int bestZ = 0;
         boolean found = false;
 
@@ -185,20 +187,20 @@ final class MachineTeleport {
             if (supportY < 0 || feetY + 1 >= maxHeight) continue;
             if (!probe.chunksLoaded(x - 1, supportY, z - 1, x + 1, feetY + 1, z + 1)) continue;
 
-            SupportKind support = probe.supportKind(x, supportY, z);
-            if (support == SupportKind.NONE) continue;
+            SupportInfo support = probe.supportInfo(x, supportY, z);
+            if (support.kind == SupportKind.NONE) continue;
 
-            int score = scoreCandidate(support, dx, feetY - my, dz, distSq, frontX, frontZ);
+            int score = scoreCandidate(support.kind, dx, feetY - my, dz, distSq, frontX, frontZ);
             if (found && score >= bestScore) continue;
 
             if (!probe.isPassableCell(x, feetY, z) || !probe.isPassableCell(x, feetY + 1, z)) continue;
-            if (!probe.hasClearPlayerBox(x, feetY, z)) continue;
+            if (!probe.hasClearPlayerBox(x, support.topY, z)) continue;
             if (!isOpenWalkableArea(probe, x, feetY, z)) continue;
 
             found = true;
             bestScore = score;
             bestX = x;
-            bestFeetY = feetY;
+            bestFeetY = support.topY;
             bestZ = z;
         }
         if (!found) return null;
@@ -265,17 +267,9 @@ final class MachineTeleport {
             int reach = Math.max(Math.abs(cx - startX), Math.abs(cz - startZ));
             if (visitedCount >= WALKABLE_OPEN_CELLS || reach >= WALKABLE_OPEN_REACH) return true;
 
-            int openSides = 0;
-            for (int[] dir : CARDINALS) {
-                int nx = cx + dir[0];
-                int nz = cz + dir[1];
-                if (probe.chunksLoaded(nx, cy, nz, nx, cy + 1, nz)
-                    && probe.isPassableCell(nx, cy, nz) && probe.isPassableCell(nx, cy + 1, nz)) {
-                    openSides++;
-                }
-            }
-            // 直视天空且非三面/四面围墙井筒（兼容末地孤立石块平台，拒绝露天多方块 1x1 烟囱）。
-            if (probe.canSeeSky(cx, cy + 1, cz) && openSides >= 2) return true;
+            // 仅在头顶无实体/玻璃顶盖且至少两个水平方向向外连续 3 格无遮挡时，按露天开阔平台放行
+            // （兼容末地孤立石块平台，严格拒绝露天或硼硅玻璃顶的 1x1 / 2x2 / 3x3 多方块中空腔体）。
+            if (probe.hasClearSkyAbove(cx, cy + 1, cz) && openSkyRunDirections(probe, cx, cy, cz) >= 2) return true;
 
             for (int[] dir : CARDINALS) {
                 int nx = cx + dir[0];
@@ -289,12 +283,12 @@ final class MachineTeleport {
                     if (Math.abs(ny - startFeetY) > WALKABLE_BFS_VERTICAL || ny < 1 || ny + 1 >= maxHeight) continue;
                     long key = packOffset(nx - startX, ny - startFeetY, nz - startZ);
                     if (visited.contains(key)) continue;
-                    if (dy == 1 && (cy + 2 >= maxHeight || !probe.isPassableCell(cx, cy + 2, cz))) continue;
+                    if (dy == 1 && (cy + 2 >= maxHeight || !probe.isTraversableCell(cx, cy + 2, cz))) continue;
                     if (dy == -1 && (!probe.chunksLoaded(nx, cy, nz, nx, cy + 1, nz)
-                        || !probe.isPassableCell(nx, cy + 1, nz))) continue;
+                        || !probe.isTraversableCell(nx, cy + 1, nz))) continue;
                     if (!probe.chunksLoaded(nx, ny - 1, nz, nx, ny + 1, nz)) continue;
-                    if (probe.supportKind(nx, ny - 1, nz) == SupportKind.NONE) continue;
-                    if (!probe.isPassableCell(nx, ny, nz) || !probe.isPassableCell(nx, ny + 1, nz)) continue;
+                    if (probe.supportInfo(nx, ny - 1, nz).kind == SupportKind.NONE) continue;
+                    if (!probe.isTraversableCell(nx, ny, nz) || !probe.isTraversableCell(nx, ny + 1, nz)) continue;
                     visited.add(key);
                     queue.add(new int[] {nx, ny, nz});
                     break;
@@ -302,6 +296,24 @@ final class MachineTeleport {
             }
         }
         return false;
+    }
+
+    private static int openSkyRunDirections(WorldProbe probe, int x, int feetY, int z) {
+        int clearDirs = 0;
+        for (int[] dir : CARDINALS) {
+            boolean openRun = true;
+            for (int step = 1; step <= 3; step++) {
+                int nx = x + dir[0] * step;
+                int nz = z + dir[1] * step;
+                if (!probe.chunksLoaded(nx, feetY, nz, nx, feetY + 1, nz)
+                    || !probe.isPassableCell(nx, feetY, nz) || !probe.isPassableCell(nx, feetY + 1, nz)) {
+                    openRun = false;
+                    break;
+                }
+            }
+            if (openRun) clearDirs++;
+        }
+        return clearDirs;
     }
 
     private static long packOffset(int dx, int dy, int dz) {
@@ -363,7 +375,18 @@ final class MachineTeleport {
         }
 
         @Override
-        public boolean hasClearPlayerBox(int x, int feetY, int z) {
+        public boolean isTraversableCell(int x, int y, int z) {
+            if (isPassableCell(x, y, z)) return true;
+            if (y < 0 || y >= world.getHeight() || !world.blockExists(x, y, z)) return false;
+            if (world.getTileEntity(x, y, z) != null) return false;
+            Block block = world.getBlock(x, y, z);
+            // 允许 BFS 穿过门或已开启栅栏门，避免 5x5 洁净室等带门小机房被误判为密封多方块腔体。
+            return block instanceof BlockDoor
+                || (block instanceof BlockFenceGate && BlockFenceGate.isFenceGateOpen(world.getBlockMetadata(x, y, z)));
+        }
+
+        @Override
+        public boolean hasClearPlayerBox(int x, double feetY, int z) {
             double cx = x + 0.5;
             double cz = z + 0.5;
             AxisAlignedBB body = AxisAlignedBB.getBoundingBox(cx - halfWidth, feetY, cz - halfWidth,
@@ -373,34 +396,53 @@ final class MachineTeleport {
         }
 
         @Override
-        public SupportKind supportKind(int x, int y, int z) {
-            if (y < 0 || y >= world.getHeight() || !world.blockExists(x, y, z)) return SupportKind.NONE;
+        public SupportInfo supportInfo(int x, int y, int z) {
+            if (y < 0 || y >= world.getHeight() || !world.blockExists(x, y, z)) return SupportInfo.NONE;
             Block block = world.getBlock(x, y, z);
             if (block.isAir(world, x, y, z) || hazard(world, block, x, y, z)
                 || !stableSupport(world, block, x, y, z)) {
-                return SupportKind.NONE;
+                return SupportInfo.NONE;
             }
             scratch.clear();
             block.addCollisionBoxesToList(world, x, y, z,
                 AxisAlignedBB.getBoundingBox(x, y, z, x + 1.0, y + 2.0, z + 1.0), scratch, player);
-            if (scratch.isEmpty()) return SupportKind.NONE;
-            boolean flatTop = false;
+            if (scratch.isEmpty()) return SupportInfo.NONE;
+            boolean hasTileEntity = world.getTileEntity(x, y, z) != null;
+            double topY = Double.NEGATIVE_INFINITY;
             for (AxisAlignedBB box : scratch) {
                 // 排除栅栏/石墙等超出 1 格高度的碰撞体。
-                if (box.maxY > y + 1.0001) return SupportKind.NONE;
-                if (Math.abs(box.maxY - (y + 1.0)) <= 1e-4
-                    && box.minX <= x + 0.15 && box.maxX >= x + 0.85
+                if (box.maxY > y + 1.0001) return SupportInfo.NONE;
+                if (box.minX <= x + 0.15 && box.maxX >= x + 0.85
                     && box.minZ <= z + 0.15 && box.maxZ >= z + 0.85) {
-                    flatTop = true;
+                    if (hasTileEntity) {
+                        // 方块实体仍仅接受完整顶面（排除管道、线缆、箱子等非完整方块实体）。
+                        if (Math.abs(box.maxY - (y + 1.0)) <= 1e-4) topY = Math.max(topY, box.maxY);
+                    } else if (box.maxY >= y + 0.49) {
+                        // 普通静态地板兼容完整方块、上半砖与防刷怪下半砖（y + 0.5），拒绝地毯/雪片。
+                        topY = Math.max(topY, box.maxY);
+                    }
                 }
             }
-            if (!flatTop) return SupportKind.NONE;
-            return world.getTileEntity(x, y, z) == null ? SupportKind.SOLID_FLOOR : SupportKind.TILE_ENTITY_SOLID;
+            if (topY == Double.NEGATIVE_INFINITY) return SupportInfo.NONE;
+            return new SupportInfo(hasTileEntity ? SupportKind.TILE_ENTITY_SOLID : SupportKind.SOLID_FLOOR, topY);
         }
 
         @Override
-        public boolean canSeeSky(int x, int y, int z) {
-            return world.blockExists(x, y, z) && world.canBlockSeeTheSky(x, y, z);
+        public boolean hasClearSkyAbove(int x, int y, int z) {
+            if (!world.blockExists(x, y, z) || !world.canBlockSeeTheSky(x, y, z)) return false;
+            // canBlockSeeTheSky 依赖 lightOpacity>0 的 heightMap，会漏掉玻璃与硼硅玻璃顶盖；
+            // 沿区块实际最高段向上扫描，确保头顶无任何阻挡方块或碰撞体。
+            int top = Math.min(world.getHeight() - 1, world.getChunkFromBlockCoords(x, z).getTopFilledSegment() + 15);
+            for (int yy = y + 1; yy <= top; yy++) {
+                Block above = world.getBlock(x, yy, z);
+                if (above.isAir(world, x, yy, z)) continue;
+                if (above.isOpaqueCube() || above.getMaterial().blocksMovement()) return false;
+                scratch.clear();
+                above.addCollisionBoxesToList(world, x, yy, z,
+                    AxisAlignedBB.getBoundingBox(x, yy, z, x + 1.0, yy + 1.0, z + 1.0), scratch, player);
+                if (!scratch.isEmpty()) return false;
+            }
+            return true;
         }
     }
 
@@ -473,13 +515,25 @@ final class MachineTeleport {
         SOLID_FLOOR
     }
 
+    static final class SupportInfo {
+        static final SupportInfo NONE = new SupportInfo(SupportKind.NONE, Double.NaN);
+        final SupportKind kind;
+        final double topY;
+
+        SupportInfo(SupportKind kind, double topY) {
+            this.kind = kind;
+            this.topY = topY;
+        }
+    }
+
     interface WorldProbe {
         int maxHeight();
         boolean chunksLoaded(int minX, int minY, int minZ, int maxX, int maxY, int maxZ);
         boolean isPassableCell(int x, int y, int z);
-        boolean hasClearPlayerBox(int x, int feetY, int z);
-        SupportKind supportKind(int x, int y, int z);
-        boolean canSeeSky(int x, int y, int z);
+        default boolean isTraversableCell(int x, int y, int z) { return isPassableCell(x, y, z); }
+        boolean hasClearPlayerBox(int x, double feetY, int z);
+        SupportInfo supportInfo(int x, int y, int z);
+        boolean hasClearSkyAbove(int x, int y, int z);
     }
 
     static final class Landing {

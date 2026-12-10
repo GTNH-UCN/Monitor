@@ -26,7 +26,8 @@ final class DashboardAssets {
             }
             String path = exchange.getRequestURI().getRawPath();
             if (path.equals("/")) path = "/index.html";
-            if (!(path.equals("/index.html") || path.matches("/assets/[A-Za-z0-9_.-]{1,200}"))) {
+            if (!(path.equals("/index.html")
+                || (path.matches("/assets/[A-Za-z0-9_.-]{1,200}") && !path.contains("..")))) {
                 exchange.sendResponseHeaders(404, -1);
                 return;
             }

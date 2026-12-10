@@ -1043,15 +1043,35 @@ test('一键定位附近机器支持 4/8/16/32 格筛选、距离排序、离线
   await bar.getByRole('button', { name: '关闭附近筛选' }).click()
   await expect(bar).toBeHidden()
   await expect(card('下界抽油机')).toBeVisible()
+
+  // 先选下界维度再点击附近机器（主世界），自动清除冲突维度，且按型号聚合模式下仍保持距离升序
+  await page.getByRole('combobox', { name: '维度' }).click()
+  await page.getByRole('option', { name: /下界/ }).click()
+  await expect(card('下界抽油机')).toBeVisible()
+  await expect(card('近处蒸馏塔')).toBeHidden()
+
+  playerX = 100
+  await page.getByRole('button', { name: '按型号聚合' }).click()
+  await page.getByRole('button', { name: '附近机器' }).click()
+  await expect(bar).toContainText('主世界')
+  await bar.getByRole('button', { name: '32 格', exact: true }).click()
+  await expect(page.locator('.machine-card .card-name')).toHaveText(['近处蒸馏塔', '中距离心机', '远处高炉'])
 })
 
-test('外层 Cloudflare Access 授权过期返回 HTML 时提示刷新重新验证', async ({ page }) => {
-  await mockMonitor(page, false)
-  await page.route('**/api/v1/overview', route =>
-    route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: '<html>Access Login</html>' }))
-
+test('外层 Cloudflare Access 授权过期返回 HTML 时提示刷新重新验证且不误登出子组件', async ({ page }) => {
+  await mockMonitor(page, true)
   await page.goto('/')
-  const alert = page.getByRole('alert')
+  await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeVisible()
+
+  // 模拟外层 CF Access 突然过期：在机器详情点传送时收到 HTML 登录页，绝不弹出应用登录框或登出
+  await page.route('**/api/v1/machines/*/teleport', route =>
+    route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: '<html>Access Login</html>' }))
+  await page.locator('.machine-card').first().click()
+  await page.getByRole('button', { name: '传送过去' }).click()
+
+  const alert = page.locator('.warning.binding-banner[role="alert"]')
   await expect(alert).toContainText('外层访问授权已过期')
   await expect(alert.getByRole('button', { name: '刷新重新验证' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeVisible()
+  await expect(page.getByRole('dialog')).toBeHidden()
 })

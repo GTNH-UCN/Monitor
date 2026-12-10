@@ -11,6 +11,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 import dev.ruikoto.gtnhmonitor.bootstrap.MachineTeleport.Landing;
+import dev.ruikoto.gtnhmonitor.bootstrap.MachineTeleport.SupportInfo;
 import dev.ruikoto.gtnhmonitor.bootstrap.MachineTeleport.SupportKind;
 import dev.ruikoto.gtnhmonitor.bootstrap.MachineTeleport.WorldProbe;
 
@@ -66,6 +67,48 @@ class MachineTeleportTest {
     }
 
     @Test
+    void rejectsOpenTopAndGlassRoofThreeByThreeMultiblockCavities() {
+        // 露天 3x3 中空腔体（普通非 TE 外壳底座），无外部地面
+        FakeWorld openTop = new FakeWorld(true);
+        openTop.fillSolid(-2, 63, -2, 2, 63, 2, Cell.SOLID);
+        openTop.fillSolid(-2, 64, -2, 2, 70, 2, Cell.SOLID);
+        openTop.fillSolid(-1, 64, -1, 1, 70, 1, Cell.AIR);
+        assertTrue(!MachineTeleport.isOpenWalkableArea(openTop, 0, 64, 0));
+        assertNull(MachineTeleport.findLanding(openTop, 0, 0, 64, -2, 0, -1));
+
+        // 硼硅玻璃顶盖的 3x3 腔体，虽透光但头顶有实体阻挡，同样必须拒绝
+        FakeWorld glassTop = new FakeWorld(true);
+        glassTop.fillSolid(-2, 63, -2, 2, 63, 2, Cell.SOLID);
+        glassTop.fillSolid(-2, 64, -2, 2, 67, 2, Cell.SOLID);
+        glassTop.fillSolid(-1, 64, -1, 1, 66, 1, Cell.AIR);
+        glassTop.fillSolid(-1, 67, -1, 1, 67, 1, Cell.GLASS);
+        glassTop.fillSolid(-2, 68, -2, 2, 70, 2, Cell.SOLID);
+        assertTrue(!MachineTeleport.isOpenWalkableArea(glassTop, 0, 64, 0));
+        assertNull(MachineTeleport.findLanding(glassTop, 0, 0, 64, -2, 0, -1));
+    }
+
+    @Test
+    void acceptsFiveByFiveCleanroomWithDoorAndSupportsLowerHalfSlabFloor() {
+        FakeWorld world = new FakeWorld(false);
+        // 外部厂房下半砖地面 y = 63（顶面 63.5）
+        world.fillSolid(-6, 63, -6, 6, 63, 6, Cell.LOWER_SLAB);
+        // 5x5x5 洁净室围墙与顶盖（内部 3x3 = 9 格），南面 (0, 64..65, 2) 设门连通外部厂房
+        world.fillSolid(-2, 64, -2, 2, 67, 2, Cell.SOLID);
+        world.fillSolid(-1, 64, -1, 1, 66, 1, Cell.AIR);
+        world.set(0, 64, 2, Cell.DOOR);
+        world.set(0, 65, 2, Cell.DOOR);
+        // 洁净室内部机器位于 (0, 64, -1) 朝南 (+Z)
+        world.set(0, 64, -1, Cell.TILE_ENTITY_SOLID);
+
+        Landing landing = MachineTeleport.findLanding(world, 0, 0, 64, -1, 0, 1);
+        assertNotNull(landing);
+        // 应成功落在洁净室内机器正前方下半砖 (0, 63.5, 0)，而非被误拒或卡进门方块 (0, *, 2)
+        assertEquals(0.5, landing.x);
+        assertEquals(63.5, landing.y);
+        assertEquals(0.5, landing.z);
+    }
+
+    @Test
     void acceptsFloatingPlatformInOpenSkySuchAsEndFixture() {
         FakeWorld world = new FakeWorld(true);
         world.set(8, 220, 8, Cell.TILE_ENTITY_SOLID);
@@ -102,6 +145,9 @@ class MachineTeleportTest {
     private enum Cell {
         AIR,
         SOLID,
+        LOWER_SLAB,
+        GLASS,
+        DOOR,
         TILE_ENTITY_SOLID,
         NON_SOLID_TE
     }
@@ -153,22 +199,30 @@ class MachineTeleportTest {
         }
 
         @Override
-        public boolean hasClearPlayerBox(int x, int feetY, int z) {
-            return isPassableCell(x, feetY, z) && isPassableCell(x, feetY + 1, z);
-        }
-
-        @Override
-        public SupportKind supportKind(int x, int y, int z) {
+        public boolean isTraversableCell(int x, int y, int z) {
             Cell cell = get(x, y, z);
-            if (cell == Cell.SOLID) return SupportKind.SOLID_FLOOR;
-            if (cell == Cell.TILE_ENTITY_SOLID) return SupportKind.TILE_ENTITY_SOLID;
-            return SupportKind.NONE;
+            return cell == Cell.AIR || cell == Cell.DOOR;
         }
 
         @Override
-        public boolean canSeeSky(int x, int y, int z) {
+        public boolean hasClearPlayerBox(int x, double feetY, int z) {
+            int baseY = (int) Math.floor(feetY + 0.501);
+            return isPassableCell(x, baseY, z) && isPassableCell(x, baseY + 1, z);
+        }
+
+        @Override
+        public SupportInfo supportInfo(int x, int y, int z) {
+            Cell cell = get(x, y, z);
+            if (cell == Cell.SOLID) return new SupportInfo(SupportKind.SOLID_FLOOR, y + 1.0);
+            if (cell == Cell.LOWER_SLAB) return new SupportInfo(SupportKind.SOLID_FLOOR, y + 0.5);
+            if (cell == Cell.TILE_ENTITY_SOLID) return new SupportInfo(SupportKind.TILE_ENTITY_SOLID, y + 1.0);
+            return SupportInfo.NONE;
+        }
+
+        @Override
+        public boolean hasClearSkyAbove(int x, int y, int z) {
             if (!openSky) return false;
-            for (int yy = y; yy < 256; yy++) {
+            for (int yy = y + 1; yy < 256; yy++) {
                 if (get(x, yy, z) != Cell.AIR) return false;
             }
             return true;

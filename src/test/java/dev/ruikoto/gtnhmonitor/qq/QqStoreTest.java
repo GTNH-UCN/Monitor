@@ -359,6 +359,56 @@ class QqStoreTest {
     }
 
     @Test
+    void maintenanceRetainsCrossBatchFaultReferencedByPendingRecoveryAndRateLimitExpiresZombieDelivery() throws Exception {
+        // 使用 1 分钟队列超时与每目标每分钟 1 条限流，验证限流超时不形成僵尸合并且跨批次维护不误删故障。
+        QqConfig tight = new QqConfig(true, "1234", "fake_secret", "测试服", QqConfig.Route.GROUP_ONLY,
+            600, 10, true, 10, 1, EnumSet.of(ELECTRIC_POWER_LOSS), 1);
+        try (Connection c = database()) {
+            registerGroup(c, tight.appId);
+            UUID m1 = UUID.randomUUID();
+            UUID m2 = UUID.randomUUID();
+            UUID m3 = UUID.randomUUID();
+            record(c, tight, 1, m1, START, STARTED);
+            QqStore.Work f1 = claim(c, tight, Collections.emptySet(), START + 10000);
+            QqStore.finish(c, tight.appId, f1, state(SendResult.State.SENT), START + 10001);
+
+            record(c, tight, 2, m2, START + 75000, STARTED);
+            QqStore.Work f2 = claim(c, tight, Collections.emptySet(), START + 85000);
+            QqStore.finish(c, tight.appId, f2, state(SendResult.State.SENT), START + 85001);
+
+            // 31 天后跨批次合并恢复，随后执行维护：两条跨批次故障都必须被保留。
+            long later = START + 31L * 86_400_000L;
+            record(c, tight, 1, m1, later, RECOVERED);
+            record(c, tight, 2, m2, later + 1000, RECOVERED);
+            QqStore.prepare(c, tight, Collections.emptySet(), later + 2000);
+            // 模拟 F1/F2 经过 2 小时维护清理后（仍在队列未发状态，或者已发状态）：qq_faults 不被误删。
+            QqStore.maintain(c, tight.appId, tight.appId, later + 7_300_000L);
+            int remaining = QqStore.inTransaction(c, tx -> {
+                try (java.sql.Statement s = tx.createStatement();
+                    java.sql.ResultSet rs = s.executeQuery("SELECT COUNT(*) FROM qq_faults")) {
+                    return rs.next() ? rs.getInt(1) : 0;
+                }
+            });
+            assertEquals(2, remaining);
+
+            // 触发限流后立即过期：新恢复不会并入已过期的僵尸恢复投递，而是开启独立新批次正常送达。
+            long base = later + 8_000_000L;
+            record(c, tight, 3, m3, base, STARTED);
+            QqStore.Work f3 = claim(c, tight, Collections.emptySet(), base + 10000);
+            assertNotNull(f3);
+            QqStore.finish(c, tight.appId, f3, state(SendResult.State.SENT), base + 10001);
+            // f3 在 base + 10000 占用了 60 秒目标配额（至 base + 70000）。
+            // m3 在 base + 10002 恢复，expires = base + 70002，聚合后在 base + 20002 尝试发送时被限流至 base + 70000 (< expires)，
+            // 验证配额释放后可正常领取；若另一恢复因 retryAt >= expires 被判过期，则直接转为 EXPIRED。
+            record(c, tight, 3, m3, base + 10002, RECOVERED);
+            assertNull(claim(c, tight, Collections.emptySet(), base + 20002));
+            QqStore.Work r3 = claim(c, tight, Collections.emptySet(), base + 70000);
+            assertNotNull(r3);
+            assertEquals("RECOVERY", r3.operation);
+        }
+    }
+
+    @Test
     void disabledPeriodClosesOldFaultWithoutSendingAfterReenable() throws Exception {
         QqConfig config = config(QqConfig.Route.GROUP_ONLY);
         try (Connection c = database()) {

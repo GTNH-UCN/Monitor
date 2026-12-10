@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  ApiError, clearApiCache, items, message, request, type AlertRule, type Fault, type Group, type HiddenConfig,
-  type History, type IconPack, type Machine, type Overview, type Page, type PlayerLocation, type User,
+  ApiError, clearApiCache, isAccessExpired, isUnauthorized, items, message, request, setAccessExpiredHandler,
+  type AlertRule, type Fault, type Group, type HiddenConfig, type History, type IconPack, type Machine,
+  type Overview, type Page, type PlayerLocation, type User,
 } from './api'
 import {
   coordinates, dimensionName, faultId, faultName, isAccountBound, lightSurface, lower,
@@ -132,8 +133,10 @@ const machineSearchInput = ref<HTMLInputElement>()
 const faultSearchInput = ref<HTMLInputElement>()
 let sessionChecked = false
 let lastMonitorTab: Tab = 'machines'
-const error = ref('')
+const pollError = ref('')
+const actionError = ref('')
 const accessExpired = ref(false)
+const error = computed(() => pollError.value || actionError.value)
 const detailError = ref('')
 const hint = ref('')
 const tab = ref<Tab>('machines')
@@ -197,6 +200,7 @@ let mastheadObserver: ResizeObserver | null = null
 let refreshEpoch = 0
 let detailEpoch = 0
 let faultEpoch = 0
+let nearbyEpoch = 0
 let lastMetaRefreshAt = 0
 let lastDetailHistoryAt = 0
 let lastDetailHistoryId = ''
@@ -279,6 +283,7 @@ function machineDistance(machine: Machine): number | null {
 }
 
 function clearNearby() {
+  nearbyEpoch++
   nearbyAnchor.value = null
   if (order.value === 'distance') {
     order.value = previousOrderBeforeNearby.value && previousOrderBeforeNearby.value !== 'distance'
@@ -288,17 +293,28 @@ function clearNearby() {
   previousOrderBeforeNearby.value = null
 }
 
+watch(dimension, value => {
+  if (value && nearbyAnchor.value && value !== String(nearbyAnchor.value.dimension)) {
+    clearNearby()
+  }
+})
+
 async function locateNearby(recenter = false) {
   if (!recenter && nearbyAnchor.value) {
     clearNearby()
     return
   }
   if (!ensureBoundAccount()) return
+  const token = user.value?.csrfToken
+  const epoch = ++nearbyEpoch
   nearbyLoading.value = true
-  error.value = ''
-  accessExpired.value = false
+  actionError.value = ''
   try {
     const loc = await request<PlayerLocation>('/me/location')
+    if (epoch !== nearbyEpoch || user.value?.csrfToken !== token) return
+    if (dimension.value && dimension.value !== String(loc.dimension)) {
+      dimension.value = ''
+    }
     const wasActive = !!nearbyAnchor.value
     nearbyAnchor.value = loc
     if (!wasActive) {
@@ -307,12 +323,26 @@ async function locateNearby(recenter = false) {
     }
     flashHint(`已定位：${dimensionName(loc.dimension)} (${Math.round(loc.x)}, ${Math.round(loc.y)}, ${Math.round(loc.z)})`)
   } catch (ex) {
+    if (epoch !== nearbyEpoch || user.value?.csrfToken !== token) return
     if (unauthorized(ex)) signedOut()
-    else noteFailure(ex)
+    else noteActionFailure(ex)
   } finally {
-    nearbyLoading.value = false
+    if (epoch === nearbyEpoch) nearbyLoading.value = false
   }
 }
+
+const nearbyInRangeCount = computed(() => {
+  const anchor = nearbyAnchor.value
+  if (!anchor) return 0
+  const radius = nearbyRadius.value
+  let count = 0
+  for (const machine of machines.value) {
+    if (!(showHidden.value || status.value === 'removed' || !hiddenReason(machine))) continue
+    const dist = machineDistance(machine)
+    if (dist !== null && dist <= radius) count++
+  }
+  return count
+})
 
 const activeMachineFilters = computed(() =>
   [search.value.trim(), status.value, dimension.value, group.value, machineType.value, energy.value,
@@ -443,6 +473,14 @@ const groupedMachines = computed<ModelBucket[]>(() => {
     else if (st === 'idle') bucket.idle++
     else if (st === 'unloaded') bucket.unloaded++
   }
+  if (order.value === 'distance' && nearbyAnchor.value) {
+    return [...map.values()].sort((a, b) => {
+      const da = machineDistance(a.items[0]) ?? Number.POSITIVE_INFINITY
+      const db = machineDistance(b.items[0]) ?? Number.POSITIVE_INFINITY
+      if (Math.abs(da - db) > 1e-4) return da - db
+      return a.label.localeCompare(b.label, 'zh-CN')
+    })
+  }
   return [...map.values()].sort((a, b) => b.items.length - a.items.length || a.label.localeCompare(b.label, 'zh-CN'))
 })
 
@@ -547,7 +585,9 @@ async function listMachines() {
   throw new Error('机器列表超过浏览器分页范围')
 }
 
-async function listFaults(past: boolean, append = false, epoch?: number, time = buildRange()) {
+async function listFaults(
+  past: boolean, append = false, epoch?: number, time = buildRange(), onFailure: (ex: unknown) => void = noteFailure,
+) {
   const index = past ? 1 : 0
   const requestId = ++faultRequests[index]
   const query = new URLSearchParams({ limit: '100', state: past ? 'history' : 'current' })
@@ -572,15 +612,24 @@ async function listFaults(past: boolean, append = false, epoch?: number, time = 
     cursor.value = next
     faultPages[index] = append ? Math.min(25, faultPages[index] + 1) : fetched
   } catch (ex) {
-    if (requestId === faultRequests[index] && (epoch === undefined || epoch === refreshEpoch)) noteFailure(ex)
+    if (requestId === faultRequests[index] && (epoch === undefined || epoch === refreshEpoch)) onFailure(ex)
   }
 }
 
 function noteFailure(ex: unknown) {
-  error.value = message(ex)
-  if (ex instanceof ApiError && ex.code === 'access_expired') {
+  pollError.value = message(ex)
+  if (isAccessExpired(ex)) {
     accessExpired.value = true
+    clearTimeout(pollTimer)
   }
+}
+
+function noteActionFailure(ex: unknown) {
+  if (isAccessExpired(ex)) {
+    noteFailure(ex)
+    return
+  }
+  actionError.value = message(ex)
 }
 
 function reloadPage() {
@@ -588,7 +637,7 @@ function reloadPage() {
 }
 
 function unauthorized(ex: unknown) {
-  return ex instanceof ApiError && ex.status === 401 && ex.code !== 'access_expired'
+  return isUnauthorized(ex)
 }
 
 function updateUser(next: User | null) {
@@ -650,8 +699,12 @@ function onPasswordChanged() {
 async function refresh(forceMeta = true) {
   const epoch = ++refreshEpoch
   clearTimeout(pollTimer)
-  error.value = ''
-  accessExpired.value = false
+  let cycleError = ''
+  let cycleAccessExpired = false
+  const recordCycleFailure = (ex: unknown) => {
+    cycleError = message(ex)
+    if (isAccessExpired(ex)) cycleAccessExpired = true
+  }
   const page = tab.value
   const startingUser = user.value
   const time = buildRange()
@@ -660,33 +713,36 @@ async function refresh(forceMeta = true) {
   const startingBound = isAccountBound(startingUser)
   const nowMs = Date.now()
   const fetchMeta = forceMeta || !lastMetaRefreshAt || (nowMs - lastMetaRefreshAt >= META_POLL_MS)
-  const fetchIdentity = fetchMeta || page === 'settings' || (Boolean(startingUser) && !startingBound)
+  const fetchIdentity = fetchMeta || !sessionChecked || page === 'settings' || (Boolean(startingUser) && !startingBound)
+  let metaOk = true
   const monitoring = Promise.allSettled([
     monitorPage ? request<Overview>('/overview') : Promise.resolve(null),
     needsMachines ? listMachines() : Promise.resolve(null),
     fetchMeta ? request<Group[] | Page<Group>>('/groups') : Promise.resolve(null),
-    page === 'faults' ? listFaults(false, false, epoch) : Promise.resolve(),
-    page === 'history' ? listFaults(true, false, epoch, time) : Promise.resolve(),
+    page === 'faults' ? listFaults(false, false, epoch, time, recordCycleFailure) : Promise.resolve(),
+    page === 'history' ? listFaults(true, false, epoch, time, recordCycleFailure) : Promise.resolve(),
     page === 'history' ? request<Statistics>('/statistics' + rangeQuery(time)) : Promise.resolve(null),
     page === 'silences' ? request<Silence[] | Page<Silence>>('/silences') : Promise.resolve(null),
     fetchMeta ? request<HiddenConfig>('/hidden') : Promise.resolve(null),
   ] as const).then(([summary, list, groupResult, , , stats, rules, hiddenResult]) => {
     if (epoch !== refreshEpoch) return
     if (summary.status === 'fulfilled') { if (summary.value) overview.value = summary.value }
-    else noteFailure(summary.reason)
+    else recordCycleFailure(summary.reason)
     if (list.status === 'fulfilled') { if (list.value) machines.value = list.value }
-    else noteFailure(list.reason)
+    else recordCycleFailure(list.reason)
     if (groupResult.status === 'fulfilled') { if (groupResult.value) groups.value = items(groupResult.value) }
-    else noteFailure(groupResult.reason)
+    else { metaOk = false; recordCycleFailure(groupResult.reason) }
     if (stats.status === 'fulfilled') { if (page === 'history') statistics.value = stats.value }
-    else if (page === 'history') noteFailure(stats.reason)
+    else if (page === 'history') recordCycleFailure(stats.reason)
     if (rules.status === 'fulfilled') { if (rules.value) silences.value = items(rules.value) }
-    else noteFailure(rules.reason)
+    else recordCycleFailure(rules.reason)
     if (hiddenResult.status === 'fulfilled' && hiddenResult.value) {
       hiddenConfig.value = {
         globalModels: Array.isArray(hiddenResult.value.globalModels) ? hiddenResult.value.globalModels : [],
         personal: Array.isArray(hiddenResult.value.personal) ? hiddenResult.value.personal : [],
       }
+    } else if (hiddenResult.status === 'rejected') {
+      metaOk = false
     }
   })
   const identityCheck = (fetchIdentity || fetchMeta)
@@ -703,8 +759,9 @@ async function refresh(forceMeta = true) {
         } else if (unauthorized(identity.reason)) {
           nextUser = null
           sessionChecked = true
-        } else if (startingUser || (identity.reason instanceof ApiError && identity.reason.code === 'access_expired')) {
-          noteFailure(identity.reason)
+        } else {
+          metaOk = false
+          if (startingUser || isAccessExpired(identity.reason)) recordCycleFailure(identity.reason)
         }
         if (favoriteResult.status === 'rejected' && unauthorized(favoriteResult.reason)
           && nextUser?.csrfToken === startingUser?.csrfToken) nextUser = null
@@ -715,12 +772,14 @@ async function refresh(forceMeta = true) {
           if (favoriteResult.status === 'fulfilled' && favoriteResult.value) favorites.value = new Set(items(favoriteResult.value))
           if (favoriteResult.status === 'rejected' && !unauthorized(favoriteResult.reason)
             && !(favoriteResult.reason instanceof ApiError && favoriteResult.reason.code === 'account_binding_required')) {
-            noteFailure(favoriteResult.reason)
+            metaOk = false
+            recordCycleFailure(favoriteResult.reason)
           }
           if (alertRuleResult.status === 'fulfilled' && alertRuleResult.value) alertRules.value = items(alertRuleResult.value)
           if (alertRuleResult.status === 'rejected' && !unauthorized(alertRuleResult.reason)
             && !(alertRuleResult.reason instanceof ApiError && alertRuleResult.reason.code === 'account_binding_required')) {
-            noteFailure(alertRuleResult.reason)
+            metaOk = false
+            recordCycleFailure(alertRuleResult.reason)
           }
         }
         return changedAccount
@@ -728,20 +787,23 @@ async function refresh(forceMeta = true) {
     : Promise.resolve(false)
   const [, changedAccount] = await Promise.all([monitoring, identityCheck])
   if (epoch !== refreshEpoch) return
-  if (fetchMeta) lastMetaRefreshAt = nowMs
+  pollError.value = cycleError
+  accessExpired.value = cycleAccessExpired
+  if (fetchMeta && metaOk) lastMetaRefreshAt = nowMs
   if (tab.value !== page || changedAccount && user.value && (page === 'machines' || page === 'alerts' || page === 'settings')) {
     void refresh(true)
     return
   }
   if (page === 'machines' && selectedId.value) await loadDetail(time, true, forceMeta)
   if ((page === 'faults' || page === 'history') && selectedFaultId.value) await loadFault(selectedFaultId.value)
-  if (epoch === refreshEpoch) {
+  if (epoch === refreshEpoch && !accessExpired.value) {
     pollTimer = setTimeout(() => void refresh(false), document.visibilityState === 'hidden' ? HIDDEN_POLL_MS : FOREGROUND_POLL_MS)
   }
 }
 
 async function manualRefresh() {
   refreshing.value = true
+  actionError.value = ''
   lastDetailHistoryAt = 0
   try {
     await refresh(true)
@@ -781,12 +843,14 @@ async function loadDetail(time = buildRange(), silent = false, forceHistory = !s
     machineFaultsCursor.value = ''
     detailError.value = ''
     mobileDetail.value = false
-    error.value = '该机器已被移除并永久清理。'
+    actionError.value = '该机器已被移除并永久清理。'
     return
   } else noteFailure(detailResult.reason)
   if (fetchHistory) {
-    lastDetailHistoryAt = nowMs
-    lastDetailHistoryId = id
+    if (historyResult.status === 'fulfilled' && faultsResult.status === 'fulfilled') {
+      lastDetailHistoryAt = nowMs
+      lastDetailHistoryId = id
+    }
     detailError.value = historyResult.status === 'rejected' ? message(historyResult.reason) : ''
     if (historyResult.status === 'fulfilled' && historyResult.value) history.value = historyResult.value
     if (faultsResult.status === 'fulfilled' && faultsResult.value) {
@@ -805,6 +869,7 @@ function choose(id: string) {
     machineFaultsCursor.value = ''
     detailError.value = ''
   }
+  lastDetailHistoryAt = 0
   selectedId.value = id
   mobileDetail.value = true
   void loadDetail()
@@ -885,7 +950,7 @@ function ensureBoundAccount() {
     return false
   }
   if (!accountBound.value) {
-    error.value = `请先在设置中绑定 ${missingBindingsText(user.value)} 后再使用此功能。`
+    actionError.value = `请先在设置中绑定 ${missingBindingsText(user.value)} 后再使用此功能。`
     go('settings')
     return false
   }
@@ -967,6 +1032,7 @@ async function mutation(path: string, method: string, data?: unknown) {
   const token = user.value?.csrfToken
   if (!token) { loginOpen.value = true; return false }
   flashHint('')
+  actionError.value = ''
   try {
     await request(path, method, token, data)
     if (user.value?.csrfToken !== token) return false
@@ -976,7 +1042,7 @@ async function mutation(path: string, method: string, data?: unknown) {
   } catch (ex) {
     if (user.value?.csrfToken === token) {
       if (unauthorized(ex)) signedOut()
-      else noteFailure(ex)
+      else noteActionFailure(ex)
     }
     return false
   }
@@ -1004,7 +1070,7 @@ async function logout() {
   } catch (ex) {
     if (user.value?.csrfToken !== token) return
     if (unauthorized(ex)) signedOut()
-    else noteFailure(ex)
+    else noteActionFailure(ex)
   }
 }
 
@@ -1045,6 +1111,11 @@ function updateHeaderHeight() {
 }
 
 onMounted(() => {
+  setAccessExpiredHandler(() => {
+    accessExpired.value = true
+    pollError.value = '外层访问授权已过期，请刷新页面重新完成验证。'
+    clearTimeout(pollTimer)
+  })
   clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
   window.addEventListener('keydown', onKeydown)
   document.addEventListener('visibilitychange', onVisibilityChange)
@@ -1056,6 +1127,7 @@ onMounted(() => {
   void refresh()
 })
 onBeforeUnmount(() => {
+  setAccessExpiredHandler(null)
   clearTimeout(pollTimer)
   clearTimeout(hintTimer)
   clearInterval(clockTimer)
@@ -1207,9 +1279,18 @@ onBeforeUnmount(() => {
         </span>
         <button v-if="tab !== 'settings'" type="button" class="small primary" @click="go('settings')">前往完成绑定</button>
       </div>
-      <div v-if="error" class="warning" :class="{ 'binding-banner': accessExpired }" role="alert">
+      <div v-if="error" class="warning binding-banner" role="alert">
         <span>{{ error }}</span>
         <button v-if="accessExpired" type="button" class="small primary" @click="reloadPage">刷新重新验证</button>
+        <button
+          v-else-if="!pollError && actionError"
+          type="button"
+          class="small quiet"
+          aria-label="关闭提示"
+          @click="actionError = ''"
+        >
+          <UiIcon name="close" :size="12" />
+        </button>
       </div>
       <p v-if="hint" class="save-hint" role="status">{{ hint }}</p>
 
@@ -1354,7 +1435,9 @@ onBeforeUnmount(() => {
               <span class="nearby-coords mono">
                 ({{ Math.round(nearbyAnchor.x) }}, {{ Math.round(nearbyAnchor.y) }}, {{ Math.round(nearbyAnchor.z) }})
               </span>
-              <span class="count-chip">{{ visibleMachines.length }} 台在 {{ nearbyRadius }} 格内</span>
+              <span class="count-chip">
+                {{ nearbyRadius }} 格内 {{ nearbyInRangeCount }} 台<template v-if="visibleMachines.length !== nearbyInRangeCount"> · 筛选后 {{ visibleMachines.length }} 台</template>
+              </span>
             </div>
             <div class="nearby-controls">
               <div class="segmented nearby-radius-group" role="group" aria-label="附近筛选半径">

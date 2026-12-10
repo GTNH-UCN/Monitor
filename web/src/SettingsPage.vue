@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  ApiError, items, message, request, type Group, type HiddenConfig, type IconPack,
-  type Machine, type Page, type User,
+  ApiError, isAccessExpired, isUnauthorized, items, message, request, type Group, type HiddenConfig,
+  type IconPack, type Machine, type Page, type User,
 } from './api'
 import {
   builtinFaultKindOptions, coordinates, deliveryName, deliveryReason, dimensionName,
@@ -308,8 +308,6 @@ async function load(refreshMode: FormRefreshMode = 'none') {
   if (!user) return
   const epoch = ++loadSequence
   const qqRevision = qqPreferencePending.value ? null : qqPreferenceRevision
-  const preserveAlerts = refreshMode !== 'alerts' && refreshMode !== 'all' && alertsDirty.value
-  const preserveRuntime = refreshMode !== 'runtime' && refreshMode !== 'all' && runtimeDirty.value
   const data = await Promise.allSettled([
     qqRevision === null || !user.playerId ? Promise.resolve(null) : request<QQBinding>('/me/qq'),
     user.role === 'admin' ? request<QQGroup[] | Page<QQGroup>>('/admin/qq/groups') : Promise.resolve([]),
@@ -319,11 +317,14 @@ async function load(refreshMode: FormRefreshMode = 'none') {
     user.role === 'admin' ? request<QQBinding[] | Page<QQBinding>>('/admin/qq/bindings') : Promise.resolve([]),
   ] as const)
   if (!active || loadSequence !== epoch) return
-  if (data.some(result => result.status === 'rejected' && result.reason instanceof ApiError && result.reason.status === 401)) {
+  if (data.some(result => result.status === 'rejected' && isUnauthorized(result.reason))) {
     emit('expired')
     return
   }
   const [personal, groupList, sessionResult, settings, status, known] = data
+  // 在 await 返回后、覆写 config.value 前重新读取 dirty 状态，避免请求在途期间用户的最新草稿被旧快照覆盖。
+  const preserveRuntime = refreshMode !== 'runtime' && refreshMode !== 'all' && runtimeDirty.value
+  const preserveAlerts = refreshMode !== 'alerts' && refreshMode !== 'all' && alertsDirty.value
   if (qqRevision === qqPreferenceRevision) {
     qq.value = personal.status === 'fulfilled' ? personal.value : null
     if (qq.value?.bound) qqCode.value = null
@@ -345,7 +346,7 @@ async function load(refreshMode: FormRefreshMode = 'none') {
 
 function showFailure(ex: unknown) {
   if (!active) return
-  if (ex instanceof ApiError && ex.status === 401) emit('expired')
+  if (isUnauthorized(ex)) emit('expired')
   else failure.value = message(ex)
 }
 
@@ -440,11 +441,11 @@ async function saveQqPreference(enabled: boolean) {
     else failure.value = '通知偏好未保存，请检查当前绑定状态。'
   } catch (ex) {
     showFailure(ex)
-    if (!(ex instanceof ApiError && ex.status === 401) && active) {
+    if (!isUnauthorized(ex) && !isAccessExpired(ex) && active) {
       try {
         qq.value = await request<QQBinding>('/me/qq')
       } catch (readError) {
-        if (readError instanceof ApiError && readError.status === 401) showFailure(readError)
+        if (isUnauthorized(readError)) showFailure(readError)
         else failure.value += ' 未能重新读取绑定状态。'
       }
     }
@@ -573,7 +574,8 @@ async function addGlobalHidden() {
         await request('/admin/hidden/models', 'POST', token, { modelKey: key, displayName: model?.label ?? key })
         ok++
       } catch (ex) {
-        if (ex instanceof ApiError && ex.status === 401) { emit('expired'); return }
+        if (isUnauthorized(ex)) { emit('expired'); return }
+        if (isAccessExpired(ex)) { failure.value = message(ex); return }
         failedKeys.push(key)
         failedReasons.push(`${model?.label ?? key}：${message(ex)}`)
       }
@@ -621,7 +623,8 @@ async function addPersonalHidden() {
         await request('/me/hidden', 'POST', token, { scope, targetKey: key, label })
         ok++
       } catch (ex) {
-        if (ex instanceof ApiError && ex.status === 401) { emit('expired'); return }
+        if (isUnauthorized(ex)) { emit('expired'); return }
+        if (isAccessExpired(ex)) { failure.value = message(ex); return }
         failedKeys.push(key)
         failedReasons.push(`${label}：${message(ex)}`)
       }

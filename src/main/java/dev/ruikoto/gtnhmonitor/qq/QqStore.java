@@ -463,7 +463,9 @@ public final class QqStore {
             desiredAccount, now - 7_200_000L);
         execute(connection, "DELETE FROM qq_faults WHERE batch IN (SELECT id FROM qq_batches"
             + " WHERE phase IN " + TERMINAL_PHASES + " AND expires<?)"
-            + " AND NOT EXISTS(SELECT 1 FROM qq_delivery d WHERE d.batch=qq_faults.batch)",
+            + " AND NOT EXISTS(SELECT 1 FROM qq_delivery d WHERE d.batch=qq_faults.batch)"
+            + " AND NOT EXISTS(SELECT 1 FROM qq_delivery_faults df JOIN qq_delivery d ON d.id=df.delivery"
+            + " WHERE d.app=qq_faults.app AND df.incident_id=qq_faults.incident_id)",
             limit);
         execute(connection, "DELETE FROM qq_batches WHERE phase IN " + TERMINAL_PHASES + " AND expires<?"
             + " AND NOT EXISTS (SELECT 1 FROM qq_faults f WHERE f.batch=qq_batches.id)"
@@ -585,16 +587,20 @@ public final class QqStore {
             int attached = deliveryId == 0 ? 0
                 : (int) number(connection, "SELECT COUNT(*) FROM qq_delivery_faults WHERE delivery=?", deliveryId);
             for (PendingRecovery item : items) {
+                long itemExpires = item.recovered + queueMaxAgeMs;
                 if (deliveryId == 0 || attached >= MAX_FAULTS_PER_BATCH) {
                     long sendAt = Math.min(item.recovered, now) + windowMs;
-                    long expires = item.recovered + queueMaxAgeMs;
                     deliveryId = number(connection, "INSERT INTO qq_delivery"
                         + "(app,batch,target_kind,target_id,openid,label,operation,state,next_at,expires,"
                         + " source_delivery,recovery_incident) VALUES(?,?,?,?,?,?,'RECOVERY','PENDING',?,?,?,?)"
                         + " RETURNING id",
                         config.appId, item.batch, item.targetKind, item.targetId, item.openId, item.label,
-                        sendAt, expires, item.sourceDelivery, item.incidentId);
+                        sendAt, itemExpires, item.sourceDelivery, item.incidentId);
                     attached = 0;
+                } else {
+                    // 较新恢复并入已有待发批次时同步延长截止时间，避免继承较早恢复记录的临期 expires。
+                    execute(connection, "UPDATE qq_delivery SET expires=max(expires,?) WHERE id=?",
+                        itemExpires, deliveryId);
                 }
                 attached += execute(connection,
                     "INSERT OR IGNORE INTO qq_delivery_faults(delivery,incident_id,state) VALUES(?,?,'CANDIDATE')",
@@ -607,7 +613,7 @@ public final class QqStore {
         throws SQLException {
         return number(connection, "SELECT d.id FROM qq_delivery d WHERE d.app=? AND d.operation='RECOVERY'"
             + " AND d.state='PENDING' AND d.attempts=0 AND d.target_kind=? AND d.target_id=? AND d.openid=?"
-            + " AND d.next_at>? AND d.expires>?"
+            + " AND d.next_at>? AND d.expires>? AND d.next_at<d.expires"
             + " AND (SELECT COUNT(*) FROM qq_delivery_faults df WHERE df.delivery=d.id)<?"
             + " ORDER BY d.id DESC LIMIT 1",
             app, head.targetKind, head.targetId, head.openId, now, now, MAX_FAULTS_PER_BATCH);
@@ -624,7 +630,11 @@ public final class QqStore {
         }
         long retryAt = limitUntil(connection, config, work.target, now);
         if (retryAt > now) {
-            execute(connection, "UPDATE qq_delivery SET next_at=? WHERE id=?", retryAt, work.id);
+            if (retryAt >= work.expires) {
+                setState(connection, work.id, "EXPIRED", "queue_expired", null, null);
+            } else {
+                execute(connection, "UPDATE qq_delivery SET next_at=? WHERE id=?", retryAt, work.id);
+            }
             return null;
         }
         List<Incident> toSend = new ArrayList<>();

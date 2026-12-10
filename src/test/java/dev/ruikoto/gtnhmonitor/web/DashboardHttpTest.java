@@ -113,12 +113,12 @@ class DashboardHttpTest {
             MonitorHttpServer web = MonitorHttpServer.start("127.0.0.1", 0, fixture.auth, () -> snapshots)) {
             String root = "http://127.0.0.1:" + web.address().getPort();
 
-            // 1. 支持 limit=500，拒绝 limit=1001
+            // 1. 支持 limit=500，拒绝 limit=1001；兼容 x-gzip 与 Vary: Accept-Encoding, Cookie
             RawResult gzipped = rawCall(root, "GET", "/api/v1/machines?limit=500&sort=id",
-                Collections.singletonMap("Accept-Encoding", "gzip, deflate"));
+                Collections.singletonMap("Accept-Encoding", "x-gzip, deflate"));
             assertEquals(200, gzipped.status);
             assertEquals("gzip", gzipped.headers.get("content-encoding"));
-            assertEquals("Accept-Encoding", gzipped.headers.get("vary"));
+            assertEquals("Accept-Encoding, Cookie", gzipped.headers.get("vary"));
             assertEquals("private, no-cache", gzipped.headers.get("cache-control"));
             String etag = gzipped.headers.get("etag");
             assertNotNull(etag);
@@ -143,10 +143,19 @@ class DashboardHttpTest {
             RawResult overLimit = rawCall(root, "GET", "/api/v1/machines?limit=1001", Collections.emptyMap());
             assertEquals(400, overLimit.status);
 
-            // 5. 未登录访问 /api/v1/me/location 返回 401
+            // 5. 未登录访问 /api/v1/me/location 返回 401 且不缓存；已登录 /auth/me 也保持 no-store 无 ETag
             RawResult locUnauth = rawCall(root, "GET", "/api/v1/me/location", Collections.emptyMap());
             assertEquals(401, locUnauth.status);
             assertEquals("no-store", locUnauth.headers.get("cache-control"));
+            Result reg = call(root, "POST", "/auth/register", root, null, null,
+                "{\"username\":\"SecCheck\",\"password\":\"website-password\"}");
+            assertEquals(204, reg.status);
+            String session = reg.cookie.split(";", 2)[0];
+            RawResult authMe = rawCall(root, "GET", "/api/v1/auth/me",
+                Collections.singletonMap("Cookie", session));
+            assertEquals(200, authMe.status);
+            assertEquals("no-store", authMe.headers.get("cache-control"));
+            assertNull(authMe.headers.get("etag"));
         }
     }
 
@@ -163,6 +172,7 @@ class DashboardHttpTest {
             RawResult cached = rawCall(root, "GET", "/", Collections.singletonMap("If-None-Match", etag));
             assertEquals(304, cached.status);
             assertEquals(0, cached.body.length);
+            assertEquals(404, rawCall(root, "GET", "/assets/..", Collections.emptyMap()).status);
         }
     }
 

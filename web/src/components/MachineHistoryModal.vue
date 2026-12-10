@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ApiError, message, request, type ChartPoint, type Fault, type History, type Machine, type Page } from '../api'
+import { isUnauthorized, message, request, type ChartPoint, type Fault, type History, type Machine, type Page } from '../api'
 import {
   coordinates, dimensionName, duration, faultId, faultKindOptions, faultName, lower,
   machineName, matchesSearchText, shortTime, stateName,
@@ -130,7 +130,7 @@ async function fetchInitial() {
     faultCursor.value = faultRes.nextCursor ?? ''
   } catch (ex) {
     if (!mounted || seq !== requestSeq) return
-    if (ex instanceof ApiError && ex.status === 401) emit('expired')
+    if (isUnauthorized(ex)) emit('expired')
     else loadError.value = message(ex)
   } finally {
     if (mounted && seq === requestSeq) loading.value = false
@@ -167,7 +167,7 @@ async function loadMore() {
     await Promise.all(tasks)
   } catch (ex) {
     if (!mounted || seq !== requestSeq) return
-    if (ex instanceof ApiError && ex.status === 401) emit('expired')
+    if (isUnauthorized(ex)) emit('expired')
     else loadError.value = message(ex)
   } finally {
     if (mounted && seq === requestSeq) loadingMore.value = false

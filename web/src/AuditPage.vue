@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ApiError, message, request, type Page } from './api'
+import { isUnauthorized, message, request, type Page } from './api'
 import { lower, shortTime } from './display'
 import SearchableSelect, { type SelectOption } from './components/SearchableSelect.vue'
 import UiIcon from './components/UiIcon.vue'
@@ -117,7 +117,7 @@ async function load(append = false) {
     nextCursor.value = response.nextCursor ?? ''
   } catch (ex) {
     if (epoch !== sequence) return
-    if (ex instanceof ApiError && ex.status === 401) emit('expired')
+    if (isUnauthorized(ex)) emit('expired')
     else failure.value = message(ex)
   } finally {
     if (epoch === sequence) pending.value = false

@@ -38,7 +38,7 @@ final class HttpCompression {
                         }
                     }
                 }
-                if ("gzip".equals(token)) {
+                if ("gzip".equals(token) || "x-gzip".equals(token)) {
                     explicitGzip = quality > 0.0;
                 } else if ("*".equals(token)) {
                     wildcardAllowed = quality > 0.0;

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import {
-  ApiError, message, request, type ChartPoint, type Fault, type Group, type History,
+  isUnauthorized, message, request, type ChartPoint, type Fault, type Group, type History,
   type IconPack, type Machine, type TeleportDestination, type User,
 } from './api'
 import {
@@ -246,7 +246,7 @@ async function teleport() {
     }
   } catch (ex) {
     if (!active || props.user?.csrfToken !== user.csrfToken || props.machine.machineId !== machine) return
-    if (ex instanceof ApiError && ex.status === 401) emit('expired')
+    if (isUnauthorized(ex)) emit('expired')
     else positionError.value = message(ex)
   } finally {
     teleporting.value = false
