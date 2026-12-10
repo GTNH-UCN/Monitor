@@ -8,7 +8,7 @@
 
 ```bash
 python3 tools/performance/backend_load.py \
-  --jar build/libs/gtnhmonitor-0.1.0-dev.jar \
+  --jar build/libs/gtnhmonitor-0.1.0.jar \
   --javac /path/to/jdk25/bin/javac \
   --java /path/to/jre26/bin/java \
   --log4j-api /path/to/log4j-api.jar \

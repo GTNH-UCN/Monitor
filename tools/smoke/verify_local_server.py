@@ -915,10 +915,18 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
         print("两次本地停服均通过游戏控制台完成", flush=True)
 
 
+def default_mod_jar() -> Path:
+    props = (ROOT / "gradle.properties").read_text(encoding="utf-8")
+    match = re.search(r"^\s*modReleaseVersion\s*=\s*(\S+)\s*$", props, re.MULTILINE)
+    if not match:
+        raise ValueError("gradle.properties 缺少 modReleaseVersion")
+    return ROOT / f"build/libs/gtnhmonitor-{match.group(1)}.jar"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--java", type=Path, default=RUNTIME, help="测试用 Temurin 26 java")
-    parser.add_argument("--jar", type=Path, default=ROOT / "build/libs/gtnhmonitor-0.1.0-dev.jar")
+    parser.add_argument("--jar", type=Path, default=default_mod_jar())
     parser.add_argument("--heap", default="4G", help="Java 测试实例堆，默认 4G")
     parser.add_argument("--startup-timeout", type=int, default=240)
     parser.add_argument("--runtime-only", action="store_true", help="仅验证启动、HTTP 和 FML 握手")

@@ -17,7 +17,7 @@ npm --prefix web run test:browser
 python3 -m unittest discover -s tools -p test_display_assets.py
 ~~~
 
-Gradle 会从锁文件安装网页依赖并将 Vue 产物打包。Node 位于独立目录时可传入 `-PnodeBin=/path/to/node/bin`。当前可安装产物为 `build/libs/gtnhmonitor-0.1.0-dev.jar`。带 `dev-dev` 或 `preshadow` 后缀的 JAR 用于构建和开发。
+Gradle 会从锁文件安装网页依赖并将 Vue 产物打包。Node 位于独立目录时可传入 `-PnodeBin=/path/to/node/bin`。当前可安装产物为 `build/libs/gtnhmonitor-0.1.0.jar`（版本号见 `gradle.properties` 的 `modReleaseVersion`）。带 `-dev` 或 `-preshadow` 后缀的 JAR 用于构建和开发。
 
 `tools/smoke/verify_local_server.py` 面向已准备的本地隔离 GTNH 2.9.2 实例。程序通过回环端口验证并使用独立测试世界。真实 QQ 权限和实际账号发送需要联调，自动化测试使用模拟接口。
 
