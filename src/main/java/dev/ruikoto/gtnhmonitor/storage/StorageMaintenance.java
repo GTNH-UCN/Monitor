@@ -14,6 +14,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 /** 局部清理和空间统计，仅维护监控数据库自身的数据。 */
 public final class StorageMaintenance {
@@ -34,7 +35,8 @@ public final class StorageMaintenance {
         return historyPaused;
     }
 
-    Result run(long now, int historyDays, int dailyDays, long budgetBytes) throws SQLException, IOException {
+    Result run(long now, int historyDays, int dailyDays, long budgetBytes,
+        MonitorDatabase.RemovedIncidentHandler onRemoved, Consumer<List<UUID>> onPurged) throws SQLException, IOException {
         if (now < 0 || historyDays < 1 || dailyDays < historyDays || dailyDays > 3_650 || budgetBytes < 1) {
             throw new IllegalArgumentException("无效的历史保留策略");
         }
@@ -44,13 +46,15 @@ public final class StorageMaintenance {
         fineBefore -= fineBefore % SnapshotHistory.QUARTER;
         long rollBefore = fineBefore;
         long removedCutoff = Math.max(0, now - SnapshotHistory.DAY);
-        List<UUID> purged = new ArrayList<>();
-        List<Long> closedIncidents = new ArrayList<>();
-        MonitorDatabase.transaction(connection, () -> {
-            purged.addAll(purgeRemovedMachines(removedCutoff, now, closedIncidents));
+        List<UUID> purged = MonitorDatabase.transact(connection, () -> {
+            List<Long> closedIncidents = new ArrayList<>();
+            List<UUID> removed = purgeRemovedMachines(removedCutoff, now, closedIncidents);
+            for (long id : closedIncidents) onRemoved.accept(connection, id);
             expire(historyCut, dailyCut, now);
             rollup(rollBefore);
+            return removed;
         });
+        if (!purged.isEmpty()) onPurged.accept(Collections.unmodifiableList(purged));
 
         long dataBytes = (pragma("page_count") - pragma("freelist_count")) * pragma("page_size");
         long reserve = Math.min(64 * MIB, budgetBytes / 8);
@@ -74,7 +78,7 @@ public final class StorageMaintenance {
         }
         Path wal = path.resolveSibling(path.getFileName() + "-wal");
         long walBytes = Files.isRegularFile(wal) ? Files.size(wal) : 0L;
-        return new Result(dataBytes, walBytes, budgetBytes, reserve, historyPaused, purged, closedIncidents);
+        return new Result(dataBytes, walBytes, budgetBytes, reserve, historyPaused);
     }
 
     void advanceBudgetGap(long now) throws SQLException {
@@ -273,18 +277,13 @@ public final class StorageMaintenance {
         public final long budgetBytes;
         public final long reservedBytes;
         public final boolean historyPaused;
-        public final List<UUID> purgedMachines;
-        public final List<Long> closedIncidents;
 
-        private Result(long dataBytes, long walBytes, long budgetBytes, long reservedBytes, boolean historyPaused,
-            List<UUID> purgedMachines, List<Long> closedIncidents) {
+        private Result(long dataBytes, long walBytes, long budgetBytes, long reservedBytes, boolean historyPaused) {
             this.dataBytes = dataBytes;
             this.walBytes = walBytes;
             this.budgetBytes = budgetBytes;
             this.reservedBytes = reservedBytes;
             this.historyPaused = historyPaused;
-            this.purgedMachines = Collections.unmodifiableList(new ArrayList<>(purgedMachines));
-            this.closedIncidents = Collections.unmodifiableList(new ArrayList<>(closedIncidents));
         }
     }
 }

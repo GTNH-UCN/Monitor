@@ -180,6 +180,7 @@ final class MonitorRuntime implements AutoCloseable {
                 markGap(snapshot.observedAt);
                 return;
             }
+            alertEvaluator.observe(snapshot);
             live.put(snapshot.machineId, snapshot);
             if (snapshot.availability == MachineSnapshot.Availability.LOADED) inactiveMachines.remove(snapshot.machineId);
             else inactiveMachines.add(snapshot.machineId);
@@ -192,13 +193,18 @@ final class MonitorRuntime implements AutoCloseable {
     private boolean evictInactiveMachine() {
         var candidates = inactiveMachines.iterator();
         if (!candidates.hasNext()) return false;
-        live.remove(candidates.next());
+        UUID evicted = candidates.next();
+        live.remove(evicted);
+        alertEvaluator.discardBaseline(evicted);
         candidates.remove();
         return true;
     }
 
     private static boolean changesHistory(MachineSnapshot first, MachineSnapshot second) {
         return first.activity != second.activity || first.availability != second.availability
+            || !java.util.Objects.equals(first.enabled, second.enabled)
+            || !java.util.Objects.equals(first.formed, second.formed)
+            || first.energyKind != second.energyKind
             || !java.util.Objects.equals(first.recipe == null ? null : first.recipe.recipeId,
                 second.recipe == null ? null : second.recipe.recipeId);
     }
@@ -601,22 +607,7 @@ final class MonitorRuntime implements AutoCloseable {
         nextAlertEvalAt = 0;
     }
 
-    private void evictPurgedMachines(MonitorDatabase currentDb, StorageMaintenance.Result result) {
-        if (result == null) return;
-        if (result.closedIncidents != null && !result.closedIncidents.isEmpty()) {
-            try {
-                currentDb.execute(connection -> MonitorDatabase.transact(connection, () -> {
-                    for (Long incidentId : result.closedIncidents) {
-                        qq.removeFault(connection, incidentId);
-                    }
-                    return null;
-                }));
-            } catch (Exception ex) {
-                LOG.warn("清理已移除机器关联的 QQ 故障记录失败", ex);
-            }
-        }
-        List<UUID> purged = result.purgedMachines;
-        if (purged == null || purged.isEmpty()) return;
+    private void evictPurgedMachines(MonitorDatabase currentDb, List<UUID> purged) {
         List<UUID> evicted = new ArrayList<>();
         synchronized (liveLock) {
             for (UUID id : purged) {
@@ -705,8 +696,7 @@ final class MonitorRuntime implements AutoCloseable {
                     return null;
                 }));
                 storageUsage = current.maintenance(now, config.historyDays, config.dailyDays,
-                    config.databaseMiB * 1024L * 1024L);
-                evictPurgedMachines(current, storageUsage);
+                    config.databaseMiB * 1024L * 1024L, qq::removeFault, purged -> evictPurgedMachines(current, purged));
                 updateBackupUsage(current, config.databasePath.resolveSibling("backups"));
             }
             if (now >= backupAt) performBackup(current, config, now);

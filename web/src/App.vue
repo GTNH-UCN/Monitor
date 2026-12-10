@@ -28,7 +28,7 @@ const TrendChart = defineAsyncComponent(() => import('./TrendChart.vue'))
 
 type Tab = 'machines' | 'faults' | 'alerts' | 'history' | 'silences' | 'settings' | 'audit'
 type Theme = 'dark' | 'light' | 'custom'
-type Rank = { machineId: string; name?: string; observedMs?: number; runningMs?: number; faultCount?: number }
+type Rank = { machineId: string; machinePresent?: boolean; name?: string; observedMs?: number; runningMs?: number; faultCount?: number }
 type Statistics = { from: number; to: number; days?: { startedAt: number; faultCount?: number }[]; machineRanks?: Rank[] }
 
 const utcDayMs = 86400000
@@ -156,6 +156,7 @@ const statistics = ref<Statistics | null>(null)
 const selectedId = ref('')
 const selectedFaultId = ref('')
 let selectedFaultTab: 'faults' | 'history' | null = null
+const selectedFaultSummary = ref<Fault>()
 const faultDetail = ref<Fault | null>(null)
 const faultDetailError = ref('')
 const faultDetailLoading = ref(false)
@@ -198,6 +199,7 @@ function clearFaultSelection() {
   faultEpoch++
   selectedFaultTab = null
   selectedFaultId.value = ''
+  selectedFaultSummary.value = undefined
   faultDetail.value = null
   faultDetailError.value = ''
   faultDetailLoading.value = false
@@ -383,6 +385,11 @@ function knownMachineName(id: string, storedName?: string) {
   return machine?.alias || machine?.display?.name || storedName || machine?.name || '机器 ' + id.slice(0, 8)
 }
 
+function hasMachineSnapshot(row: { machineId: string; machinePresent?: boolean; availability?: string }) {
+  return row.machinePresent ?? (machineMap.value.has(row.machineId)
+    || ['loaded', 'unloaded', 'removed'].includes(lower(row.availability)))
+}
+
 const faultList = computed(() => tab.value === 'history' ? pastFaults.value : currentFaults.value)
 const activeFaultCursor = computed(() => tab.value === 'history' ? pastFaultCursor.value : faultCursor.value)
 const activeFaultAppending = computed(() => faultAppending.value[tab.value === 'history' ? 1 : 0])
@@ -390,7 +397,7 @@ const hasLocalFaultFilter = computed(() => Boolean(faultText.value.trim() || ack
   || faultDimension.value || faultSilence.value))
 const selectedFault = computed(() => {
   if (faultDetail.value && faultId(faultDetail.value) === selectedFaultId.value) return faultDetail.value
-  return faultList.value.find(fault => faultId(fault) === selectedFaultId.value)
+  return faultList.value.find(fault => faultId(fault) === selectedFaultId.value) ?? selectedFaultSummary.value
 })
 const faultKinds = computed(() => [...new Set([faultKind.value,
   ...faultList.value.map(row => row.faultKind ?? row.kind)].filter((kind): kind is string => !!kind))])
@@ -641,12 +648,17 @@ async function listFaults(
   }
 }
 
+function markAccessExpired() {
+  if (accessExpired.value) return
+  accessExpired.value = true
+  pollError.value = '外层访问授权已过期，请刷新页面重新完成验证。'
+  refreshEpoch++
+  clearTimeout(pollTimer)
+}
+
 function noteFailure(ex: unknown) {
-  pollError.value = message(ex)
-  if (isAccessExpired(ex)) {
-    accessExpired.value = true
-    clearTimeout(pollTimer)
-  }
+  if (isAccessExpired(ex)) markAccessExpired()
+  else if (!accessExpired.value) pollError.value = message(ex)
 }
 
 function noteActionFailure(ex: unknown) {
@@ -722,13 +734,13 @@ function onPasswordChanged() {
 }
 
 async function refresh(forceMeta = true) {
+  if (accessExpired.value) return
   const epoch = ++refreshEpoch
   clearTimeout(pollTimer)
   let cycleError = ''
-  let cycleAccessExpired = false
   const recordCycleFailure = (ex: unknown) => {
-    cycleError = message(ex)
-    if (isAccessExpired(ex)) cycleAccessExpired = true
+    if (isAccessExpired(ex)) markAccessExpired()
+    else cycleError = message(ex)
   }
   const page = tab.value
   const startingUser = user.value
@@ -813,7 +825,6 @@ async function refresh(forceMeta = true) {
   const [, changedAccount] = await Promise.all([monitoring, identityCheck])
   if (epoch !== refreshEpoch) return
   pollError.value = cycleError
-  accessExpired.value = cycleAccessExpired
   if (fetchMeta && metaOk) lastMetaRefreshAt = nowMs
   if (tab.value !== page || changedAccount && user.value && (page === 'machines' || page === 'alerts' || page === 'settings')) {
     void refresh(true)
@@ -828,13 +839,16 @@ async function refresh(forceMeta = true) {
 }
 
 async function manualRefresh() {
+  if (accessExpired.value) return
   refreshing.value = true
   actionError.value = ''
   lastDetailHistoryAt = 0
   try {
     await refresh(true)
-    audit.value?.reload()
-    await settings.value?.reload()
+    if (!accessExpired.value) {
+      audit.value?.reload()
+      await settings.value?.reload()
+    }
   } finally {
     refreshing.value = false
   }
@@ -875,7 +889,7 @@ async function loadDetail(time = buildRange(), silent = false, forceHistory = !s
     detail.value = null
     clearMachineHistory()
     mobileDetail.value = false
-    actionError.value = '该机器已被移除并永久清理。'
+    actionError.value = '暂无可查看的机器快照。'
     return
   } else noteFailure(detailResult.reason)
   if (fetchHistory) {
@@ -916,7 +930,8 @@ function openFaultFromMachine(fault: Fault) {
   }
   selectedFaultId.value = id
   selectedFaultTab = targetTab
-  faultDetail.value = fault
+  selectedFaultSummary.value = fault
+  faultDetail.value = null
   faultDetailError.value = ''
   lastMonitorTab = targetTab
   tab.value = targetTab
@@ -959,10 +974,10 @@ async function openMachine(machineId: string) {
     clearMachineHistory()
   }
   selectedId.value = machineId
+  clearFaultSelection()
   lastMonitorTab = 'machines'
   tab.value = 'machines'
   mobileDetail.value = true
-  ++faultEpoch
   await refresh()
   const resolved = machineMap.value.get(machineId)
   if (resolved) revealMachine(resolved)
@@ -1036,6 +1051,7 @@ async function loadFault(id: string) {
 }
 
 function chooseFault(id: string) {
+  selectedFaultSummary.value = faultList.value.find(row => faultId(row) === id)
   selectedFaultId.value = id
   selectedFaultTab = tab.value === 'history' ? 'history' : 'faults'
   mobileDetail.value = true
@@ -1052,8 +1068,7 @@ function go(next: Tab) {
     ++detailEpoch
     historyLoading.value = false
   }
-  if (next !== 'faults' && next !== 'history') ++faultEpoch
-  else if (selectedFaultTab && selectedFaultTab !== next) clearFaultSelection()
+  if (selectedFaultTab && selectedFaultTab !== next) clearFaultSelection()
   void refresh()
 }
 
@@ -1142,11 +1157,7 @@ function updateHeaderHeight() {
 }
 
 onMounted(() => {
-  setAccessExpiredHandler(() => {
-    accessExpired.value = true
-    pollError.value = '外层访问授权已过期，请刷新页面重新完成验证。'
-    clearTimeout(pollTimer)
-  })
+  setAccessExpiredHandler(markAccessExpired)
   clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
   window.addEventListener('keydown', onKeydown)
   document.addEventListener('visibilitychange', onVisibilityChange)
@@ -1213,7 +1224,7 @@ onBeforeUnmount(() => {
             <UiIcon :name="theme === 'light' ? 'moon' : 'sun'" :size="14" />
             <span>{{ theme === 'light' ? '深色' : '浅色' }}</span>
           </button>
-          <button type="button" class="small quiet" @click="manualRefresh">
+          <button type="button" class="small quiet" :disabled="accessExpired" @click="manualRefresh">
             <UiIcon name="refresh" :size="14" :spin="refreshing" />
             <span>刷新</span>
           </button>
@@ -1693,7 +1704,7 @@ onBeforeUnmount(() => {
                 :key="row.machineId"
                 type="button"
                 class="rank-item"
-                :disabled="!machineMap.has(row.machineId)"
+                :disabled="!hasMachineSnapshot(row)"
                 @click="openMachine(row.machineId)"
               >
                 <span class="rank-item-top">
@@ -1702,7 +1713,7 @@ onBeforeUnmount(() => {
                     <small v-if="machineMap.has(row.machineId)" class="subtle" style="margin-left: 6px; font-weight: 400">
                       {{ dimensionName(machineMap.get(row.machineId)!.dimension) }} ({{ coordinates(machineMap.get(row.machineId)!) }})
                     </small>
-                    <small v-else class="subtle" style="margin-left: 6px; font-weight: 400">已移除清理</small>
+                    <small v-else-if="!hasMachineSnapshot(row)" class="subtle" style="margin-left: 6px; font-weight: 400">暂无可查看的机器快照</small>
                   </span>
                   <span class="rank-item-meta">
                     <span class="number">{{ row.observedMs ? Math.round((row.runningMs ?? 0) * 100 / row.observedMs) + '%' : '—' }} 运行</span>
@@ -1798,7 +1809,7 @@ onBeforeUnmount(() => {
           :dragging="draggingSplit"
           :now="now"
           :user="user"
-          :has-machine="id => machineMap.has(id)"
+          :has-machine="hasMachineSnapshot"
           :machine-label="knownMachineName"
           @choose="chooseFault"
           @load-more="listFaults(tab === 'history', true)"

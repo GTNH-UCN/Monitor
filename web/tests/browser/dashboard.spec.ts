@@ -487,6 +487,40 @@ test('当前故障与历史不混用选中详情，机器记录仍能跳转到�
   await expect(detail.getByText(previous.gtReason)).toBeVisible()
 })
 
+test('机器列表读取失败时仍能从故障和排行打开可用快照', async ({ page }) => {
+  await mockMonitor(page, false)
+  const time = Date.now() - 10_000
+  const archivedId = '381ffcd6-df93-4dba-a065-2c15975ebfb9'
+  const current = { ...fault, machineName: machine.name, machinePresent: true, startedAt: time, endedAt: time + 3000,
+    availability: 'LOADED' }
+  const archived = { ...current, id: 4, machineId: archivedId, machineName: '归档离心机', machinePresent: false,
+    availability: 'UNKNOWN', endChange: 'REMOVED' }
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({
+    status: 503, json: { message: '机器列表暂不可用' },
+  }))
+  await page.route('**/api/v1/faults?*', route => route.fulfill({ json: { items: [current, archived] } }))
+  await page.route('**/api/v1/faults/2', route => route.fulfill({ json: current }))
+  await page.route('**/api/v1/faults/4', route => route.fulfill({ json: archived }))
+  await page.route('**/api/v1/statistics?*', route => route.fulfill({ json: {
+    from: time - 24 * 3_600_000, to: time, days: [], machineRanks: [
+      { machineId: machine.machineId, name: machine.name, machinePresent: true, faultCount: 1 },
+      { machineId: archivedId, name: archived.machineName, machinePresent: false, faultCount: 1 },
+    ],
+  } }))
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: '历史与统计' }).click()
+  const ranking = page.locator('.rank-list')
+  await expect(ranking.getByRole('button', { name: new RegExp(machine.name) })).toBeEnabled()
+  await expect(ranking.getByRole('button', { name: /归档离心机/ })).toBeDisabled()
+  const list = page.getByRole('region', { name: '故障列表' })
+  const detail = page.getByRole('region', { name: '故障详情' })
+  await list.getByRole('button', { name: /归档离心机/ }).click()
+  await expect(detail.getByText('暂无可查看的机器快照')).toBeVisible()
+  await list.getByRole('button', { name: new RegExp(machine.name) }).click()
+  await detail.getByRole('button', { name: '查看机器' }).click()
+  await expect(page.getByRole('region', { name: '机器详情' }).getByRole('heading', { name: machine.name })).toBeVisible()
+})
+
 test('私聊告警只允许绑定玩家修改，并以服务端确认的设置为准', async ({ page }) => {
   await mockMonitor(page)
   let binding = { bound: false, enabled: false }
@@ -1159,6 +1193,40 @@ test('机器历史切换范围后单独提示故障读取失败，仍显示新�
   await expect(detail.getByText('old-range-fault')).toBeHidden()
 })
 
+test('跳转到主列表窗口外的故障时仍可重试读取详情', async ({ page }) => {
+  await mockMonitor(page, false)
+  const old = { ...fault, id: 43, startedAt: Date.now() - 2 * 86_400_000, endedAt: Date.now() - 86_400_000,
+    gtReason: 'older-fault-summary' }
+  let detailAvailable = false
+  await page.route('**/api/v1/faults?*', route => {
+    const params = new URL(route.request().url()).searchParams
+    const from = Number(params.get('from'))
+    return route.fulfill({ json: { items: from <= old.startedAt && params.get('state') === 'all' ? [old] : [] } })
+  })
+  await page.route('**/api/v1/faults/43', route => detailAvailable
+    ? route.fulfill({ json: { ...old, gtReason: 'older-fault-detail' } })
+    : route.fulfill({ status: 503, json: { message: '故障详情暂不可用' } }))
+  await page.goto('/')
+  await page.locator('.machine-card').click()
+  await page.getByRole('button', { name: '查看完整记录' }).click()
+  const modal = page.getByRole('dialog')
+  await modal.getByRole('button', { name: '7 天', exact: true }).click()
+  await modal.getByRole('button', { name: '故障详情', exact: true }).click()
+  const list = page.getByRole('region', { name: '故障列表' })
+  const detail = page.getByRole('region', { name: '故障详情' })
+  await expect(list.getByText('此处没有符合条件的故障记录。')).toBeVisible()
+  await expect(detail.getByText(old.gtReason)).toBeVisible()
+  await expect(detail.getByRole('alert')).toContainText('故障详情暂不可用')
+
+  detailAvailable = true
+  await detail.getByRole('button', { name: '重试故障详情' }).click()
+  await expect(detail.getByText('older-fault-detail')).toBeVisible()
+  const nav = page.getByRole('navigation')
+  await nav.getByRole('button', { name: /当前故障/ }).click()
+  await nav.getByRole('button', { name: '历史与统计' }).click()
+  await expect(detail.getByText('选择一条记录查看故障详情。')).toBeVisible()
+})
+
 test('完整记录重试只加载失败的分页，切换到失败的时间范围时清除旧记录', async ({ page }) => {
   await mockMonitor(page, false)
   const now = Date.now()
@@ -1318,7 +1386,7 @@ test('清除筛选后忽略在途定位，并可以重新查找附近机器', as
   await expect(bar).toBeVisible()
 })
 
-test('外层 Cloudflare Access 授权过期返回 HTML 时提示刷新重新验证且不误登出子组件', async ({ page }) => {
+test('外层 Cloudflare Access 授权过期时保留提示，已发出的旧轮询不会恢复轮询或登出', async ({ page }) => {
   await mockMonitor(page, true)
   await page.goto('/')
   await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeVisible()
@@ -1327,6 +1395,16 @@ test('外层 Cloudflare Access 授权过期返回 HTML 时提示刷新重新验�
   await page.route('**/api/v1/machines/*/teleport', route =>
     route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: '<html>Access Login</html>' }))
   await page.locator('.machine-card').first().click()
+  let releaseOverview!: () => void
+  const pendingOverview = new Promise<void>(resolve => { releaseOverview = resolve })
+  await page.route('**/api/v1/overview', async route => {
+    await pendingOverview
+    await route.fulfill({ json: { discovered: 1, loaded: 1, running: 1, faulted: 0, updatedAt: Date.now() } })
+  })
+  const refreshRequested = page.waitForRequest('**/api/v1/overview')
+  const refresh = page.getByRole('button', { name: '刷新', exact: true })
+  await refresh.click()
+  await refreshRequested
   await page.getByRole('button', { name: '传送过去' }).click()
 
   const alert = page.locator('.warning.binding-banner[role="alert"]')
@@ -1334,4 +1412,13 @@ test('外层 Cloudflare Access 授权过期返回 HTML 时提示刷新重新验�
   await expect(alert.getByRole('button', { name: '刷新重新验证' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeVisible()
   await expect(page.getByRole('dialog')).toBeHidden()
+
+  const oldResponse = page.waitForResponse('**/api/v1/overview')
+  releaseOverview()
+  await oldResponse
+  const restarted = page.waitForRequest('**/api/v1/overview', { timeout: 500 }).then(() => true, () => false)
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  expect(await restarted).toBe(false)
+  await expect(refresh).toBeDisabled()
+  await expect(alert.getByRole('button', { name: '刷新重新验证' })).toBeVisible()
 })

@@ -125,6 +125,7 @@ export interface Fault {
   acknowledgedBy?: string | null
   silenced?: boolean
   availability?: string
+  machinePresent?: boolean
   notification?: string
   deliveries?: Delivery[]
 }
@@ -274,7 +275,10 @@ export async function request<T>(path: string, method = 'GET', csrf?: string, bo
     throw new ApiError(304, '缓存状态异常，请刷新重试', 'cache_miss')
   }
   if (response.status === 204) return undefined as T
-  const value = await response.json().catch(() => null)
+  const value = await response.json().catch(() => {
+    if (response.ok) throw new ApiError(502, '暂时无法连接监控服务', 'invalid_response')
+    return null
+  })
   if (!response.ok) {
     if (isGet && epoch === cacheEpoch && (response.status === 401 || response.status === 403 || response.status === 404)) {
       etagCache.delete(path)

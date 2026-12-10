@@ -3,6 +3,7 @@ package dev.ruikoto.gtnhmonitor.qq;
 import static dev.ruikoto.gtnhmonitor.model.FaultObservation.Change.RECOVERED;
 import static dev.ruikoto.gtnhmonitor.model.FaultObservation.Change.STARTED;
 import static dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind.ELECTRIC_POWER_LOSS;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -15,8 +16,10 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
@@ -26,9 +29,11 @@ import org.junit.jupiter.api.io.TempDir;
 import org.sqlite.JDBC;
 
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
+import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.SendResult;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.Target;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
+import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 
 class QqStoreTest {
 
@@ -490,6 +495,48 @@ class QqStoreTest {
     }
 
     @Test
+    void machinePurgeAndItsNotificationRemovalCommitTogetherAfterRetry() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        UUID world = UUID.randomUUID();
+        MachineSnapshot loaded = new MachineSnapshot(MACHINE, world, 0, 0, 64, 0, 1, "泵", "Machine",
+            MachineSnapshot.Availability.LOADED, MachineSnapshot.Activity.IDLE, true, true,
+            MachineSnapshot.EnergyKind.EU, START, 1, 1, 0, 0, null, null);
+        long maintenanceAt = START + 86_400_002;
+        long budget = 512L * 1024 * 1024;
+        try (MonitorDatabase db = MonitorDatabase.open(directory.resolve("purge.db"), START)) {
+            db.execute(tx -> {
+                QqStore.initialize(tx);
+                return null;
+            });
+            db.recordSnapshot(loaded);
+            db.record(new FaultObservation(MACHINE, 1, 1, START, STARTED, ELECTRIC_POWER_LOSS, "power_loss"),
+                (tx, id, event) -> QqStore.recordFault(tx, config,
+                    new QqFault(id, MACHINE, "泵", 0, 0, 64, 0, event.kind, event.change, event.observedAt), START));
+            db.recordSnapshot(loaded.withAvailability(MachineSnapshot.Availability.REMOVED, START + 1, 2, 2));
+
+            List<UUID> evicted = new ArrayList<>();
+            assertThrows(SQLException.class, () -> db.maintenance(maintenanceAt, 30, 180, budget, (tx, id) -> {
+                QqStore.removeFault(tx, id);
+                throw new SQLException("模拟通知关联写入失败");
+            }, evicted::addAll));
+            assertTrue(evicted.isEmpty());
+            assertNull(db.recentFaults(MACHINE, 10).get(0).endedAt);
+            assertEquals(1, db.read(tx -> MonitorHistory.lastMachines(tx, world, START)).size());
+            assertFalse(db.<Boolean>read(QqStoreTest::notificationRemoved));
+
+            db.maintenance(maintenanceAt, 30, 180, budget, QqStore::removeFault, purged -> {
+                evicted.addAll(purged);
+                assertDoesNotThrow(() -> {
+                    assertTrue(db.read(tx -> MonitorHistory.lastMachines(tx, world, START)).isEmpty());
+                    assertTrue(db.<Boolean>read(QqStoreTest::notificationRemoved));
+                });
+            });
+            assertEquals(Collections.singletonList(MACHINE), evicted);
+            assertEquals(FaultObservation.Change.REMOVED, db.recentFaults(MACHINE, 10).get(0).endChange);
+        }
+    }
+
+    @Test
     void aCommittedClaimWithoutAnySendCanBeSafelyReclaimed() throws Exception {
         QqConfig config = new QqConfig(true, "1234", "fake_secret", "测试服", QqConfig.Route.GROUP_ONLY,
             600, 10, true, 1, 1, EnumSet.of(ELECTRIC_POWER_LOSS), 1);
@@ -556,6 +603,14 @@ class QqStoreTest {
             assertNull(claim(c, config, Collections.emptySet(), START + 10000));
             record(c, config, 2, MACHINE, START + 30000, STARTED);
             assertNotNull(claim(c, config, Collections.emptySet(), START + 40000));
+        }
+    }
+
+    private static boolean notificationRemoved(Connection connection) throws SQLException {
+        try (Statement query = connection.createStatement();
+            ResultSet rows = query.executeQuery("SELECT removed FROM qq_faults")) {
+            assertTrue(rows.next());
+            return rows.getBoolean(1);
         }
     }
 

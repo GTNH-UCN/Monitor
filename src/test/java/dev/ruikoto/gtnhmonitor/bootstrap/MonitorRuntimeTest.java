@@ -34,6 +34,8 @@ import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Activity;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Availability;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.EnergyKind;
+import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
+import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 
 class MonitorRuntimeTest {
 
@@ -193,6 +195,33 @@ class MonitorRuntimeTest {
         try (MonitorRuntime third = new MonitorRuntime(config, server)) {
             MonitorRuntime.await(third.reload());
             assertEquals(EnumSet.of(maintenance), third.openNativeKinds(machine.machineId));
+        }
+    }
+
+    @Test
+    void coalescingStructureChangesInBlockedMachineRecordsObservationGap() throws Exception {
+        Path server = Files.createDirectory(base.resolve("coalesced-state"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID machine = UUID.randomUUID();
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            MonitorRuntime.await(runtime.reload());
+            // 不启动周期调度器，在停服写入前积压同一台已禁用机器的两个结构状态。
+            runtime.publish(new MachineSnapshot(machine, world, 0, 3, 60, 0, 43, "研磨机", "GtMachine",
+                Availability.LOADED, Activity.BLOCKED, false, false, EnergyKind.EU, now, 1, 1, 0, 0, null, null));
+            runtime.publish(new MachineSnapshot(machine, world, 0, 3, 60, 0, 43, "研磨机", "GtMachine",
+                Availability.LOADED, Activity.BLOCKED, false, true, EnergyKind.EU, now + 1, 2, 2, 0, 0, null, null));
+        }
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("coalesced-state-monitor-data/monitor.db"), now + 2)) {
+            MonitorHistory.History history = db.read(c -> MonitorHistory.history(c, machine, now, now + 60_000, 10,
+                null, null));
+            assertEquals(1, history.events.size());
+            assertEquals(Boolean.TRUE, history.events.get(0).formed);
+            assertEquals(1, history.gaps.size());
+            assertEquals("observation_queue", history.gaps.get(0).reason);
+            assertEquals(now, history.gaps.get(0).from);
         }
     }
 

@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation.Change;
@@ -27,8 +28,26 @@ final class CustomAlertEvaluator {
 
     private final Map<UUID, MachineTrack> tracks = new HashMap<>();
     private final Map<BindingKey, RuleBinding> bindings = new HashMap<>();
+    private final ConcurrentHashMap<UUID, SampleBaseline> pendingBaselines = new ConcurrentHashMap<>();
+
+    /** 游戏线程只汇总已采集的正向证据，规则绑定与防抖状态仍由存储线程独占。 */
+    void observe(MachineSnapshot snapshot) {
+        if (snapshot.availability == Availability.REMOVED) {
+            discardBaseline(snapshot.machineId);
+        } else if (snapshot.availability == Availability.LOADED) {
+            boolean running = snapshot.activity == Activity.RUNNING;
+            pendingBaselines.compute(snapshot.machineId, (id, previous) ->
+                previous == null || (running && !previous.running) ? new SampleBaseline(snapshot.sequence, running) : previous);
+        }
+    }
+
+    /** 实时索引淘汰机器后，不再保留该机器尚未评估的观察。 */
+    void discardBaseline(UUID machineId) {
+        pendingBaselines.remove(machineId);
+    }
 
     void forgetMachine(UUID machineId) {
+        discardBaseline(machineId);
         tracks.remove(machineId);
         bindings.keySet().removeIf(key -> key.machineId.equals(machineId));
     }
@@ -110,6 +129,13 @@ final class CustomAlertEvaluator {
         // 评估所有当前机器快照（非 MACHINE_REMOVED 规则先于 MACHINE_REMOVED 执行，避免移除收敛误伤新告警）
         for (MachineSnapshot machine : live.values()) {
             MachineTrack track = tracks.computeIfAbsent(machine.machineId, ignored -> new MachineTrack());
+            SampleBaseline baseline = pendingBaselines.get(machine.machineId);
+            // 并发发布的新观察不能作为较早快照的停机证据。
+            if (baseline != null && baseline.sequence <= machine.sequence
+                && pendingBaselines.remove(machine.machineId, baseline)) {
+                track.wasObserved = true;
+                track.wasRunning |= baseline.running;
+            }
             if (machine.availability == Availability.LOADED) {
                 track.wasObserved = true;
                 if (machine.activity == Activity.RUNNING) track.wasRunning = true;
@@ -258,6 +284,16 @@ final class CustomAlertEvaluator {
     private static final class MachineTrack {
         boolean wasRunning;
         boolean wasObserved;
+    }
+
+    private static final class SampleBaseline {
+        final long sequence;
+        final boolean running;
+
+        SampleBaseline(long sequence, boolean running) {
+            this.sequence = sequence;
+            this.running = running;
+        }
     }
 
     private static final class RuleBinding {

@@ -72,6 +72,8 @@ public final class MachineSnapshot {
         EnergyKind energyKind, long observedAt, long sequence, long gameTick, int progress, int maxProgress,
         Long energyPerTick, int parallel, long runSequence, RecipeSnapshot recipe,
         List<RecipeSnapshot.Resource> pendingOutputs, Long removedAt) {
+        // 拆除即结束加工。区块卸载仍保留上次观测；拆除前的配方由历史记录保存。
+        boolean removed = availability == Availability.REMOVED;
         this.machineId = machineId;
         this.worldId = worldId;
         this.dimension = dimension;
@@ -82,35 +84,34 @@ public final class MachineSnapshot {
         this.name = name;
         this.machineClass = machineClass;
         this.availability = availability;
-        this.activity = activity;
+        this.activity = removed ? Activity.NOT_APPLICABLE : activity;
         this.enabled = enabled;
         this.formed = formed;
         this.energyKind = energyKind;
         this.observedAt = observedAt;
         this.sequence = sequence;
         this.gameTick = gameTick;
-        this.progress = progress;
-        this.maxProgress = maxProgress;
-        this.energyPerTick = energyPerTick;
-        this.parallel = parallel;
-        this.runSequence = runSequence;
-        this.recipe = recipe;
-        this.pendingOutputs = pendingOutputs == null || pendingOutputs.isEmpty() ? Collections.emptyList()
+        this.progress = removed ? 0 : progress;
+        this.maxProgress = removed ? 0 : maxProgress;
+        this.energyPerTick = removed ? null : energyPerTick;
+        this.parallel = removed ? 0 : parallel;
+        this.runSequence = removed ? 0 : runSequence;
+        this.recipe = removed ? null : recipe;
+        this.pendingOutputs = removed || pendingOutputs == null || pendingOutputs.isEmpty() ? Collections.emptyList()
             : Collections.unmodifiableList(new ArrayList<>(pendingOutputs));
         this.removedAt = removedAt;
     }
 
     public MachineSnapshot withAvailability(Availability next, long time, long nextSequence, long tick) {
         Long nextRemovedAt = next == Availability.REMOVED ? (removedAt != null ? removedAt : time) : null;
-        Activity nextActivity = next == Availability.REMOVED ? Activity.NOT_APPLICABLE : activity;
-        return new MachineSnapshot(machineId, worldId, dimension, x, y, z, metaId, name, machineClass, next, nextActivity,
+        return new MachineSnapshot(machineId, worldId, dimension, x, y, z, metaId, name, machineClass, next, activity,
             enabled, formed, energyKind, time, nextSequence, tick, progress, maxProgress, energyPerTick, parallel,
-            runSequence, recipe, pendingOutputs == null ? Collections.emptyList() : pendingOutputs, nextRemovedAt);
+            runSequence, recipe, pendingOutputs, nextRemovedAt);
     }
 
     public MachineSnapshot withRemovedAt(Long time) {
         return new MachineSnapshot(machineId, worldId, dimension, x, y, z, metaId, name, machineClass, availability,
             activity, enabled, formed, energyKind, observedAt, sequence, gameTick, progress, maxProgress, energyPerTick,
-            parallel, runSequence, recipe, pendingOutputs == null ? Collections.emptyList() : pendingOutputs, time);
+            parallel, runSequence, recipe, pendingOutputs, time);
     }
 }

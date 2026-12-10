@@ -21,7 +21,7 @@ defineProps<{
   dragging?: boolean
   now: number
   user: User | null
-  hasMachine: (machineId: string) => boolean
+  hasMachine: (fault: Fault) => boolean
   machineLabel: (machineId: string, storedName?: string) => string
 }>()
 
@@ -209,11 +209,11 @@ function maintenanceDetail(fault: Fault) {
         </section>
 
         <div class="action-row" style="padding-top: 4px">
-          <button v-if="hasMachine(selectedFault.machineId)" type="button" class="subtle-btn" @click="$emit('openMachine', selectedFault.machineId)">
+          <button v-if="hasMachine(selectedFault)" type="button" class="subtle-btn" @click="$emit('openMachine', selectedFault.machineId)">
             <UiIcon name="cpu" :size="14" />
             查看机器
           </button>
-          <span v-else class="tag-chip" title="该机器已移除超过 24 小时并被清理">机器已移除并清理</span>
+          <span v-else class="tag-chip">暂无可查看的机器快照</span>
           <button
             v-if="!selectedFault.acknowledgedAt"
             type="button"

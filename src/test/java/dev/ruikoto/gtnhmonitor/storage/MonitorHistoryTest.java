@@ -37,6 +37,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.sqlite.JDBC;
 
+import com.google.gson.JsonObject;
+
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.model.RecipeSnapshot;
@@ -178,6 +180,65 @@ class MonitorHistoryTest {
             assertEquals(2_000, past.buckets.get(0).observedMs);
             MonitorHistory.Statistics statistics = db.read(c -> MonitorHistory.statistics(c, 0, 40_000, 10));
             assertEquals(2_000, statistics.days.get(0).runningMs);
+        }
+    }
+
+    @Test
+    void removedMachineClearsCurrentRunAndRestoresLegacyTombstoneWithoutChangingHistory() throws Exception {
+        RecipeSnapshot.Resource output = new RecipeSnapshot.Resource("item", "gt:material", 0, null,
+            "测试产物", "2", "item", null);
+        RecipeSnapshot recipe = new RecipeSnapshot("recent-recipe", Collections.emptyList(),
+            Collections.singletonList(output), 10, 30);
+        MachineSnapshot running = new MachineSnapshot(machine, world, 0, 3, 60, 0, 43, "研磨机", "GtMachine",
+            LOADED, RUNNING, true, true, MachineSnapshot.EnergyKind.EU, 1_000, 1, 1, 2, 10, 30L, 2, 7,
+            recipe, recipe.outputs);
+        MachineSnapshot unloaded = running.withAvailability(MachineSnapshot.Availability.UNLOADED, 1_500, 2, 2);
+        assertEquals(2, unloaded.progress);
+        assertEquals(30L, unloaded.energyPerTick);
+        assertEquals(recipe, unloaded.recipe);
+        assertEquals(recipe.outputs, unloaded.pendingOutputs);
+
+        MachineSnapshot removed = running.withAvailability(MachineSnapshot.Availability.REMOVED, 2_000, 3, 3);
+        assertEquals(MachineSnapshot.Activity.NOT_APPLICABLE, removed.activity);
+        assertEquals(0, removed.progress);
+        assertEquals(0, removed.maxProgress);
+        assertEquals(0, removed.parallel);
+        assertEquals(0, removed.runSequence);
+        assertNull(removed.energyPerTick);
+        assertNull(removed.recipe);
+        assertTrue(removed.pendingOutputs.isEmpty());
+
+        Path file = base.resolve("removed-run.db");
+        try (MonitorDatabase db = MonitorDatabase.open(file, 0)) {
+            db.recordSnapshot(running);
+            db.recordSnapshot(removed);
+            // 旧版已拆除快照仍保存了最后一轮进度、耗能与并行数。
+            JsonObject legacy = SnapshotHistory.GSON.toJsonTree(running).getAsJsonObject();
+            legacy.addProperty("availability", "REMOVED");
+            legacy.addProperty("activity", "NOT_APPLICABLE");
+            legacy.addProperty("observedAt", removed.observedAt);
+            legacy.remove("recipe");
+            legacy.remove("pendingOutputs");
+            db.execute(c -> {
+                try (PreparedStatement update = c.prepareStatement("UPDATE machines SET snapshot_json=? WHERE machine_id=?")) {
+                    update.setString(1, SnapshotHistory.GSON.toJson(legacy));
+                    update.setString(2, machine.toString());
+                    update.executeUpdate();
+                }
+                return null;
+            });
+        }
+        try (MonitorDatabase db = MonitorDatabase.open(file, 3_000)) {
+            MachineSnapshot restored = db.read(c -> MonitorHistory.lastMachines(c, world, 0)).get(0);
+            assertEquals(MachineSnapshot.Availability.REMOVED, restored.availability);
+            assertEquals(2_000L, restored.removedAt);
+            assertEquals(0, restored.maxProgress);
+            assertEquals(0, restored.runSequence);
+            assertNull(restored.energyPerTick);
+            MonitorHistory.History history = db.read(c -> MonitorHistory.history(c, machine, 0, 3_000, 10, null, null));
+            assertEquals("REMOVED", history.events.get(0).availability);
+            assertNull(history.events.get(0).recipe);
+            assertEquals(recipe.recipeId, history.events.get(1).recipe.recipeId);
         }
     }
 
@@ -374,13 +435,10 @@ class MonitorHistoryTest {
             // 标记为已移除
             db.recordSnapshot(snapshot(3, 2_000, IDLE, null).withAvailability(MachineSnapshot.Availability.REMOVED, 2_000, 3, 3));
             // 23 小时内仍可在 lastMachines(..., removedAfter) 中查到，且未被永久清理
-            StorageMaintenance.Result before24h = db.maintenance(2_000 + day - 3_600_000L, 30, 180, 512 * 1024 * 1024L);
-            assertTrue(before24h.purgedMachines.isEmpty());
+            db.maintenance(2_000 + day - 3_600_000L, 30, 180, 512 * 1024 * 1024L);
             assertEquals(1, db.read(c -> MonitorHistory.lastMachines(c, world, 2_000 - 1)).size());
             // 满 24 小时后彻底清理机器与外键关联表，自动关闭未结故障并保留历史故障记录
-            StorageMaintenance.Result after24h = db.maintenance(2_000 + day + 1_000L, 30, 180, 512 * 1024 * 1024L);
-            assertEquals(Collections.singletonList(machine), after24h.purgedMachines);
-            assertEquals(1, after24h.closedIncidents.size());
+            db.maintenance(2_000 + day + 1_000L, 30, 180, 512 * 1024 * 1024L);
             assertTrue(db.read(c -> MonitorHistory.lastMachines(c, world, 0)).isEmpty());
             assertTrue(db.read(MonitorHistory::alertRules).isEmpty());
             assertTrue(db.read(c -> MonitorHistory.userHiddenMachines(c, player)).isEmpty());

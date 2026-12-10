@@ -19,6 +19,7 @@ import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import org.sqlite.JDBC;
 import org.sqlite.ProgressHandler;
@@ -205,7 +206,14 @@ public final class MonitorDatabase implements AutoCloseable {
     /** 在存储线程定期执行保留策略、聚合与空间检查。 */
     public StorageMaintenance.Result maintenance(long now, int historyDays, int dailyDays, long budgetBytes)
         throws SQLException, IOException {
-        return storage.run(now, historyDays, dailyDays, budgetBytes);
+        return maintenance(now, historyDays, dailyDays, budgetBytes, (sql, id) -> {}, purged -> {});
+    }
+
+    /** 执行定期维护。关联记录在清理事务内更新，提交后先交付已清理的机器，再统计存储使用量。 */
+    public StorageMaintenance.Result maintenance(long now, int historyDays, int dailyDays, long budgetBytes,
+        RemovedIncidentHandler onRemoved, Consumer<List<UUID>> onPurged) throws SQLException, IOException {
+        if (!connection.getAutoCommit()) throw new IllegalStateException("定期维护必须独立提交清理事务");
+        return storage.run(now, historyDays, dailyDays, budgetBytes, onRemoved, onPurged);
     }
 
     /** 在后台使用 SQLite 原生一致性备份，发布完整副本后才轮换本模块的备份。 */
@@ -485,6 +493,14 @@ public final class MonitorDatabase implements AutoCloseable {
     public interface FaultTransitionHandler {
 
         void accept(Connection connection, long incidentId, FaultObservation observation) throws SQLException;
+    }
+
+    /** 清理机器时关闭未结故障后，在同一存储事务中处理该故障的关联记录。 */
+    @FunctionalInterface
+    public interface RemovedIncidentHandler {
+
+        /** 使用借用的写连接更新关联数据。抛出异常会回滚本次清理。 */
+        void accept(Connection connection, long incidentId) throws SQLException;
     }
 
     /** 单次故障及其结束结果。endedAt 为空表示仍待恢复。 */

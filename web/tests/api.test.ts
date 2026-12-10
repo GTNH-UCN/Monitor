@@ -73,6 +73,20 @@ describe('api request ETag cache and Cloudflare Access handling', () => {
     expect(await request<{ ok: number }>('/groups')).toEqual({ ok: 2 })
   })
 
+  it('does not cache an ETag from an unreadable success body', async () => {
+    const fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      expect(new Headers(init?.headers).get('If-None-Match')).toBeNull()
+      return new Response(JSON.stringify({ discovered: 3 }), {
+        headers: { 'Content-Type': 'application/json', ETag: 'W/"same"' },
+      })
+    }).mockResolvedValueOnce(new Response('{"discovered":', {
+      headers: { 'Content-Type': 'application/json', ETag: 'W/"same"' },
+    }))
+    vi.stubGlobal('fetch', fetch)
+    await expect(request('/overview')).rejects.toMatchObject({ code: 'invalid_response' })
+    await expect(request('/overview')).resolves.toEqual({ discovered: 3 })
+  })
+
   it('throws access_expired on 302/opaqueredirect or HTML login page without triggering app unauthorized', async () => {
     const onExpired = vi.fn()
     setAccessExpiredHandler(onExpired)

@@ -81,6 +81,59 @@ class CustomAlertEvaluatorTest {
     }
 
     @Test
+    void remembersRunningSamplePersistedBetweenAlertPasses() throws Exception {
+        UUID world = UUID.randomUUID();
+        UUID machine = UUID.randomUUID();
+        MachineSnapshot running = snap(machine, world, 1140, Availability.LOADED, Activity.RUNNING, 16L, 2_000);
+        MachineSnapshot idle = snap(machine, world, 1140, Availability.LOADED, Activity.IDLE, null, 2_250);
+        MonitorHistory.AlertRule rule;
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("between-alert-passes.db"), 1_000)) {
+            rule = db.execute(c -> MonitorHistory.createAlertRule(c, "短配方完成", "MODEL", "meta:1140", null,
+                "STOPPED_RUNNING", 1, null, true, true, UUID.randomUUID(), 1_000));
+            db.recordSnapshot(running);
+            db.recordSnapshot(idle);
+            MonitorHistory.History saved = db.read(c -> MonitorHistory.history(c, machine, 1_000, 3_000, 10, null, null));
+            assertEquals("IDLE", saved.events.get(0).activity);
+            assertEquals("RUNNING", saved.events.get(1).activity);
+        }
+        CustomAlertEvaluator evaluator = new CustomAlertEvaluator();
+        evaluator.observe(running);
+        evaluator.observe(idle);
+        Map<UUID, MachineSnapshot> latest = Collections.singletonMap(machine, idle);
+        List<FaultObservation> events = new ArrayList<>();
+        evaluator.evaluate(Collections.singletonList(rule), latest, 3_000, (m, r, e) -> events.add(e));
+        assertTrue(events.isEmpty());
+        evaluator.evaluate(Collections.singletonList(rule), latest, 4_000, (m, r, e) -> events.add(e));
+        assertEquals(1, events.size());
+        assertEquals(Kind.STOPPED_RUNNING, events.get(0).kind);
+        assertEquals(Change.STARTED, events.get(0).change);
+    }
+
+    @Test
+    void chunkUnloadUsesEarlierLoadedSampleButNotLaterReload() throws Exception {
+        UUID world = UUID.randomUUID();
+        UUID machine = UUID.randomUUID();
+        MonitorHistory.AlertRule rule;
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("between-chunk-alert-passes.db"), 1_000)) {
+            rule = db.execute(c -> MonitorHistory.createAlertRule(c, "区块卸载", "MODEL", "meta:1140", null,
+                "CHUNK_UNLOADED", 0, null, true, true, UUID.randomUUID(), 1_000));
+        }
+        CustomAlertEvaluator evaluator = new CustomAlertEvaluator();
+        MachineSnapshot unloaded = snap(machine, world, 1140, Availability.UNLOADED, Activity.IDLE, null, 3_000);
+        evaluator.observe(snap(machine, world, 1140, Availability.LOADED, Activity.IDLE, null, 5_000));
+        List<FaultObservation> events = new ArrayList<>();
+        evaluator.evaluate(Collections.singletonList(rule), Collections.singletonMap(machine, unloaded), 5_000,
+            (m, r, e) -> events.add(e));
+        assertTrue(events.isEmpty());
+
+        MachineSnapshot nextUnload = snap(machine, world, 1140, Availability.UNLOADED, Activity.IDLE, null, 6_000);
+        evaluator.evaluate(Collections.singletonList(rule), Collections.singletonMap(machine, nextUnload), 7_000,
+            (m, r, e) -> events.add(e));
+        assertEquals(1, events.size());
+        assertEquals(Kind.CHUNK_UNLOADED, events.get(0).kind);
+    }
+
+    @Test
     void modelScopeMatchesMultipleInstancesAndDisablingRuleClosesAlert() throws Exception {
         UUID world = UUID.randomUUID();
         UUID m1 = UUID.randomUUID();

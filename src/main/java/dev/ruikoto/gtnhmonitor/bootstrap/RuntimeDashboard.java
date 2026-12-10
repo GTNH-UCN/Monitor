@@ -210,8 +210,10 @@ final class RuntimeDashboard implements DashboardBackend {
                 JsonArray ranks = result.getAsJsonArray("machineRanks");
                 for (int i = 0; i < statistics.machineRanks.size(); i++) {
                     MonitorHistory.Rank rank = statistics.machineRanks.get(i);
+                    JsonObject row = ranks.get(i).getAsJsonObject();
+                    row.addProperty("machinePresent", runtime.live().containsKey(rank.machineId));
                     if (rank.displayMetaId != null) {
-                        ranks.get(i).getAsJsonObject().addProperty("name", displayName(rank.displayMetaId, rank.name));
+                        row.addProperty("name", displayName(rank.displayMetaId, rank.name));
                     }
                 }
                 return Response.ok(result);
@@ -333,6 +335,7 @@ final class RuntimeDashboard implements DashboardBackend {
         row.addProperty("machineName", label != null && label.alias != null && !label.alias.trim().isEmpty()
             ? label.alias.trim() : displayName(fault.metaId, fault.name));
         row.addProperty("availability", current == null ? "UNKNOWN" : current.availability.name());
+        row.addProperty("machinePresent", current != null);
         boolean silenced = false;
         try {
             silenced = MonitorHistory.isSilenced(sql, fault.machineId, Kind.valueOf(fault.kind), now);
