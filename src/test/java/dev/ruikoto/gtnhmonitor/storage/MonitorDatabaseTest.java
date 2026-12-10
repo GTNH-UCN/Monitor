@@ -92,6 +92,26 @@ class MonitorDatabaseTest {
     }
 
     @Test
+    void maintenanceToolDetailUpdatesInPlaceWithoutDuplicatingOpenIncident() throws Exception {
+        Path file = base.resolve("maint.db");
+        UUID machine = UUID.randomUUID();
+        try (MonitorDatabase db = MonitorDatabase.open(file, 1000)) {
+            int[] callbackCalls = {0};
+            db.record(new FaultObservation(machine, 1, 10, 1100, STARTED,
+                FaultObservation.Kind.MAINTENANCE_FAILURE, "缺 1 项：扳手"), (c, id, e) -> callbackCalls[0]++);
+            db.record(new FaultObservation(machine, 2, 20, 1200, STARTED,
+                FaultObservation.Kind.MAINTENANCE_FAILURE, "缺 2 项：扳手、焊锡", true), (c, id, e) -> callbackCalls[0]++);
+            assertEquals(1, callbackCalls[0]);
+            java.util.List<MonitorDatabase.Incident> list = db.recentFaults(machine, 10);
+            assertEquals(1, list.size());
+            assertEquals("缺 2 项：扳手、焊锡", list.get(0).gtReason);
+            db.record(new FaultObservation(machine, 3, 30, 1300, RECOVERED,
+                FaultObservation.Kind.MAINTENANCE_FAILURE, null));
+            assertEquals(RECOVERED, db.recentFaults(machine, 10).get(0).endChange);
+        }
+    }
+
+    @Test
     void sqliteAutoRollbackOnFullKeepsTheNextTransactionAtomic() throws Exception {
         try (Connection c = new JDBC().connect("jdbc:sqlite::memory:", new Properties());
             Statement sql = c.createStatement()) {

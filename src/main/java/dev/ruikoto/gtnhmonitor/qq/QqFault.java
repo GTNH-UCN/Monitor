@@ -19,14 +19,21 @@ public final class QqFault {
     public final FaultObservation.Change change;
     public final long observedAt;
     public final boolean bypassAllowedFilter;
+    public final String detail;
 
     public QqFault(long incidentId, UUID machineId, String machineName, int dimension, int x, int y, int z,
         FaultObservation.Kind kind, FaultObservation.Change change, long observedAt) {
-        this(incidentId, machineId, machineName, dimension, x, y, z, kind, change, observedAt, false);
+        this(incidentId, machineId, machineName, dimension, x, y, z, kind, change, observedAt, false, null);
     }
 
     public QqFault(long incidentId, UUID machineId, String machineName, int dimension, int x, int y, int z,
         FaultObservation.Kind kind, FaultObservation.Change change, long observedAt, boolean bypassAllowedFilter) {
+        this(incidentId, machineId, machineName, dimension, x, y, z, kind, change, observedAt, bypassAllowedFilter, null);
+    }
+
+    public QqFault(long incidentId, UUID machineId, String machineName, int dimension, int x, int y, int z,
+        FaultObservation.Kind kind, FaultObservation.Change change, long observedAt, boolean bypassAllowedFilter,
+        String detail) {
         if (incidentId <= 0 || observedAt < 0 || change == FaultObservation.Change.REMOVED) {
             throw new IllegalArgumentException("无效的通知故障观察");
         }
@@ -41,5 +48,6 @@ public final class QqFault {
         this.change = Objects.requireNonNull(change);
         this.observedAt = observedAt;
         this.bypassAllowedFilter = bypassAllowedFilter;
+        this.detail = detail == null || detail.trim().isEmpty() ? null : detail.trim();
     }
 }

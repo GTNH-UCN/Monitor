@@ -133,7 +133,7 @@ public final class QqStore {
             sql.execute("CREATE TABLE IF NOT EXISTS qq_faults (incident_id INTEGER NOT NULL, app TEXT NOT NULL,"
                 + " batch INTEGER NOT NULL REFERENCES qq_batches(id), machine TEXT NOT NULL, name TEXT NOT NULL,"
                 + " dimension INTEGER NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL,"
-                + " kind TEXT NOT NULL, started INTEGER NOT NULL, recovered INTEGER,"
+                + " kind TEXT NOT NULL, detail TEXT, started INTEGER NOT NULL, recovered INTEGER,"
                 + " recovery_allowed INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0,"
                 + " PRIMARY KEY(app,incident_id))");
             sql.execute("CREATE INDEX IF NOT EXISTS qq_fault_batch ON qq_faults(batch,incident_id)");
@@ -161,6 +161,7 @@ public final class QqStore {
         }
         ensureColumn(connection, "qq_challenges", "alternate_alias", "TEXT");
         ensureColumn(connection, "qq_faults", "removed", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn(connection, "qq_faults", "detail", "TEXT");
     }
 
     private static void ensureColumn(Connection connection, String table, String column, String definition)
@@ -390,10 +391,11 @@ public final class QqStore {
                 + " VALUES(?,'COLLECTING',?,?,?) RETURNING id", config.appId, config.route,
                 fault.observedAt + config.aggregateWindowSeconds * 1000L, expires);
         }
-        execute(connection, "INSERT INTO qq_faults(incident_id,app,batch,machine,name,dimension,x,y,z,kind,started)"
-            + " VALUES(?,?,?,?,?,?,?,?,?,?,?)", fault.incidentId, config.appId, batch, fault.machineId,
+        execute(connection,
+            "INSERT INTO qq_faults(incident_id,app,batch,machine,name,dimension,x,y,z,kind,detail,started)"
+                + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", fault.incidentId, config.appId, batch, fault.machineId,
             cleanText(fault.machineName, 80), fault.dimension, fault.x, fault.y, fault.z, fault.kind,
-            fault.observedAt);
+            fault.detail == null ? null : cleanText(fault.detail, 80), fault.observedAt);
         return true;
     }
 
@@ -715,15 +717,15 @@ public final class QqStore {
     private static List<Incident> loadIncidents(Connection connection, long deliveryId) throws SQLException {
         List<Incident> result = new ArrayList<>();
         try (PreparedStatement query = query(connection, "SELECT f.incident_id,f.machine,f.name,f.dimension,f.x,f.y,f.z,"
-            + " f.kind,f.started,f.recovered FROM qq_delivery d JOIN qq_delivery_faults df ON df.delivery=d.id"
+            + " f.kind,f.detail,f.started,f.recovered FROM qq_delivery d JOIN qq_delivery_faults df ON df.delivery=d.id"
             + " JOIN qq_faults f ON f.app=d.app AND f.incident_id=df.incident_id"
             + " WHERE d.id=? AND df.state<>'MUTED' ORDER BY f.incident_id", deliveryId); ResultSet rows = query.executeQuery()) {
             while (rows.next()) {
-                Long recovered = rows.getObject(10) == null ? null : rows.getLong(10);
+                Long recovered = rows.getObject(11) == null ? null : rows.getLong(11);
                 result.add(new Incident(
                     rows.getLong(1), UUID.fromString(rows.getString(2)), rows.getString(3), rows.getInt(4),
                     rows.getInt(5), rows.getInt(6), rows.getInt(7), FaultObservation.Kind.valueOf(rows.getString(8)),
-                    rows.getLong(9), recovered));
+                    rows.getString(9), rows.getLong(10), recovered));
             }
         }
         return result;
@@ -827,8 +829,11 @@ public final class QqStore {
         if (incidents.size() > 1) text.append("（").append(incidents.size()).append(" 条）");
         for (int index = 0; index < Math.min(8, incidents.size()); index++) {
             Incident incident = incidents.get(index);
-            text.append('\n').append(incident.name).append(" · ").append(translate(incident.kind))
-                .append(" · 维度 ").append(incident.dimension).append(" (").append(incident.x).append(", ")
+            text.append('\n').append(incident.name).append(" · ").append(translate(incident.kind));
+            if (!recovery && incident.detail != null && !incident.detail.isEmpty()) {
+                text.append("（").append(incident.detail).append("）");
+            }
+            text.append(" · 维度 ").append(incident.dimension).append(" (").append(incident.x).append(", ")
                 .append(incident.y).append(", ").append(incident.z).append(") · ")
                 .append(WHEN.format(Instant.ofEpochMilli(recovery ? incident.recovered : incident.started)));
             if (!recovery && incident.recovered != null) text.append(" · 已恢复");
@@ -956,11 +961,12 @@ public final class QqStore {
         final int y;
         final int z;
         final FaultObservation.Kind kind;
+        final String detail;
         final long started;
         final Long recovered;
 
         Incident(long id, UUID machineId, String name, int dimension, int x, int y, int z, FaultObservation.Kind kind,
-            long started, Long recovered) {
+            String detail, long started, Long recovered) {
             this.id = id;
             this.machineId = machineId;
             this.name = name;
@@ -969,6 +975,7 @@ public final class QqStore {
             this.y = y;
             this.z = z;
             this.kind = kind;
+            this.detail = detail;
             this.started = started;
             this.recovered = recovered;
         }

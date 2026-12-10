@@ -253,6 +253,10 @@ public final class MonitorDatabase implements AutoCloseable {
                     // 同机器同类型已被其他规则打开时，允许后续开启 QQ 推送的规则补登记通知（不重复计入日汇总）。
                     Long existing = findOpenIncident(observation.machineId, observation.kind);
                     if (existing != null) handler.accept(connection, existing, observation);
+                } else if (observation.kind == Kind.MAINTENANCE_FAILURE
+                    && observation.gtReason != null && !observation.gtReason.isEmpty()) {
+                    // 维护故障进行期间新增或局部修复工具缺陷时，同步更新进行中故障的所需工具明细。
+                    updateOpenReason(observation.machineId, observation.kind, observation.gtReason);
                 }
             } else {
                 for (Map.Entry<Long, Kind> closed : closeIncidents(observation, checkSequence).entrySet()) {
@@ -320,6 +324,16 @@ public final class MonitorDatabase implements AutoCloseable {
             count.setString(1, observation.machineId.toString());
             count.setLong(2, observation.observedAt - observation.observedAt % SnapshotHistory.DAY);
             count.executeUpdate();
+        }
+    }
+
+    private void updateOpenReason(UUID machineId, Kind kind, String reason) throws SQLException {
+        try (PreparedStatement update = connection.prepareStatement(
+            "UPDATE fault_incidents SET gt_reason=? WHERE machine_id=? AND kind=? AND ended_at IS NULL")) {
+            update.setString(1, reason);
+            update.setString(2, machineId.toString());
+            update.setString(3, kind.name());
+            update.executeUpdate();
         }
     }
 

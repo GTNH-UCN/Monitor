@@ -37,6 +37,7 @@ import dev.ruikoto.gtnhmonitor.auth.DashboardAuth;
 import dev.ruikoto.gtnhmonitor.assets.DisplayAssets;
 import dev.ruikoto.gtnhmonitor.config.MonitorConfig;
 import dev.ruikoto.gtnhmonitor.gt.MachineTracker;
+import dev.ruikoto.gtnhmonitor.gt.MaintenanceDetail;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
@@ -778,9 +779,11 @@ final class MonitorRuntime implements AutoCloseable {
                     return;
                 }
                 if (event.baseline || machine == null) return;
+                String detail = event.kind == Kind.MAINTENANCE_FAILURE && MaintenanceDetail.isToolDetail(event.gtReason)
+                    ? event.gtReason : null;
                 qq.recordFault(connection, new QqFault(incident, event.machineId,
                     resolveMachineName(machine), machine.dimension,
-                    machine.x, machine.y, machine.z, event.kind, event.change, event.observedAt));
+                    machine.x, machine.y, machine.z, event.kind, event.change, event.observedAt, false, detail));
             });
             retryFault = null;
         }

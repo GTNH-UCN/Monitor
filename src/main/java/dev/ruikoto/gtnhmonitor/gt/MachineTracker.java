@@ -11,6 +11,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
@@ -231,7 +232,10 @@ public final class MachineTracker implements AutoCloseable {
         if (kind == null) return;
         Tracked tracked = findOrAdd(tile, false);
         if (tracked != null && !tracked.active.contains(kind)) {
-            changeFault(tracked, Change.STARTED, kind, reasonCode(reason), false);
+            String detail = kind == Kind.MAINTENANCE_FAILURE && hasMaintenanceDefect(machine)
+                ? maintenanceReason(machine) : reasonCode(reason);
+            if (kind == Kind.MAINTENANCE_FAILURE) tracked.lastMaintenanceReason = detail;
+            changeFault(tracked, Change.STARTED, kind, detail, false);
         }
     }
 
@@ -293,7 +297,7 @@ public final class MachineTracker implements AutoCloseable {
         }
         try {
             tracked.active.addAll(storedFaults.apply(tracked.id));
-            publish(tracked, machine, true);
+            publish(tracked, machine, true, true);
         } catch (RuntimeException ex) {
             GregTechObservations.report(ex);
         }
@@ -332,12 +336,16 @@ public final class MachineTracker implements AutoCloseable {
         if (tile.getMaxProgress() > 0) {
             tracked.pendingOutputs = RecipeCapture.copyPendingOutputs(machine);
         }
-        publish(tracked, machine, false);
+        publish(tracked, machine, false, seedBaseline);
         if (seedBaseline && machine instanceof MTEMultiBlockBase && tile.wasShutdown()) {
             ShutDownReason reason = tile.getLastShutDownReason();
             Kind kind = classify(tile, machine, reason);
             if (kind != null && !tracked.active.contains(kind)) {
-                changeFault(tracked, Change.STARTED, kind, reasonCode(reason), true);
+                MTEMultiBlockBase multi = (MTEMultiBlockBase) machine;
+                String detail = kind == Kind.MAINTENANCE_FAILURE && hasMaintenanceDefect(multi)
+                    ? maintenanceReason(multi) : reasonCode(reason);
+                if (kind == Kind.MAINTENANCE_FAILURE) tracked.lastMaintenanceReason = detail;
+                changeFault(tracked, Change.STARTED, kind, detail, true);
             }
         }
         return tracked;
@@ -382,7 +390,7 @@ public final class MachineTracker implements AutoCloseable {
         }
     }
 
-    private void publish(Tracked tracked, IMetaTileEntity machine, boolean observeRecovery) {
+    private void publish(Tracked tracked, IMetaTileEntity machine, boolean observeRecovery, boolean seedMaintenance) {
         BaseMetaTileEntity tile = tracked.tile;
         boolean basic = machine instanceof MTEBasicMachine;
         MTEMultiBlockBase multi = machine instanceof MTEMultiBlockBase ? (MTEMultiBlockBase) machine : null;
@@ -402,8 +410,26 @@ public final class MachineTracker implements AutoCloseable {
         tracked.lastProgress = progress;
         boolean processing = basic || multi != null;
         boolean running = tile.isActive() && (!processing || max > 0);
+        boolean maintenanceDefect = hasMaintenanceDefect(multi);
+        boolean maintenanceAlreadyActive = tracked.active.contains(Kind.MAINTENANCE_FAILURE);
+        boolean triggerMaintenance = maintenanceDefect && seedMaintenance && !maintenanceAlreadyActive;
+        boolean recoverMaintenance = observeRecovery && maintenanceAlreadyActive && multi != null && multi.mMachine
+            && (!multi.shouldCheckMaintenance() || multi.getRepairStatus() >= multi.getIdealStatus())
+            && tracked.lastFaultTick != tick;
+        boolean willHaveMaintenance = maintenanceDefect
+            ? (maintenanceAlreadyActive || triggerMaintenance)
+            : (maintenanceAlreadyActive && !recoverMaintenance);
+        boolean hasShutdownFault = !running && willHaveMaintenance;
+        if (!hasShutdownFault) {
+            for (Kind activeKind : tracked.active) {
+                if (activeKind != Kind.MAINTENANCE_FAILURE) {
+                    hasShutdownFault = true;
+                    break;
+                }
+            }
+        }
         Activity activity;
-        if (!tracked.active.isEmpty()) activity = Activity.FAULTED;
+        if (hasShutdownFault) activity = Activity.FAULTED;
         else if (running) activity = Activity.RUNNING;
         else if (!processing) activity = Activity.UNKNOWN;
         else if (!tile.isAllowedToWork() || (multi != null && !multi.mMachine)) activity = Activity.BLOCKED;
@@ -427,20 +453,54 @@ public final class MachineTracker implements AutoCloseable {
             parallel, tracked.runSequence,
             running ? tracked.recipe : null, max > 0 ? tracked.pendingOutputs : Collections.emptyList());
         snapshots.accept(tracked.snapshot);
+        if (triggerMaintenance) {
+            String reason = maintenanceReason(multi);
+            tracked.lastMaintenanceReason = reason;
+            changeFault(tracked, Change.STARTED, Kind.MAINTENANCE_FAILURE, reason, !observeRecovery);
+        } else if (maintenanceDefect && maintenanceAlreadyActive) {
+            String reason = maintenanceReason(multi);
+            if (!Objects.equals(tracked.lastMaintenanceReason, reason)) {
+                tracked.lastMaintenanceReason = reason;
+                changeFault(tracked, Change.STARTED, Kind.MAINTENANCE_FAILURE, reason, true);
+            }
+        } else if (recoverMaintenance) {
+            tracked.lastMaintenanceReason = null;
+            changeFault(tracked, Change.RECOVERED, Kind.MAINTENANCE_FAILURE, null, false);
+        }
     }
 
     private void recover(Tracked tracked) {
-        // SQLite 尚未载入旧故障时，一条加工恢复证据覆盖机器的所有停机类型。
+        IMetaTileEntity mte = tracked.tile.getMetaTileEntity();
+        boolean keepMaintenance = mte instanceof MTEMultiBlockBase && hasMaintenanceDefect((MTEMultiBlockBase) mte);
+        // SQLite 尚未载入旧故障时，一条加工恢复证据覆盖机器的所有停机类型；若仍存在实时维护缺陷，则不误消维护故障。
         EnumSet<Kind> recovered = EnumSet.copyOf(tracked.active);
         if (tracked.startupRecoveryPending) {
-            tracked.startupRecoveryPending = false;
             if (!faultsRestored.getAsBoolean()) {
+                if (keepMaintenance) return;
+                tracked.startupRecoveryPending = false;
                 changeFault(tracked, Change.RECOVERED, null, null, false);
                 return;
             }
+            tracked.startupRecoveryPending = false;
             recovered.addAll(storedFaults.apply(tracked.id));
         }
-        for (Kind kind : recovered) changeFault(tracked, Change.RECOVERED, kind, null, false);
+        if (keepMaintenance) recovered.remove(Kind.MAINTENANCE_FAILURE);
+        for (Kind kind : recovered) {
+            if (kind == Kind.MAINTENANCE_FAILURE) tracked.lastMaintenanceReason = null;
+            changeFault(tracked, Change.RECOVERED, kind, null, false);
+        }
+    }
+
+    /** 检查已成型且开启维护校验的多方块是否存在任意维护缺陷（含带病运行期）。 */
+    static boolean hasMaintenanceDefect(MTEMultiBlockBase multi) {
+        return multi != null && multi.mMachine && multi.shouldCheckMaintenance()
+            && multi.getRepairStatus() < multi.getIdealStatus();
+    }
+
+    /** 将多方块当前的 6 项维护位格式化为需要携带的中文工具列表。 */
+    static String maintenanceReason(MTEMultiBlockBase multi) {
+        return MaintenanceDetail.format(multi.mWrench, multi.mScrewdriver, multi.mSoftMallet,
+            multi.mHardHammer, multi.mSolderingTool, multi.mCrowbar);
     }
 
     private void changeFault(Tracked tracked, Change change, Kind kind, String reason, boolean baseline) {
@@ -568,6 +628,7 @@ public final class MachineTracker implements AutoCloseable {
         MachineSnapshot snapshot;
         RecipeSnapshot recipe;
         Long steamPerTick;
+        String lastMaintenanceReason;
         List<RecipeSnapshot.Resource> pendingOutputs = Collections.emptyList();
 
         Tracked(BaseMetaTileEntity tile, Chunk chunk, UUID id, long nextSampleTick) {

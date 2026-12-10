@@ -43,6 +43,11 @@ function deliveryClass(status: string) {
   if (s === 'pending' || s === 'sending' || s === 'retry' || s === 'collecting') return 'accent'
   return ''
 }
+function maintenanceDetail(fault: Fault) {
+  const reason = fault.gtReason?.trim()
+  if (!reason) return ''
+  return reason.startsWith('缺 ') || reason.startsWith('需维护') ? reason : ''
+}
 </script>
 
 <template>
@@ -79,7 +84,8 @@ function deliveryClass(status: string) {
               {{ machineLabel(fault.machineId, fault.machineName ?? fault.name) }}
               <template v-if="fault.dimension != null"> · {{ dimensionName(fault.dimension) }} ({{ fault.x }}, {{ fault.y }}, {{ fault.z }})</template>
             </small>
-            <span v-if="fault.acknowledgedAt || fault.silenced" class="fault-row-tags">
+            <span v-if="fault.acknowledgedAt || fault.silenced || maintenanceDetail(fault)" class="fault-row-tags">
+              <span v-if="maintenanceDetail(fault)" class="tag-chip fault">{{ maintenanceDetail(fault) }}</span>
               <span v-if="fault.acknowledgedAt" class="tag-chip good">已确认</span>
               <span v-if="fault.silenced" class="tag-chip accent">已静音</span>
             </span>

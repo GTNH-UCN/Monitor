@@ -409,6 +409,35 @@ class QqStoreTest {
     }
 
     @Test
+    void maintenanceFaultAlertIncludesMissingToolDetailAndOmitsItOnRecovery() throws Exception {
+        QqConfig cfg = new QqConfig(true, "1234", "fake_secret", "测试服", QqConfig.Route.GROUP_ONLY,
+            600, 10, true, 20, 10, EnumSet.of(FaultObservation.Kind.MAINTENANCE_FAILURE), 30);
+        try (Connection c = database()) {
+            registerGroup(c, cfg.appId);
+            QqStore.inTransaction(c, tx -> {
+                QqStore.recordFault(tx, cfg, new QqFault(77, MACHINE, "工业高炉", 0, 12, 64, -34,
+                    FaultObservation.Kind.MAINTENANCE_FAILURE, STARTED, START, false, "缺 2 项：扳手、焊锡"), START);
+                return null;
+            });
+            QqStore.Work alert = claim(c, cfg, Collections.emptySet(), START + 10000);
+            assertNotNull(alert);
+            assertTrue(alert.content.contains("工业高炉 · 维护故障（缺 2 项：扳手、焊锡）"), alert.content);
+            QqStore.finish(c, cfg.appId, alert, state(SendResult.State.SENT), START + 10001);
+
+            QqStore.inTransaction(c, tx -> {
+                QqStore.recordFault(tx, cfg, new QqFault(77, MACHINE, "工业高炉", 0, 12, 64, -34,
+                    FaultObservation.Kind.MAINTENANCE_FAILURE, RECOVERED, START + 20000), START + 20000);
+                return null;
+            });
+            QqStore.Work recovery = claim(c, cfg, Collections.emptySet(), START + 30000);
+            assertNotNull(recovery);
+            assertEquals("RECOVERY", recovery.operation);
+            assertTrue(recovery.content.contains("工业高炉 · 维护故障 · 维度 0"), recovery.content);
+            assertFalse(recovery.content.contains("缺 2 项"), recovery.content);
+        }
+    }
+
+    @Test
     void disabledPeriodClosesOldFaultWithoutSendingAfterReenable() throws Exception {
         QqConfig config = config(QqConfig.Route.GROUP_ONLY);
         try (Connection c = database()) {
