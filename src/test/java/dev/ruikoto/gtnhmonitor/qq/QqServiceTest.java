@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.URI;
@@ -19,9 +20,11 @@ import java.util.EnumSet;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
@@ -234,6 +237,49 @@ class QqServiceTest {
                 assertTrue(sent.content.contains("已绑定"));
                 service.stop().get(8, TimeUnit.SECONDS);
                 assertEquals(1L, count(c, "SELECT COUNT(*) FROM qq_dispatch"));
+            }
+        }
+    }
+
+    @Test
+    void revokedTestAuthorizationReleasesQuotaButUnknownDeliveryKeepsIt() throws Exception {
+        long now = 1770000100000L;
+        AtomicInteger checks = new AtomicInteger();
+        LocalTransport transport = new LocalTransport() {
+            @Override
+            public SendResult send(Target target, String content, String replyTo, long at) {
+                super.send(target, content, replyTo, at);
+                return new SendResult(SendResult.State.DELIVERY_UNKNOWN, null, "transport_unknown", null, 0);
+            }
+        };
+        QqConfig config = new QqConfig(true, "1234", "fake_secret", "测试服", QqConfig.Route.PRIVATE_ONLY,
+            600, 10, true, 1, 1, EnumSet.of(ELECTRIC_POWER_LOSS), 30);
+        UUID player = UUID.randomUUID();
+        try (Connection c = QqStoreTest.openDatabase(directory.resolve("test-quota.db"))) {
+            QqService.Storage writer = serialized(c);
+            try (QqService service = new QqService(writer, Collections::emptySet, (db, machine, kind, at) -> false,
+                admin -> true, () -> now, ignored -> transport)) {
+                service.fenceConfiguration(config);
+                assertTrue(service.configure(config).get(8, TimeUnit.SECONDS));
+                writer.execute(db -> {
+                    String code = QqStore.newCode(db, config.appId, player, false, now);
+                    assertTrue(QqStore.consume(db, config.appId, false, code, "mock_user", now, admin -> false)
+                        .contains("已绑定"));
+                    return null;
+                });
+
+                ExecutionException denied = assertThrows(ExecutionException.class,
+                    () -> service.test(player.toString(), () -> checks.incrementAndGet() < 3).get(8, TimeUnit.SECONDS));
+                assertTrue(denied.getCause() instanceof SecurityException);
+                assertTrue(transport.sent.isEmpty());
+                assertEquals(0L, writer.execute(db -> count(db, "SELECT COUNT(*) FROM qq_dispatch")).longValue());
+                assertEquals(1L, writer.execute(db -> count(db,
+                    "SELECT COUNT(*) FROM audit_events WHERE action='qq_test' AND result='failed'")).longValue());
+
+                QqService.TestResult attempt = service.test(player.toString()).get(8, TimeUnit.SECONDS);
+                assertEquals("DELIVERY_UNKNOWN", attempt.state);
+                assertEquals("mock_user", transport.waitForMessage().target.openId);
+                assertEquals(1L, writer.execute(db -> count(db, "SELECT COUNT(*) FROM qq_dispatch")).longValue());
             }
         }
     }

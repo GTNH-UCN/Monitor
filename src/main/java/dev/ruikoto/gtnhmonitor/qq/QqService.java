@@ -392,49 +392,49 @@ public final class QqService implements AutoCloseable {
         return submit(() -> {
             requireAdmin(authorized);
             String app = enabledAccount();
-            long now = time.getAsLong();
             TestDispatch dispatch = write(connection -> {
                 requireAdmin(authorized);
                 enabledAccount();
                 Target found = QqStore.testTarget(connection, app, aliasOrId);
                 if (found == null) throw new IllegalArgumentException("找不到可用的 QQ 通知目标");
-                if (QqStore.limitUntil(connection, config, found, now) > now) {
+                long claimAt = time.getAsLong();
+                if (QqStore.limitUntil(connection, config, found, claimAt) > claimAt) {
                     throw new IllegalStateException("QQ 发送限流中，请稍后再试");
                 }
-                QqStore.logDispatch(connection, app, found, now);
+                long dispatchId = QqStore.logDispatch(connection, app, found, claimAt);
                 String label = (found.kind == Target.Kind.GROUP ? "QQ 群 " : "QQ 私聊 ") + aliasOrId;
-                long auditId = ActivityLog.record(connection, actor, actorName, now, "admin", "qq_test", label,
+                long auditId = ActivityLog.record(connection, actor, actorName, claimAt, "admin", "qq_test", label,
                     "pending");
-                return new TestDispatch(found, auditId);
+                return new TestDispatch(found, auditId, dispatchId);
             });
             try {
                 requireAdmin(authorized);
                 enabledAccount();
             } catch (RuntimeException ex) {
-                finishTest(dispatch.auditId, "failed");
+                finishTest(app, dispatch, "failed", false);
                 throw ex;
             }
             TestResult result;
             try {
-                result = new TestResult(transport.send(dispatch.target, "【GTNH Monitor】主动通知测试", null, now));
+                result = new TestResult(transport.send(dispatch.target, "【GTNH Monitor】主动通知测试", null, time.getAsLong()));
             } catch (RuntimeException ex) {
-                finishTest(dispatch.auditId, SendResult.State.DELIVERY_UNKNOWN.name());
+                finishTest(app, dispatch, SendResult.State.DELIVERY_UNKNOWN.name(), true);
                 throw ex;
             }
-            finishTest(dispatch.auditId, result.state);
+            finishTest(app, dispatch, result.state, true);
             return result;
         });
     }
 
-    private void finishTest(long auditId, String result) {
+    private void finishTest(String app, TestDispatch dispatch, String result, boolean transportStarted) {
         try {
             write(c -> {
-                ActivityLog.finish(c, auditId, result);
+                if (!transportStarted) QqStore.releaseUnsentDispatch(c, app, dispatch.dispatchId);
+                ActivityLog.finish(c, dispatch.auditId, result);
                 return null;
             });
         } catch (Exception ex) {
-            // 请求可能已经到达 QQ，日志更新失败时保留初次写入的待确认状态。
-            LOG.warn("QQ 测试投递审计结果未能写入，记录 {}", auditId, ex);
+            LOG.warn("QQ 测试投递结果未能写入，记录 {}", dispatch.auditId, ex);
         }
     }
 
@@ -442,10 +442,12 @@ public final class QqService implements AutoCloseable {
 
         final Target target;
         final long auditId;
+        final long dispatchId;
 
-        TestDispatch(Target target, long auditId) {
+        TestDispatch(Target target, long auditId, long dispatchId) {
             this.target = target;
             this.auditId = auditId;
+            this.dispatchId = dispatchId;
         }
     }
 
@@ -530,7 +532,7 @@ public final class QqService implements AutoCloseable {
             boolean canSend = accountAvailable();
             if (!canSend || sendAt >= reply.expires) {
                 write(c -> {
-                    QqStore.releaseReplyDispatch(c, app, dispatch.id);
+                    QqStore.releaseUnsentDispatch(c, app, dispatch.id);
                     return null;
                 });
                 if (!canSend) return false;

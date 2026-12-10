@@ -782,8 +782,8 @@ public final class QqStore {
             app, target.kind, target.openId, now, reservation);
     }
 
-    /** 只撤销已确认未发送的互动回复占位，不改变故障领取或其他投递记录。 */
-    static void releaseReplyDispatch(Connection connection, String app, long id) throws SQLException {
+    /** 撤销已确认未发送的互动回复或测试消息配额，仅处理指定记录。 */
+    static void releaseUnsentDispatch(Connection connection, String app, long id) throws SQLException {
         execute(connection, "DELETE FROM qq_dispatch WHERE app=? AND rowid=? AND reservation IS NULL", app, id);
     }
 

@@ -226,6 +226,9 @@ function removeValue(value: string) {
 
 function clearSelection() {
   if (props.disabled) return
+  // 清空后按钮会消失，先把焦点移回仍可操作的控件。
+  const focusTarget = open.value ? searchInputEl.value : triggerEl.value
+  focusTarget?.focus({ preventScroll: true })
   emit('update:modelValue', props.multiple ? [] : '')
 }
 
