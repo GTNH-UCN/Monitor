@@ -1,19 +1,30 @@
 package dev.ruikoto.gtnhmonitor.web;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
+import java.util.zip.GZIPInputStream;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -80,6 +91,142 @@ class DashboardHttpTest {
             assertEquals(204, call(root, "POST", "/auth/logout", root, session, csrf).status);
             assertEquals(200, call(root, "GET", "/machines", null, session, null).status);
             assertEquals(401, call(root, "GET", "/auth/me", null, session, null).status);
+        }
+    }
+
+    @Test
+    void compressesLargeApiResponsesSupportsWeakEtag304AndExpandedPageLimit() throws Exception {
+        List<JsonObject> snapshots = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            JsonObject snapshot = new JsonObject();
+            snapshot.addProperty("machineId", new UUID(0L, i + 1L).toString());
+            snapshot.addProperty("name", "高压蒸汽大型研磨机 #" + i);
+            snapshot.addProperty("activity", "RUNNING");
+            snapshot.addProperty("availability", "LOADED");
+            snapshot.addProperty("dimension", 0);
+            snapshot.addProperty("x", i * 2);
+            snapshot.addProperty("y", 64);
+            snapshot.addProperty("z", 0);
+            snapshots.add(snapshot);
+        }
+        try (AuthDatabaseFixture fixture = new AuthDatabaseFixture(directory, Clock.systemUTC());
+            MonitorHttpServer web = MonitorHttpServer.start("127.0.0.1", 0, fixture.auth, () -> snapshots)) {
+            String root = "http://127.0.0.1:" + web.address().getPort();
+
+            // 1. 支持 limit=500，拒绝 limit=1001
+            RawResult gzipped = rawCall(root, "GET", "/api/v1/machines?limit=500&sort=id",
+                Collections.singletonMap("Accept-Encoding", "gzip, deflate"));
+            assertEquals(200, gzipped.status);
+            assertEquals("gzip", gzipped.headers.get("content-encoding"));
+            assertEquals("Accept-Encoding", gzipped.headers.get("vary"));
+            assertEquals("private, no-cache", gzipped.headers.get("cache-control"));
+            String etag = gzipped.headers.get("etag");
+            assertNotNull(etag);
+            assertTrue(etag.startsWith("W/\""), etag);
+            JsonObject body = JsonParser.parseString(gunzip(gzipped.body)).getAsJsonObject();
+            assertEquals(40, body.getAsJsonArray("items").size());
+
+            // 2. Accept-Encoding: gzip;q=0 时不压缩
+            RawResult plain = rawCall(root, "GET", "/api/v1/machines?limit=500&sort=id",
+                Collections.singletonMap("Accept-Encoding", "gzip;q=0, identity"));
+            assertEquals(200, plain.status);
+            assertNull(plain.headers.get("content-encoding"));
+            assertEquals(etag, plain.headers.get("etag"));
+
+            // 3. If-None-Match 命中时返回 304 且空响应体
+            RawResult notModified = rawCall(root, "GET", "/api/v1/machines?limit=500&sort=id",
+                Collections.singletonMap("If-None-Match", etag));
+            assertEquals(304, notModified.status);
+            assertEquals(0, notModified.body.length);
+
+            // 4. limit 超过 1000 返回 400
+            RawResult overLimit = rawCall(root, "GET", "/api/v1/machines?limit=1001", Collections.emptyMap());
+            assertEquals(400, overLimit.status);
+
+            // 5. 未登录访问 /api/v1/me/location 返回 401
+            RawResult locUnauth = rawCall(root, "GET", "/api/v1/me/location", Collections.emptyMap());
+            assertEquals(401, locUnauth.status);
+            assertEquals("no-store", locUnauth.headers.get("cache-control"));
+        }
+    }
+
+    @Test
+    void servesStaticAssetsWithPrecompressedGzipAndEtag304() throws Exception {
+        try (AuthDatabaseFixture fixture = new AuthDatabaseFixture(directory, Clock.systemUTC());
+            MonitorHttpServer web = MonitorHttpServer.start("127.0.0.1", 0, fixture.auth, Collections::emptyList)) {
+            String root = "http://127.0.0.1:" + web.address().getPort();
+            RawResult index = rawCall(root, "GET", "/", Collections.singletonMap("Accept-Encoding", "gzip"));
+            assertEquals(200, index.status);
+            assertEquals("Accept-Encoding", index.headers.get("vary"));
+            String etag = index.headers.get("etag");
+            assertNotNull(etag);
+            RawResult cached = rawCall(root, "GET", "/", Collections.singletonMap("If-None-Match", etag));
+            assertEquals(304, cached.status);
+            assertEquals(0, cached.body.length);
+        }
+    }
+
+    private static RawResult rawCall(String origin, String method, String rawPath, Map<String, String> extraHeaders)
+        throws IOException {
+        URI endpoint = URI.create(origin);
+        try (Socket socket = new Socket(endpoint.getHost(), endpoint.getPort())) {
+            socket.setSoTimeout(3000);
+            StringBuilder request = new StringBuilder(method).append(' ').append(rawPath)
+                .append(" HTTP/1.0\r\nHost: ").append(endpoint.getAuthority()).append("\r\n");
+            for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
+                request.append(entry.getKey()).append(": ").append(entry.getValue()).append("\r\n");
+            }
+            request.append("Connection: close\r\n\r\n");
+            socket.getOutputStream().write(request.toString().getBytes(StandardCharsets.UTF_8));
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            String statusLine = readLine(in);
+            int status = Integer.parseInt(statusLine.split(" ")[1]);
+            Map<String, String> headers = new LinkedHashMap<>();
+            String line;
+            while ((line = readLine(in)) != null && !line.isEmpty()) {
+                int colon = line.indexOf(':');
+                if (colon > 0) {
+                    headers.put(line.substring(0, colon).trim().toLowerCase(Locale.ROOT),
+                        line.substring(colon + 1).trim());
+                }
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int read;
+            while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+            return new RawResult(status, headers, out.toByteArray());
+        }
+    }
+
+    private static String readLine(InputStream in) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') break;
+            if (b != '\r') buf.write(b);
+        }
+        return b == -1 && buf.size() == 0 ? null : new String(buf.toByteArray(), StandardCharsets.ISO_8859_1);
+    }
+
+    private static String gunzip(byte[] compressed) throws IOException {
+        try (GZIPInputStream gzip = new GZIPInputStream(new ByteArrayInputStream(compressed))) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int read;
+            while ((read = gzip.read(buffer)) != -1) out.write(buffer, 0, read);
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static final class RawResult {
+        final int status;
+        final Map<String, String> headers;
+        final byte[] body;
+
+        RawResult(int status, Map<String, String> headers, byte[] body) {
+            this.status = status;
+            this.headers = headers;
+            this.body = body;
         }
     }
 

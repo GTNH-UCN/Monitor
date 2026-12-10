@@ -81,6 +81,7 @@ final class MonitorRuntime implements AutoCloseable {
     private final DashboardAuth auth;
     private volatile DisplayAssets assets;
     private volatile Set<UUID> online = Collections.emptySet();
+    private volatile Map<UUID, PlayerLocation> onlineLocations = Collections.emptyMap();
     private volatile List<Map<String, Object>> coverage = Collections.emptyList();
     private volatile Map<Integer, String> machineLocalNameKeys = Collections.emptyMap();
     private volatile Map<UUID, MonitorHistory.Labels> labels = Collections.emptyMap();
@@ -280,6 +281,11 @@ final class MonitorRuntime implements AutoCloseable {
     QqService qq() { return qq; }
     MonitorConfig config() { return activeConfig; }
     void setOnline(Set<UUID> ids) { online = Collections.unmodifiableSet(ids); }
+    void setOnlineLocations(Map<UUID, PlayerLocation> locations) {
+        onlineLocations = locations == null || locations.isEmpty()
+            ? Collections.emptyMap() : Collections.unmodifiableMap(new HashMap<>(locations));
+    }
+    PlayerLocation playerLocation(UUID playerId) { return playerId == null ? null : onlineLocations.get(playerId); }
     String machineLocalNameKey(int metaId) { return machineLocalNameKeys.get(metaId); }
 
     void setCoverage(List<Map<String, Object>> value) {
@@ -872,6 +878,24 @@ final class MonitorRuntime implements AutoCloseable {
         } catch (InterruptedException ex) {
             writer.shutdownNow();
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /** 在线玩家的不可变坐标快照，供“附近机器”筛选只读查询。 */
+    static final class PlayerLocation {
+
+        final int dimension;
+        final double x;
+        final double y;
+        final double z;
+        final long observedAt;
+
+        PlayerLocation(int dimension, double x, double y, double z, long observedAt) {
+            this.dimension = dimension;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.observedAt = observedAt;
         }
     }
 

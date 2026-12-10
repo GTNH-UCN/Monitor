@@ -64,18 +64,47 @@ final class DashboardApi {
         }
         try {
             Headers headers = exchange.getResponseHeaders();
-            headers.set("Cache-Control", response.status == 200 && "image/png".equals(response.contentType)
-                ? "private, max-age=31536000, immutable" : "no-store");
             headers.set("X-Content-Type-Options", "nosniff");
             headers.set("Referrer-Policy", "no-referrer");
             if (response.body == null || response.status == 204) {
+                headers.set("Cache-Control", "no-store");
                 exchange.sendResponseHeaders(response.status, -1);
-            } else {
-                byte[] payload = response.body instanceof byte[] && response.contentType.equals("image/png")
-                    ? (byte[]) response.body : GSON.toJson(response.body).getBytes(StandardCharsets.UTF_8);
+            } else if (response.body instanceof byte[] && "image/png".equals(response.contentType)) {
+                byte[] payload = (byte[]) response.body;
+                headers.set("Cache-Control", response.status == 200
+                    ? "public, max-age=31536000, immutable" : "no-store");
                 headers.set("Content-Type", response.contentType);
                 exchange.sendResponseHeaders(response.status, payload.length);
                 exchange.getResponseBody().write(payload);
+            } else {
+                byte[] raw = GSON.toJson(response.body).getBytes(StandardCharsets.UTF_8);
+                String rawPath = exchange.getRequestURI().getRawPath();
+                boolean cacheableGet = "GET".equals(exchange.getRequestMethod()) && response.status == 200
+                    && !(API + "/me/location").equals(rawPath);
+                headers.set("Vary", "Accept-Encoding");
+                if (cacheableGet) {
+                    String etag = HttpCompression.weakEtag(raw);
+                    headers.set("ETag", etag);
+                    headers.set("Cache-Control", "private, no-cache");
+                    if (HttpCompression.etagMatches(exchange.getRequestHeaders().get("If-None-Match"), etag)) {
+                        exchange.sendResponseHeaders(304, -1);
+                        return;
+                    }
+                } else {
+                    headers.set("Cache-Control", "no-store");
+                }
+                byte[] out = raw;
+                if (raw.length >= HttpCompression.GZIP_MIN_BYTES
+                    && HttpCompression.acceptsGzip(exchange.getRequestHeaders().get("Accept-Encoding"))) {
+                    byte[] compressed = HttpCompression.gzip(raw);
+                    if (compressed.length < raw.length) {
+                        out = compressed;
+                        headers.set("Content-Encoding", "gzip");
+                    }
+                }
+                headers.set("Content-Type", response.contentType);
+                exchange.sendResponseHeaders(response.status, out.length);
+                exchange.getResponseBody().write(out);
             }
         } finally {
             exchange.close();
@@ -278,7 +307,7 @@ final class DashboardApi {
             + "/admin/sessions(?:/[^/]+)?|/audit|/admin/audit|/overview|/statistics|/faults(?:/[^/]+(?:/ack)?)?|"
             + "/machines(?:/[^/]+(?:/history|/labels|/teleport)?)?|/resources/[^/]+|"
             + "/groups(?:/[^/]+)?|/silences(?:/[^/]+)?|/hidden|/me/hidden(?:/[^/]+)?|"
-            + "/admin/hidden/models|/alert-rules(?:/[^/]+)?|/me/favorites(?:/[^/]+)?|"
+            + "/admin/hidden/models|/alert-rules(?:/[^/]+)?|/me/favorites(?:/[^/]+)?|/me/location|"
             + "/me/qq(?:/preferences|/challenges)?|/admin/config(?:/reload)?|/admin/health|/admin/coverage|"
             + "/admin/qq/(?:test|group-challenges|groups(?:/[^/]+)?|bindings(?:/[^/]+)?)");
     }

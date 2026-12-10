@@ -14,7 +14,9 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
@@ -555,25 +557,60 @@ public final class QqStore {
 
     private static void prepareRecoveries(Connection connection, QqConfig config, long now) throws SQLException {
         if (!config.sendRecovery) return;
+        long queueMaxAgeMs = config.queueMaxAgeMinutes * 60000L;
+        long windowMs = config.aggregateWindowSeconds * 1000L;
+        Map<String, List<PendingRecovery>> grouped = new LinkedHashMap<>();
         try (PreparedStatement query = query(connection, "SELECT d.id, d.batch, d.target_kind, d.target_id, d.openid,"
-            + " d.label,f.incident_id,f.recovered FROM qq_faults f JOIN qq_delivery_faults df"
+            + " d.label, f.incident_id, f.recovered FROM qq_faults f JOIN qq_delivery_faults df"
             + " ON f.incident_id=df.incident_id JOIN qq_delivery d ON df.delivery=d.id AND d.app=f.app AND d.batch=f.batch"
             + " WHERE d.app=? AND d.state='SENT' AND d.operation='FAULT' AND df.state='INCLUDED'"
             + " AND df.included_recovery=0 AND f.recovered IS NOT NULL AND f.recovery_allowed=1 AND f.recovered>?"
-            + " AND NOT EXISTS(SELECT 1 FROM qq_delivery r WHERE r.source_delivery=d.id"
-            + " AND r.recovery_incident=f.incident_id) LIMIT 16", config.appId,
-            now - config.queueMaxAgeMinutes * 60000L); ResultSet rows = query.executeQuery()) {
+            + " AND NOT EXISTS(SELECT 1 FROM qq_delivery r JOIN qq_delivery_faults rdf ON rdf.delivery=r.id"
+            + " WHERE r.app=d.app AND r.operation='RECOVERY' AND r.target_kind=d.target_kind"
+            + " AND r.target_id=d.target_id AND r.openid=d.openid AND rdf.incident_id=f.incident_id)"
+            + " ORDER BY f.recovered, f.incident_id LIMIT ?",
+            config.appId, now - queueMaxAgeMs, MAX_FAULTS_PER_BATCH); ResultSet rows = query.executeQuery()) {
             while (rows.next()) {
-                long id = number(connection, "INSERT INTO qq_delivery"
-                    + "(app,batch,target_kind,target_id,openid,label,operation,state,next_at,expires,source_delivery,"
-                    + " recovery_incident) VALUES(?,?,?,?,?,?,'RECOVERY','PENDING',?,?,?,?) RETURNING id",
-                    config.appId, rows.getLong(2), rows.getString(3), rows.getString(4), rows.getString(5),
-                    rows.getString(6), now, rows.getLong(8) + config.queueMaxAgeMinutes * 60000L, rows.getLong(1),
-                    rows.getLong(7));
-                execute(connection, "INSERT INTO qq_delivery_faults(delivery,incident_id,state) VALUES(?,?,'CANDIDATE')",
-                    id, rows.getLong(7));
+                PendingRecovery item = new PendingRecovery(
+                    rows.getLong(1), rows.getLong(2), rows.getString(3), rows.getString(4),
+                    rows.getString(5), rows.getString(6), rows.getLong(7), rows.getLong(8));
+                String key = item.targetKind + '\0' + item.targetId + '\0' + item.openId;
+                grouped.computeIfAbsent(key, ignored -> new ArrayList<>()).add(item);
             }
         }
+        for (List<PendingRecovery> items : grouped.values()) {
+            PendingRecovery head = items.get(0);
+            // 优先并入同一目标仍在聚合窗口内的待发恢复投递，避免集群同时恢复时触发刷屏或被限流拆单。
+            long deliveryId = findOpenRecoveryDelivery(connection, config.appId, head, now);
+            int attached = deliveryId == 0 ? 0
+                : (int) number(connection, "SELECT COUNT(*) FROM qq_delivery_faults WHERE delivery=?", deliveryId);
+            for (PendingRecovery item : items) {
+                if (deliveryId == 0 || attached >= MAX_FAULTS_PER_BATCH) {
+                    long sendAt = Math.min(item.recovered, now) + windowMs;
+                    long expires = item.recovered + queueMaxAgeMs;
+                    deliveryId = number(connection, "INSERT INTO qq_delivery"
+                        + "(app,batch,target_kind,target_id,openid,label,operation,state,next_at,expires,"
+                        + " source_delivery,recovery_incident) VALUES(?,?,?,?,?,?,'RECOVERY','PENDING',?,?,?,?)"
+                        + " RETURNING id",
+                        config.appId, item.batch, item.targetKind, item.targetId, item.openId, item.label,
+                        sendAt, expires, item.sourceDelivery, item.incidentId);
+                    attached = 0;
+                }
+                attached += execute(connection,
+                    "INSERT OR IGNORE INTO qq_delivery_faults(delivery,incident_id,state) VALUES(?,?,'CANDIDATE')",
+                    deliveryId, item.incidentId);
+            }
+        }
+    }
+
+    private static long findOpenRecoveryDelivery(Connection connection, String app, PendingRecovery head, long now)
+        throws SQLException {
+        return number(connection, "SELECT d.id FROM qq_delivery d WHERE d.app=? AND d.operation='RECOVERY'"
+            + " AND d.state='PENDING' AND d.attempts=0 AND d.target_kind=? AND d.target_id=? AND d.openid=?"
+            + " AND d.next_at>? AND d.expires>?"
+            + " AND (SELECT COUNT(*) FROM qq_delivery_faults df WHERE df.delivery=d.id)<?"
+            + " ORDER BY d.id DESC LIMIT 1",
+            app, head.targetKind, head.targetId, head.openId, now, now, MAX_FAULTS_PER_BATCH);
     }
 
     static Work claim(Connection connection, QqConfig config, Set<UUID> online, MuteCheck mute, long now)
@@ -669,7 +706,7 @@ public final class QqStore {
         List<Incident> result = new ArrayList<>();
         try (PreparedStatement query = query(connection, "SELECT f.incident_id,f.machine,f.name,f.dimension,f.x,f.y,f.z,"
             + " f.kind,f.started,f.recovered FROM qq_delivery d JOIN qq_delivery_faults df ON df.delivery=d.id"
-            + " JOIN qq_faults f ON f.app=d.app AND f.batch=d.batch AND f.incident_id=df.incident_id"
+            + " JOIN qq_faults f ON f.app=d.app AND f.incident_id=df.incident_id"
             + " WHERE d.id=? AND df.state<>'MUTED' ORDER BY f.incident_id", deliveryId); ResultSet rows = query.executeQuery()) {
             while (rows.next()) {
                 Long recovered = rows.getObject(10) == null ? null : rows.getLong(10);
@@ -923,6 +960,30 @@ public final class QqStore {
             this.z = z;
             this.kind = kind;
             this.started = started;
+            this.recovered = recovered;
+        }
+    }
+
+    private static final class PendingRecovery {
+
+        final long sourceDelivery;
+        final long batch;
+        final String targetKind;
+        final String targetId;
+        final String openId;
+        final String label;
+        final long incidentId;
+        final long recovered;
+
+        PendingRecovery(long sourceDelivery, long batch, String targetKind, String targetId, String openId,
+            String label, long incidentId, long recovered) {
+            this.sourceDelivery = sourceDelivery;
+            this.batch = batch;
+            this.targetKind = targetKind;
+            this.targetId = targetId;
+            this.openId = openId;
+            this.label = label;
+            this.incidentId = incidentId;
             this.recovered = recovered;
         }
     }

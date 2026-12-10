@@ -2,6 +2,8 @@ package dev.ruikoto.gtnhmonitor.bootstrap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -140,6 +142,27 @@ class MonitorRuntimeTest {
             assertTrue(runtime.live().containsKey(newMachine.machineId));
             assertFalse(runtime.live().containsKey(removed.machineId));
             assertEquals(0, runtime.droppedMachines());
+        }
+    }
+
+    @Test
+    void tracksOnlinePlayerLocationSnapshotsAndClearsWhenOffline() throws Exception {
+        Path server = Files.createDirectory(base.resolve("loc-server"));
+        UUID player = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        try (MonitorRuntime runtime = new MonitorRuntime(server.resolve("gtnhmonitor.json"), server)) {
+            assertNull(runtime.playerLocation(player));
+            runtime.setOnlineLocations(java.util.Collections.singletonMap(player,
+                new MonitorRuntime.PlayerLocation(-1, 12.5, 64.0, -30.25, now)));
+            MonitorRuntime.PlayerLocation loc = runtime.playerLocation(player);
+            assertNotNull(loc);
+            assertEquals(-1, loc.dimension);
+            assertEquals(12.5, loc.x);
+            assertEquals(64.0, loc.y);
+            assertEquals(-30.25, loc.z);
+            assertEquals(now, loc.observedAt);
+            runtime.setOnlineLocations(java.util.Collections.emptyMap());
+            assertNull(runtime.playerLocation(player));
         }
     }
 

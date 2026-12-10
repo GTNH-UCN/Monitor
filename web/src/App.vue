@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  ApiError, items, message, request, type AlertRule, type Fault, type Group, type HiddenConfig,
-  type History, type IconPack, type Machine, type Overview, type Page, type User,
+  ApiError, clearApiCache, items, message, request, type AlertRule, type Fault, type Group, type HiddenConfig,
+  type History, type IconPack, type Machine, type Overview, type Page, type PlayerLocation, type User,
 } from './api'
 import {
   coordinates, dimensionName, faultId, faultName, isAccountBound, lightSurface, lower,
@@ -79,11 +79,21 @@ const expandedModels = ref(new Set<string>())
 const iconPack = ref<IconPack>(saved('iconPack') === 'modernity' ? 'modernity' : 'vanilla')
 const split = ref(Math.max(40, Math.min(70, Number(saved('split') ?? 58) || 58)))
 const draggingSplit = ref(false)
+const nearbyRadii = [4, 8, 16, 32] as const
+type NearbyRadius = (typeof nearbyRadii)[number]
+const storedNearbyRadius = Number(saved('nearbyRadius'))
+const nearbyRadius = ref<NearbyRadius>(
+  nearbyRadii.includes(storedNearbyRadius as NearbyRadius) ? (storedNearbyRadius as NearbyRadius) : 16,
+)
+const nearbyAnchor = ref<PlayerLocation | null>(null)
+const nearbyLoading = ref(false)
+const previousOrderBeforeNearby = ref<string | null>(null)
 
 watch(density, value => save('layout', value))
 watch(groupByModel, value => save('groupByModel', value ? '1' : '0'))
 watch(iconPack, value => save('iconPack', value))
 watch(split, value => save('split', String(value)))
+watch(nearbyRadius, value => save('nearbyRadius', String(value)))
 
 function syncBodyBackground() {
   if (typeof document === 'undefined') return
@@ -123,6 +133,7 @@ const faultSearchInput = ref<HTMLInputElement>()
 let sessionChecked = false
 let lastMonitorTab: Tab = 'machines'
 const error = ref('')
+const accessExpired = ref(false)
 const detailError = ref('')
 const hint = ref('')
 const tab = ref<Tab>('machines')
@@ -186,6 +197,13 @@ let mastheadObserver: ResizeObserver | null = null
 let refreshEpoch = 0
 let detailEpoch = 0
 let faultEpoch = 0
+let lastMetaRefreshAt = 0
+let lastDetailHistoryAt = 0
+let lastDetailHistoryId = ''
+const FOREGROUND_POLL_MS = 3000
+const HIDDEN_POLL_MS = 15000
+const META_POLL_MS = 30000
+const DETAIL_HISTORY_POLL_MS = 10000
 
 function flashHint(text: string) {
   hint.value = text
@@ -254,8 +272,51 @@ const modelFilterSelectOptions = computed<SelectOption[]>(() => [
 ])
 const machineMap = computed(() => new Map(machines.value.map(machine => [machine.machineId, machine])))
 const selected = computed(() => detail.value?.machineId === selectedId.value ? detail.value : machineMap.value.get(selectedId.value))
+function machineDistance(machine: Machine): number | null {
+  const anchor = nearbyAnchor.value
+  if (!anchor || machine.dimension !== anchor.dimension) return null
+  return Math.hypot((machine.x + 0.5) - anchor.x, (machine.y + 0.5) - anchor.y, (machine.z + 0.5) - anchor.z)
+}
+
+function clearNearby() {
+  nearbyAnchor.value = null
+  if (order.value === 'distance') {
+    order.value = previousOrderBeforeNearby.value && previousOrderBeforeNearby.value !== 'distance'
+      ? previousOrderBeforeNearby.value
+      : 'name'
+  }
+  previousOrderBeforeNearby.value = null
+}
+
+async function locateNearby(recenter = false) {
+  if (!recenter && nearbyAnchor.value) {
+    clearNearby()
+    return
+  }
+  if (!ensureBoundAccount()) return
+  nearbyLoading.value = true
+  error.value = ''
+  accessExpired.value = false
+  try {
+    const loc = await request<PlayerLocation>('/me/location')
+    const wasActive = !!nearbyAnchor.value
+    nearbyAnchor.value = loc
+    if (!wasActive) {
+      previousOrderBeforeNearby.value = order.value
+      order.value = 'distance'
+    }
+    flashHint(`已定位：${dimensionName(loc.dimension)} (${Math.round(loc.x)}, ${Math.round(loc.y)}, ${Math.round(loc.z)})`)
+  } catch (ex) {
+    if (unauthorized(ex)) signedOut()
+    else noteFailure(ex)
+  } finally {
+    nearbyLoading.value = false
+  }
+}
+
 const activeMachineFilters = computed(() =>
-  [search.value.trim(), status.value, dimension.value, group.value, machineType.value, energy.value, favoritesOnly.value ? '1' : '']
+  [search.value.trim(), status.value, dimension.value, group.value, machineType.value, energy.value,
+    favoritesOnly.value ? '1' : '', nearbyAnchor.value ? 'nearby' : '']
     .filter(Boolean).length,
 )
 
@@ -267,6 +328,7 @@ function resetMachineFilters() {
   machineType.value = ''
   energy.value = ''
   favoritesOnly.value = false
+  clearNearby()
 }
 
 function knownMachineName(id: string, storedName?: string) {
@@ -315,16 +377,28 @@ const visibleFaults = computed(() => faultList.value.filter(fault => {
 }))
 
 const visibleMachines = computed(() => {
-  const rows = machines.value.filter(machine =>
-    (showHidden.value || status.value === 'removed' || !hiddenReason(machine))
-    && matchesMachine(machine, search.value)
-    && (!status.value || (status.value === 'faulted' ? machineHasFault(machine) : machineState(machine) === status.value))
-    && (!dimension.value || String(machine.dimension) === dimension.value)
-    && (!group.value || String(machine.groupId) === group.value)
-    && (!machineType.value || machineModelKey(machine) === machineType.value)
-    && (!energy.value || lower(machine.energyKind) === energy.value)
-    && (!favoritesOnly.value || favorites.value.has(machine.machineId)))
+  const anchor = nearbyAnchor.value
+  const radius = nearbyRadius.value
+  const rows = machines.value.filter(machine => {
+    if (anchor) {
+      const dist = machineDistance(machine)
+      if (dist === null || dist > radius) return false
+    }
+    return (showHidden.value || status.value === 'removed' || !hiddenReason(machine))
+      && matchesMachine(machine, search.value)
+      && (!status.value || (status.value === 'faulted' ? machineHasFault(machine) : machineState(machine) === status.value))
+      && (!dimension.value || String(machine.dimension) === dimension.value)
+      && (!group.value || String(machine.groupId) === group.value)
+      && (!machineType.value || machineModelKey(machine) === machineType.value)
+      && (!energy.value || lower(machine.energyKind) === energy.value)
+      && (!favoritesOnly.value || favorites.value.has(machine.machineId))
+  })
   return rows.sort((left, right) => {
+    if (order.value === 'distance' && anchor) {
+      const dl = machineDistance(left) ?? Number.POSITIVE_INFINITY
+      const dr = machineDistance(right) ?? Number.POSITIVE_INFINITY
+      if (Math.abs(dl - dr) > 1e-4) return dl - dr
+    }
     if (order.value === 'recent') return right.observedAt - left.observedAt
     if (order.value === 'status') {
       const comparison = machineState(left).localeCompare(machineState(right))
@@ -420,8 +494,9 @@ function applyRange(next: number | TimeRange | null) {
   if (typeof next === 'number') editingRange.value = false
   resetFaultList(true)
   detailEpoch++
+  lastDetailHistoryAt = 0
   statistics.value = null
-  void refresh()
+  void refresh(true)
 }
 
 function clickKpi(kind: 'all' | 'unloaded' | 'running' | 'faulted') {
@@ -464,7 +539,7 @@ async function listMachines() {
   const result: Machine[] = []
   let after = ''
   for (let pageIndex = 0; pageIndex < 100; pageIndex++) {
-    const page = await request<Page<Machine>>('/machines?limit=200&sort=id' + (after ? '&after=' + encodeURIComponent(after) : ''))
+    const page = await request<Page<Machine>>('/machines?limit=500&sort=id' + (after ? '&after=' + encodeURIComponent(after) : ''))
     result.push(...items(page))
     if (!page.nextCursor || page.nextCursor === after) return result
     after = page.nextCursor
@@ -503,10 +578,17 @@ async function listFaults(past: boolean, append = false, epoch?: number, time = 
 
 function noteFailure(ex: unknown) {
   error.value = message(ex)
+  if (ex instanceof ApiError && ex.code === 'access_expired') {
+    accessExpired.value = true
+  }
+}
+
+function reloadPage() {
+  window.location.reload()
 }
 
 function unauthorized(ex: unknown) {
-  return ex instanceof ApiError && ex.status === 401
+  return ex instanceof ApiError && ex.status === 401 && ex.code !== 'access_expired'
 }
 
 function updateUser(next: User | null) {
@@ -514,6 +596,9 @@ function updateUser(next: User | null) {
   const changedAccount = previous?.csrfToken !== next?.csrfToken || previous?.accountId !== next?.accountId
   const changedBinding = isAccountBound(previous) !== isAccountBound(next)
   if (changedAccount) {
+    clearApiCache()
+    lastMetaRefreshAt = 0
+    clearNearby()
     favorites.value = new Set()
     favoritesOnly.value = false
     if (!next || previous != null) {
@@ -562,32 +647,36 @@ function onPasswordChanged() {
   loginOpen.value = true
 }
 
-async function refresh() {
+async function refresh(forceMeta = true) {
   const epoch = ++refreshEpoch
   clearTimeout(pollTimer)
   error.value = ''
+  accessExpired.value = false
   const page = tab.value
   const startingUser = user.value
   const time = buildRange()
   const monitorPage = page !== 'settings' && page !== 'audit' && page !== 'alerts'
   const needsMachines = page !== 'audit' || !machines.value.length
   const startingBound = isAccountBound(startingUser)
+  const nowMs = Date.now()
+  const fetchMeta = forceMeta || !lastMetaRefreshAt || (nowMs - lastMetaRefreshAt >= META_POLL_MS)
+  const fetchIdentity = fetchMeta || page === 'settings' || (Boolean(startingUser) && !startingBound)
   const monitoring = Promise.allSettled([
     monitorPage ? request<Overview>('/overview') : Promise.resolve(null),
     needsMachines ? listMachines() : Promise.resolve(null),
-    request<Group[] | Page<Group>>('/groups'),
+    fetchMeta ? request<Group[] | Page<Group>>('/groups') : Promise.resolve(null),
     page === 'faults' ? listFaults(false, false, epoch) : Promise.resolve(),
     page === 'history' ? listFaults(true, false, epoch, time) : Promise.resolve(),
     page === 'history' ? request<Statistics>('/statistics' + rangeQuery(time)) : Promise.resolve(null),
     page === 'silences' ? request<Silence[] | Page<Silence>>('/silences') : Promise.resolve(null),
-    request<HiddenConfig>('/hidden'),
+    fetchMeta ? request<HiddenConfig>('/hidden') : Promise.resolve(null),
   ] as const).then(([summary, list, groupResult, , , stats, rules, hiddenResult]) => {
     if (epoch !== refreshEpoch) return
     if (summary.status === 'fulfilled') { if (summary.value) overview.value = summary.value }
     else noteFailure(summary.reason)
     if (list.status === 'fulfilled') { if (list.value) machines.value = list.value }
     else noteFailure(list.reason)
-    if (groupResult.status === 'fulfilled') groups.value = items(groupResult.value)
+    if (groupResult.status === 'fulfilled') { if (groupResult.value) groups.value = items(groupResult.value) }
     else noteFailure(groupResult.reason)
     if (stats.status === 'fulfilled') { if (page === 'history') statistics.value = stats.value }
     else if (page === 'history') noteFailure(stats.reason)
@@ -600,56 +689,62 @@ async function refresh() {
       }
     }
   })
-  const identityCheck = Promise.allSettled([
-    startingUser || !sessionChecked ? request<User>('/auth/me') : Promise.resolve(null),
-    page === 'machines' && startingBound ? request<string[] | Page<string>>('/me/favorites') : Promise.resolve(null),
-    page === 'alerts' && startingBound ? request<AlertRule[] | Page<AlertRule>>('/alert-rules') : Promise.resolve(null),
-  ] as const).then(([identity, favoriteResult, alertRuleResult]) => {
-    if (epoch !== refreshEpoch) return false
-    let nextUser = startingUser
-    if (identity.status === 'fulfilled') {
-      if (identity.value) nextUser = identity.value
-      sessionChecked = true
-    } else if (unauthorized(identity.reason)) {
-      nextUser = null
-      sessionChecked = true
-    } else if (startingUser) noteFailure(identity.reason)
-    if (favoriteResult.status === 'rejected' && unauthorized(favoriteResult.reason)
-      && nextUser?.csrfToken === startingUser?.csrfToken) nextUser = null
-    if (alertRuleResult.status === 'rejected' && unauthorized(alertRuleResult.reason)
-      && nextUser?.csrfToken === startingUser?.csrfToken) nextUser = null
-    const changedAccount = updateUser(nextUser)
-    if (!changedAccount) {
-      if (favoriteResult.status === 'fulfilled' && favoriteResult.value) favorites.value = new Set(items(favoriteResult.value))
-      if (favoriteResult.status === 'rejected' && !unauthorized(favoriteResult.reason)
-        && !(favoriteResult.reason instanceof ApiError && favoriteResult.reason.code === 'account_binding_required')) {
-        noteFailure(favoriteResult.reason)
-      }
-      if (alertRuleResult.status === 'fulfilled' && alertRuleResult.value) alertRules.value = items(alertRuleResult.value)
-      if (alertRuleResult.status === 'rejected' && !unauthorized(alertRuleResult.reason)
-        && !(alertRuleResult.reason instanceof ApiError && alertRuleResult.reason.code === 'account_binding_required')) {
-        noteFailure(alertRuleResult.reason)
-      }
-    }
-    return changedAccount
-  })
+  const identityCheck = (fetchIdentity || fetchMeta)
+    ? Promise.allSettled([
+        fetchIdentity && (startingUser || !sessionChecked) ? request<User>('/auth/me') : Promise.resolve(null),
+        fetchMeta && page === 'machines' && startingBound ? request<string[] | Page<string>>('/me/favorites') : Promise.resolve(null),
+        fetchMeta && page === 'alerts' && startingBound ? request<AlertRule[] | Page<AlertRule>>('/alert-rules') : Promise.resolve(null),
+      ] as const).then(([identity, favoriteResult, alertRuleResult]) => {
+        if (epoch !== refreshEpoch) return false
+        let nextUser = startingUser
+        if (identity.status === 'fulfilled') {
+          if (identity.value) nextUser = identity.value
+          sessionChecked = true
+        } else if (unauthorized(identity.reason)) {
+          nextUser = null
+          sessionChecked = true
+        } else if (startingUser || (identity.reason instanceof ApiError && identity.reason.code === 'access_expired')) {
+          noteFailure(identity.reason)
+        }
+        if (favoriteResult.status === 'rejected' && unauthorized(favoriteResult.reason)
+          && nextUser?.csrfToken === startingUser?.csrfToken) nextUser = null
+        if (alertRuleResult.status === 'rejected' && unauthorized(alertRuleResult.reason)
+          && nextUser?.csrfToken === startingUser?.csrfToken) nextUser = null
+        const changedAccount = updateUser(nextUser)
+        if (!changedAccount) {
+          if (favoriteResult.status === 'fulfilled' && favoriteResult.value) favorites.value = new Set(items(favoriteResult.value))
+          if (favoriteResult.status === 'rejected' && !unauthorized(favoriteResult.reason)
+            && !(favoriteResult.reason instanceof ApiError && favoriteResult.reason.code === 'account_binding_required')) {
+            noteFailure(favoriteResult.reason)
+          }
+          if (alertRuleResult.status === 'fulfilled' && alertRuleResult.value) alertRules.value = items(alertRuleResult.value)
+          if (alertRuleResult.status === 'rejected' && !unauthorized(alertRuleResult.reason)
+            && !(alertRuleResult.reason instanceof ApiError && alertRuleResult.reason.code === 'account_binding_required')) {
+            noteFailure(alertRuleResult.reason)
+          }
+        }
+        return changedAccount
+      })
+    : Promise.resolve(false)
   const [, changedAccount] = await Promise.all([monitoring, identityCheck])
   if (epoch !== refreshEpoch) return
+  if (fetchMeta) lastMetaRefreshAt = nowMs
   if (tab.value !== page || changedAccount && user.value && (page === 'machines' || page === 'alerts' || page === 'settings')) {
-    void refresh()
+    void refresh(true)
     return
   }
-  if (page === 'machines' && selectedId.value) await loadDetail(time, true)
+  if (page === 'machines' && selectedId.value) await loadDetail(time, true, forceMeta)
   if ((page === 'faults' || page === 'history') && selectedFaultId.value) await loadFault(selectedFaultId.value)
   if (epoch === refreshEpoch) {
-    pollTimer = setTimeout(refresh, document.visibilityState === 'hidden' ? 10000 : 2000)
+    pollTimer = setTimeout(() => void refresh(false), document.visibilityState === 'hidden' ? HIDDEN_POLL_MS : FOREGROUND_POLL_MS)
   }
 }
 
 async function manualRefresh() {
   refreshing.value = true
+  lastDetailHistoryAt = 0
   try {
-    await refresh()
+    await refresh(true)
     audit.value?.reload()
   } finally {
     refreshing.value = false
@@ -660,16 +755,19 @@ function rangeQuery([from, to]: TimeRange) {
   return '?from=' + from + '&to=' + to + '&limit=100'
 }
 
-async function loadDetail(time = buildRange(), silent = false) {
+async function loadDetail(time = buildRange(), silent = false, forceHistory = !silent) {
   const id = selectedId.value
   if (!id) return
   const epoch = ++detailEpoch
-  if (!silent || !history.value) historyLoading.value = true
+  const nowMs = Date.now()
+  const fetchHistory = forceHistory || lastDetailHistoryId !== id || !history.value
+    || (nowMs - lastDetailHistoryAt >= DETAIL_HISTORY_POLL_MS)
+  if (fetchHistory && (!silent || !history.value)) historyLoading.value = true
   const faultUrl = `/faults?state=all&machineId=${encodeURIComponent(id)}&from=${time[0]}&to=${time[1]}&limit=100`
   const results = await Promise.allSettled([
     request<Machine>('/machines/' + id),
-    request<History>('/machines/' + id + '/history' + rangeQuery(time)),
-    request<Page<Fault> | Fault[]>(faultUrl),
+    fetchHistory ? request<History>('/machines/' + id + '/history' + rangeQuery(time)) : Promise.resolve(null),
+    fetchHistory ? request<Page<Fault> | Fault[]>(faultUrl) : Promise.resolve(null),
   ] as const)
   if (epoch !== detailEpoch || id !== selectedId.value) return
   historyLoading.value = false
@@ -686,12 +784,16 @@ async function loadDetail(time = buildRange(), silent = false) {
     error.value = '该机器已被移除并永久清理。'
     return
   } else noteFailure(detailResult.reason)
-  detailError.value = historyResult.status === 'rejected' ? message(historyResult.reason) : ''
-  if (historyResult.status === 'fulfilled') history.value = historyResult.value
-  if (faultsResult.status === 'fulfilled') {
-    const val = faultsResult.value
-    machineFaults.value = items(val)
-    machineFaultsCursor.value = Array.isArray(val) ? '' : (val.nextCursor ?? '')
+  if (fetchHistory) {
+    lastDetailHistoryAt = nowMs
+    lastDetailHistoryId = id
+    detailError.value = historyResult.status === 'rejected' ? message(historyResult.reason) : ''
+    if (historyResult.status === 'fulfilled' && historyResult.value) history.value = historyResult.value
+    if (faultsResult.status === 'fulfilled' && faultsResult.value) {
+      const val = faultsResult.value
+      machineFaults.value = items(val)
+      machineFaultsCursor.value = Array.isArray(val) ? '' : (val.nextCursor ?? '')
+    }
   }
 }
 
@@ -741,6 +843,10 @@ function revealMachine(target: Machine) {
   if (machineType.value && machineModelKey(target) !== machineType.value) machineType.value = ''
   if (energy.value && lower(target.energyKind) !== energy.value) energy.value = ''
   if (favoritesOnly.value && !favorites.value.has(target.machineId)) favoritesOnly.value = false
+  if (nearbyAnchor.value) {
+    const dist = machineDistance(target)
+    if (dist === null || dist > nearbyRadius.value) clearNearby()
+  }
   if (groupByModel.value) {
     const nextExpanded = new Set(expandedModels.value)
     nextExpanded.add(modelBucketKey(target))
@@ -1101,7 +1207,10 @@ onBeforeUnmount(() => {
         </span>
         <button v-if="tab !== 'settings'" type="button" class="small primary" @click="go('settings')">前往完成绑定</button>
       </div>
-      <p v-if="error" class="warning" role="alert">{{ error }}</p>
+      <div v-if="error" class="warning" :class="{ 'binding-banner': accessExpired }" role="alert">
+        <span>{{ error }}</span>
+        <button v-if="accessExpired" type="button" class="small primary" @click="reloadPage">刷新重新验证</button>
+      </div>
       <p v-if="hint" class="save-hint" role="status">{{ hint }}</p>
 
       <!-- 机器看板 -->
@@ -1130,6 +1239,19 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="toolbar-spacer">
+              <button
+                type="button"
+                class="small nearby-trigger"
+                :class="{ 'is-active': !!nearbyAnchor }"
+                :aria-pressed="!!nearbyAnchor"
+                :disabled="nearbyLoading"
+                title="获取当前游戏内角色位置，筛选附近的机器"
+                @click="locateNearby(false)"
+              >
+                <UiIcon name="teleport" :size="13" :spin="nearbyLoading" />
+                <span>{{ nearbyLoading ? '定位中…' : nearbyAnchor ? `附近 ${nearbyRadius} 格` : '附近机器' }}</span>
+              </button>
+
               <button
                 type="button"
                 class="small"
@@ -1213,6 +1335,7 @@ onBeforeUnmount(() => {
               <option value="steam">蒸汽</option>
             </select>
             <select v-model="order" aria-label="排序">
+              <option v-if="nearbyAnchor" value="distance">按距离</option>
               <option value="name">按名称</option>
               <option value="recent">最近观测</option>
               <option value="status">按状态</option>
@@ -1221,6 +1344,39 @@ onBeforeUnmount(() => {
               <UiIcon name="close" :size="12" />
               清除筛选 ({{ activeMachineFilters }})
             </button>
+          </div>
+
+          <div v-if="nearbyAnchor" class="nearby-bar" role="region" aria-label="附近机器定位筛选">
+            <div class="nearby-anchor-info">
+              <span class="nearby-pulse" aria-hidden="true" />
+              <span class="nearby-label">已定位</span>
+              <strong class="nearby-dim">{{ dimensionName(nearbyAnchor.dimension) }}</strong>
+              <span class="nearby-coords mono">
+                ({{ Math.round(nearbyAnchor.x) }}, {{ Math.round(nearbyAnchor.y) }}, {{ Math.round(nearbyAnchor.z) }})
+              </span>
+              <span class="count-chip">{{ visibleMachines.length }} 台在 {{ nearbyRadius }} 格内</span>
+            </div>
+            <div class="nearby-controls">
+              <div class="segmented nearby-radius-group" role="group" aria-label="附近筛选半径">
+                <button
+                  v-for="r in nearbyRadii"
+                  :key="r"
+                  type="button"
+                  :aria-pressed="nearbyRadius === r"
+                  @click="nearbyRadius = r"
+                >
+                  {{ r }} 格
+                </button>
+              </div>
+              <button type="button" class="small quiet" :disabled="nearbyLoading" @click="locateNearby(true)">
+                <UiIcon name="refresh" :size="12" :spin="nearbyLoading" />
+                重新定位
+              </button>
+              <button type="button" class="small quiet" aria-label="关闭附近筛选" @click="clearNearby">
+                <UiIcon name="close" :size="12" />
+                关闭
+              </button>
+            </div>
           </div>
         </section>
 
@@ -1288,6 +1444,7 @@ onBeforeUnmount(() => {
                         :icon-pack="iconPack"
                         :group-name="machine.groupId ? groupMap.get(String(machine.groupId)) : undefined"
                         :hidden-reason="hiddenReason(machine)"
+                        :distance="nearbyAnchor ? machineDistance(machine) : null"
                         @select="choose"
                         @toggle-favorite="favorite"
                       />
@@ -1311,6 +1468,7 @@ onBeforeUnmount(() => {
                   :icon-pack="iconPack"
                   :group-name="bucket.items[0].groupId ? groupMap.get(String(bucket.items[0].groupId)) : undefined"
                   :hidden-reason="hiddenReason(bucket.items[0])"
+                  :distance="nearbyAnchor ? machineDistance(bucket.items[0]) : null"
                   @select="choose"
                   @toggle-favorite="favorite"
                 />
@@ -1329,6 +1487,7 @@ onBeforeUnmount(() => {
                 :icon-pack="iconPack"
                 :group-name="machine.groupId ? groupMap.get(String(machine.groupId)) : undefined"
                 :hidden-reason="hiddenReason(machine)"
+                :distance="nearbyAnchor ? machineDistance(machine) : null"
                 @select="choose"
                 @toggle-favorite="favorite"
               />

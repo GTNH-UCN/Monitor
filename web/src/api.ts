@@ -94,6 +94,14 @@ export interface Machine extends DisplayIcon {
 
 export interface TeleportDestination { dimension: number; x: number; y: number; z: number }
 
+export interface PlayerLocation {
+  dimension: number
+  x: number
+  y: number
+  z: number
+  observedAt: number
+}
+
 export interface Fault {
   id?: string | number
   incidentId?: string | number
@@ -212,8 +220,18 @@ export interface Overview {
   updatedAt: number
 }
 
+const ETAG_CACHE_MAX = 64
+const etagCache = new Map<string, { etag: string; data: unknown }>()
+
+export function clearApiCache() {
+  etagCache.clear()
+}
+
 export async function request<T>(path: string, method = 'GET', csrf?: string, body?: unknown): Promise<T> {
+  const isGet = method === 'GET'
   const headers = new Headers({ Accept: 'application/json' })
+  const cached = isGet ? etagCache.get(path) : undefined
+  if (cached) headers.set('If-None-Match', cached.etag)
   if (csrf) headers.set('X-CSRF-Token', csrf)
   if (body !== undefined) headers.set('Content-Type', 'application/json')
   const response = await fetch('/api/v1' + path, {
@@ -221,9 +239,37 @@ export async function request<T>(path: string, method = 'GET', csrf?: string, bo
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(10000),
   })
+  const contentType = response.headers.get('content-type') ?? ''
+  if (response.redirected || contentType.includes('text/html')) {
+    throw new ApiError(401, '外层访问授权已过期，请刷新页面重新完成验证。', 'access_expired')
+  }
+  if (response.status === 304) {
+    if (cached !== undefined) {
+      etagCache.delete(path)
+      etagCache.set(path, cached)
+      return cached.data as T
+    }
+    throw new ApiError(304, '缓存状态异常，请刷新重试', 'cache_miss')
+  }
   if (response.status === 204) return undefined as T
   const value = await response.json().catch(() => null)
-  if (!response.ok) throw new ApiError(response.status, value?.message ?? '暂时无法连接监控服务', value?.code)
+  if (!response.ok) {
+    if (isGet && (response.status === 401 || response.status === 403 || response.status === 404)) {
+      etagCache.delete(path)
+    }
+    throw new ApiError(response.status, value?.message ?? '暂时无法连接监控服务', value?.code)
+  }
+  if (isGet) {
+    const etag = response.headers.get('etag')
+    if (etag) {
+      etagCache.delete(path)
+      etagCache.set(path, { etag, data: value })
+      if (etagCache.size > ETAG_CACHE_MAX) {
+        const oldest = etagCache.keys().next().value
+        if (oldest !== undefined) etagCache.delete(oldest)
+      }
+    }
+  }
   return value as T
 }
 

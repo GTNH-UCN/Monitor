@@ -187,7 +187,7 @@ final class MachineQueries {
     private static int pageSize(String value) throws BadRequest {
         try {
             int number = Integer.parseInt(value);
-            if (number < 1 || number > 200) throw new BadRequest("每页最多 200 行");
+            if (number < 1 || number > 1000) throw new BadRequest("每页最多 1000 行");
             return number;
         } catch (NumberFormatException ex) {
             throw new BadRequest("分页参数无效");

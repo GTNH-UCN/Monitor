@@ -16,6 +16,7 @@ const props = defineProps<{
   iconPack: IconPack
   groupName?: string
   hiddenReason?: string
+  distance?: number | null
 }>()
 
 defineEmits<{
@@ -40,6 +41,10 @@ const energyText = computed(() => {
   const unit = energyKind.value === 'eu' ? 'EU/t' : energyKind.value === 'steam' ? 'mB/t' : ''
   return `${quantity(raw)} ${unit}`.trim()
 })
+const distanceText = computed(() => {
+  if (props.distance == null || !Number.isFinite(props.distance)) return ''
+  return props.distance < 10 ? `${props.distance.toFixed(1)} 格` : `${Math.round(props.distance)} 格`
+})
 </script>
 
 <template>
@@ -59,6 +64,7 @@ const energyText = computed(() => {
             <strong class="card-name" :title="title">{{ title }}</strong>
             <span class="card-sub">
               <span class="card-dim">{{ dimensionName(machine.dimension) }}</span>
+              <span v-if="distanceText" class="tag-chip distance-chip">{{ distanceText }}</span>
               <span v-if="groupName" class="tag-chip">{{ groupName }}</span>
               <span v-if="hiddenReason" class="tag-chip accent">{{ hiddenReason }}</span>
               <span v-if="alertBadge" class="tag-chip fault">{{ alertBadge }}</span>
@@ -90,6 +96,7 @@ const energyText = computed(() => {
           <strong class="card-name" :title="title">{{ title }}</strong>
           <span class="card-sub">
             <span class="card-dim">{{ dimensionName(machine.dimension) }}</span>
+            <span v-if="distanceText" class="tag-chip distance-chip">{{ distanceText }}</span>
             <span v-if="groupName" class="tag-chip">{{ groupName }}</span>
             <span v-if="hiddenReason" class="tag-chip accent">{{ hiddenReason }}</span>
             <span v-if="alertBadge" class="tag-chip fault">{{ alertBadge }}</span>

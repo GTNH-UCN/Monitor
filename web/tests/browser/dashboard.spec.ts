@@ -970,3 +970,88 @@ test('机器详情页支持勾选查看故障记录并打开完整历史模态�
   await modal.getByRole('button', { name: '关闭', exact: true }).click()
   await expect(modal).toBeHidden()
 })
+
+test('一键定位附近机器支持 4/8/16/32 格筛选、距离排序、离线提示与关闭恢复', async ({ page }) => {
+  await mockMonitor(page, true)
+  const near3 = {
+    ...machine, machineId: '44444444-4444-4444-8444-000000000001',
+    name: '近处蒸馏塔', dimension: 0, x: 102, y: 64, z: 200, availability: 'LOADED', activity: 'RUNNING',
+  }
+  const mid10 = {
+    ...machine, machineId: '44444444-4444-4444-8444-000000000002',
+    name: '中距离心机', dimension: 0, x: 110, y: 64, z: 200, availability: 'LOADED', activity: 'RUNNING',
+  }
+  const far25 = {
+    ...machine, machineId: '44444444-4444-4444-8444-000000000003',
+    name: '远处高炉', dimension: 0, x: 125, y: 64, z: 200, availability: 'LOADED', activity: 'RUNNING',
+  }
+  const otherDim = {
+    ...machine, machineId: '44444444-4444-4444-8444-000000000004',
+    name: '下界抽油机', dimension: -1, x: 100, y: 64, z: 200, availability: 'LOADED', activity: 'RUNNING',
+  }
+
+  let online = false
+  let playerX = 100
+  await page.route(url => url.pathname === '/api/v1/machines', route =>
+    route.fulfill({ json: { items: [far25, mid10, near3, otherDim] } }))
+  await page.route('**/api/v1/me/location', route => {
+    if (!online) {
+      return route.fulfill({ status: 409, json: { code: 'player_offline', message: '当前绑定游戏角色不在线，无法获取位置' } })
+    }
+    return route.fulfill({ json: { dimension: 0, x: playerX, y: 64, z: 200, observedAt: Date.now() } })
+  })
+
+  await page.goto('/')
+  const card = (name: string) => page.locator('.machine-card', { hasText: name })
+  await expect(card('下界抽油机')).toBeVisible()
+
+  // 角色不在线时点击「附近机器」给出明确提示
+  await page.getByRole('button', { name: '附近机器' }).click()
+  await expect(page.getByRole('alert')).toContainText('当前绑定游戏角色不在线')
+
+  // 上线后点击「附近机器」，默认 16 格，按距离升序展示 2 台同维度机器并附带距离芯片
+  online = true
+  await page.getByRole('button', { name: '附近机器' }).click()
+  const bar = page.getByRole('region', { name: '附近机器定位筛选' })
+  await expect(bar).toContainText('主世界')
+  await expect(bar).toContainText('(100, 64, 200)')
+  await expect(card('近处蒸馏塔')).toBeVisible()
+  await expect(card('中距离心机')).toBeVisible()
+  await expect(card('远处高炉')).toBeHidden()
+  await expect(card('下界抽油机')).toBeHidden()
+  await expect(page.locator('.machine-card .card-name')).toHaveText(['近处蒸馏塔', '中距离心机'])
+  await expect(page.locator('.distance-chip').first()).toContainText('2.6 格')
+
+  // 切换半径 4 格 -> 仅近处蒸馏塔
+  await bar.getByRole('button', { name: '4 格', exact: true }).click()
+  await expect(card('近处蒸馏塔')).toBeVisible()
+  await expect(card('中距离心机')).toBeHidden()
+
+  // 切换半径 32 格 -> 远处高炉也出现
+  await bar.getByRole('button', { name: '32 格', exact: true }).click()
+  await expect(card('远处高炉')).toBeVisible()
+
+  // 重新定位到 x = 124 并切 4 格 -> 仅远处高炉命中
+  playerX = 124
+  await bar.getByRole('button', { name: '重新定位' }).click()
+  await expect(bar).toContainText('(124, 64, 200)')
+  await bar.getByRole('button', { name: '4 格', exact: true }).click()
+  await expect(card('远处高炉')).toBeVisible()
+  await expect(card('近处蒸馏塔')).toBeHidden()
+
+  // 关闭附近筛选恢复完整列表
+  await bar.getByRole('button', { name: '关闭附近筛选' }).click()
+  await expect(bar).toBeHidden()
+  await expect(card('下界抽油机')).toBeVisible()
+})
+
+test('外层 Cloudflare Access 授权过期返回 HTML 时提示刷新重新验证', async ({ page }) => {
+  await mockMonitor(page, false)
+  await page.route('**/api/v1/overview', route =>
+    route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: '<html>Access Login</html>' }))
+
+  await page.goto('/')
+  const alert = page.getByRole('alert')
+  await expect(alert).toContainText('外层访问授权已过期')
+  await expect(alert.getByRole('button', { name: '刷新重新验证' })).toBeVisible()
+})

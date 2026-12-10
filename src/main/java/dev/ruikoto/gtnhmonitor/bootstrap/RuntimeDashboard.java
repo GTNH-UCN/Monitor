@@ -169,6 +169,7 @@ final class RuntimeDashboard implements DashboardBackend {
             if (request.path.equals("/hidden") || request.path.startsWith("/me/hidden")) return hidden(request);
             if (request.path.startsWith("/alert-rules")) return alertRules(request);
             if (request.path.startsWith("/me/qq")) return qq(request);
+            if (request.path.equals("/me/location")) return location(request);
             if (request.path.startsWith("/me/favorites")) return favorites(request);
             if (request.path.startsWith("/faults")) return faults(request);
             if (request.path.startsWith("/groups") || request.path.startsWith("/silences")) return organization(request);
@@ -233,6 +234,16 @@ final class RuntimeDashboard implements DashboardBackend {
         } catch (Exception ex) {
             throw new IOException("处理监控 API 失败", ex);
         }
+    }
+
+    private Response location(Request request) throws Exception {
+        if (!request.method.equals("GET")) return method("GET");
+        requireBoundAccountRead(request);
+        MonitorRuntime.PlayerLocation current = runtime.playerLocation(request.player.playerId);
+        if (current == null) {
+            return error(409, "player_offline", "当前绑定游戏角色不在线，无法获取位置");
+        }
+        return Response.ok(current);
     }
 
     private Response favorites(Request request) throws Exception {

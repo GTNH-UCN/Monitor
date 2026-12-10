@@ -1,12 +1,18 @@
 package dev.ruikoto.gtnhmonitor.web;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
 
+import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 
+/** 提供 JAR 内嵌前端静态资源，并对文本资源缓存预压缩 Gzip 与 ETag。 */
 final class DashboardAssets {
+
+    private static final ConcurrentHashMap<String, CachedAsset> CACHE = new ConcurrentHashMap<>();
 
     private DashboardAssets() {}
 
@@ -24,31 +30,71 @@ final class DashboardAssets {
                 exchange.sendResponseHeaders(404, -1);
                 return;
             }
-            try (InputStream content = DashboardAssets.class.getResourceAsStream("/dashboard" + path)) {
-                if (content == null) {
-                    exchange.sendResponseHeaders(path.equals("/index.html") ? 503 : 404, -1);
-                    return;
-                }
-                exchange.getResponseHeaders().set("Content-Type", mime(path));
-                exchange.getResponseHeaders().set("Content-Security-Policy",
-                    "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
-                        + "form-action 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'");
-                exchange.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
-                exchange.getResponseHeaders().set("Referrer-Policy", "no-referrer");
-                exchange.getResponseHeaders().set("Cache-Control",
-                    path.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache");
-                exchange.sendResponseHeaders(200, method.equals("HEAD") ? -1 : 0);
-                if (method.equals("GET")) {
-                    byte[] buffer = new byte[8192];
-                    int read;
-                    while ((read = content.read(buffer)) >= 0) {
-                        if (read != 0) exchange.getResponseBody().write(buffer, 0, read);
-                    }
-                }
+            CachedAsset asset = load(path);
+            if (asset == null) {
+                exchange.sendResponseHeaders(path.equals("/index.html") ? 503 : 404, -1);
+                return;
+            }
+            Headers headers = exchange.getResponseHeaders();
+            headers.set("Content-Type", asset.contentType);
+            headers.set("Content-Security-Policy",
+                "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+                    + "form-action 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'");
+            headers.set("X-Content-Type-Options", "nosniff");
+            headers.set("Referrer-Policy", "no-referrer");
+            headers.set("Cache-Control",
+                path.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache");
+            headers.set("ETag", asset.etag);
+            if (asset.compressible) headers.set("Vary", "Accept-Encoding");
+
+            if (HttpCompression.etagMatches(exchange.getRequestHeaders().get("If-None-Match"), asset.etag)) {
+                exchange.sendResponseHeaders(304, -1);
+                return;
+            }
+            boolean useGzip = asset.gzip != null
+                && HttpCompression.acceptsGzip(exchange.getRequestHeaders().get("Accept-Encoding"));
+            byte[] payload = useGzip ? asset.gzip : asset.raw;
+            if (useGzip) headers.set("Content-Encoding", "gzip");
+            if (method.equals("HEAD")) {
+                headers.set("Content-Length", String.valueOf(payload.length));
+                exchange.sendResponseHeaders(200, -1);
+            } else {
+                exchange.sendResponseHeaders(200, payload.length);
+                exchange.getResponseBody().write(payload);
             }
         } finally {
             exchange.close();
         }
+    }
+
+    private static CachedAsset load(String path) throws IOException {
+        CachedAsset existing = CACHE.get(path);
+        if (existing != null) return existing;
+        try (InputStream content = DashboardAssets.class.getResourceAsStream("/dashboard" + path)) {
+            if (content == null) return null;
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            int read;
+            while ((read = content.read(chunk)) >= 0) {
+                if (read != 0) buffer.write(chunk, 0, read);
+            }
+            byte[] raw = buffer.toByteArray();
+            String contentType = mime(path);
+            boolean compressible = isTextAsset(path);
+            byte[] gzip = null;
+            if (compressible && raw.length >= HttpCompression.GZIP_MIN_BYTES) {
+                byte[] compressed = HttpCompression.gzip(raw);
+                if (compressed.length < raw.length) gzip = compressed;
+            }
+            CachedAsset created = new CachedAsset(raw, gzip, contentType, HttpCompression.weakEtag(raw), compressible);
+            CachedAsset previous = CACHE.putIfAbsent(path, created);
+            return previous != null ? previous : created;
+        }
+    }
+
+    private static boolean isTextAsset(String path) {
+        String lower = path.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".html") || lower.endsWith(".js") || lower.endsWith(".css") || lower.endsWith(".svg");
     }
 
     private static String mime(String path) {
@@ -62,6 +108,22 @@ final class DashboardAssets {
             case "svg": return "image/svg+xml";
             case "woff2": return "font/woff2";
             default: return "application/octet-stream";
+        }
+    }
+
+    private static final class CachedAsset {
+        final byte[] raw;
+        final byte[] gzip;
+        final String contentType;
+        final String etag;
+        final boolean compressible;
+
+        CachedAsset(byte[] raw, byte[] gzip, String contentType, String etag, boolean compressible) {
+            this.raw = raw;
+            this.gzip = gzip;
+            this.contentType = contentType;
+            this.etag = etag;
+            this.compressible = compressible;
         }
     }
 }

@@ -2,7 +2,9 @@ package dev.ruikoto.gtnhmonitor.bootstrap;
 
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -100,12 +102,18 @@ public final class GtnhMonitorMod {
         }
         if (++tick % 10 == 0) {
             Set<UUID> current = new HashSet<>();
+            Map<UUID, MonitorRuntime.PlayerLocation> locations = new HashMap<>();
             if (server.isServerInOnlineMode()) {
+                long observedAt = System.currentTimeMillis();
                 for (EntityPlayerMP player : server.getConfigurationManager().playerEntityList) {
-                    current.add(player.getUniqueID());
+                    UUID id = player.getUniqueID();
+                    current.add(id);
+                    locations.put(id, new MonitorRuntime.PlayerLocation(
+                        player.dimension, player.posX, player.posY, player.posZ, observedAt));
                 }
             }
             runtime.setOnline(current);
+            runtime.setOnlineLocations(locations);
             if (machines != null) runtime.setSamplingStats(machines.stats());
         }
     }

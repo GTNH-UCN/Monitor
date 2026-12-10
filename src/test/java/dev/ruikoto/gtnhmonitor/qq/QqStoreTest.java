@@ -263,7 +263,8 @@ class QqStoreTest {
             assertEquals(Target.Kind.PRIVATE, original.target.kind);
             QqStore.finish(c, config.appId, original, state(SendResult.State.SENT), START + 20011);
             record(c, config, 2, second, START + 22000, RECOVERED);
-            QqStore.Work recovery = claim(c, config, Collections.emptySet(), START + 22001);
+            assertNull(claim(c, config, Collections.emptySet(), START + 22001));
+            QqStore.Work recovery = claim(c, config, Collections.emptySet(), START + 32000);
             assertNotNull(recovery);
             assertEquals("RECOVERY", recovery.operation);
             assertEquals(original.target.openId, recovery.target.openId);
@@ -300,10 +301,60 @@ class QqStoreTest {
             QqStore.maintain(c, config.appId, "5678", recovered);
             QqStore.prepare(c, config, Collections.emptySet(), recovered);
             QqStore.maintain(c, config.appId, config.appId, recovered + 1);
-            QqStore.Work recovery = QqStore.claim(c, config, Collections.emptySet(), UNMUTED, recovered + 1);
+            QqStore.Work recovery = QqStore.claim(c, config, Collections.emptySet(), UNMUTED, recovered + 10000);
             assertNotNull(recovery);
             assertEquals("RECOVERY", recovery.operation);
             assertEquals(original.target.openId, recovery.target.openId);
+        }
+    }
+
+    @Test
+    void simultaneousAndCrossBatchRecoveriesAggregateIntoOneMessagePerTarget() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            UUID[] machines = new UUID[30];
+            for (int i = 0; i < 15; i++) {
+                machines[i] = UUID.randomUUID();
+                record(c, config, i + 1, machines[i], START, STARTED);
+            }
+            QqStore.Work firstBatch = claim(c, config, Collections.emptySet(), START + 10000);
+            assertNotNull(firstBatch);
+            QqStore.finish(c, config.appId, firstBatch, state(SendResult.State.SENT), START + 10001);
+
+            // 第二批故障在后续时间触发，与第一批分属不同 batch。
+            for (int i = 15; i < 30; i++) {
+                machines[i] = UUID.randomUUID();
+                record(c, config, i + 1, machines[i], START + 20000, STARTED);
+            }
+            QqStore.Work secondBatch = claim(c, config, Collections.emptySet(), START + 30000);
+            assertNotNull(secondBatch);
+            QqStore.finish(c, config.appId, secondBatch, state(SendResult.State.SENT), START + 30001);
+
+            // 30 台机器在聚合窗口内先后恢复（前半部分先被 prepare，后半部分 3 秒后恢复并入同一投递）。
+            for (int i = 0; i < 15; i++) {
+                record(c, config, i + 1, machines[i], START + 40000, RECOVERED);
+            }
+            assertNull(claim(c, config, Collections.emptySet(), START + 40500));
+            for (int i = 15; i < 30; i++) {
+                record(c, config, i + 1, machines[i], START + 43000, RECOVERED);
+            }
+            assertNull(claim(c, config, Collections.emptySet(), START + 43500));
+
+            QqStore.Work recovery = claim(c, config, Collections.emptySet(), START + 50000);
+            assertNotNull(recovery);
+            assertEquals("RECOVERY", recovery.operation);
+            assertTrue(recovery.content.contains("供能已恢复（30 条）"), recovery.content);
+            assertTrue(recovery.content.contains("另有 22 条，请查看监控网页"), recovery.content);
+            QqStore.finish(c, config.appId, recovery, state(SendResult.State.SENT), START + 50001);
+            assertNull(claim(c, config, Collections.emptySet(), START + 65000));
+
+            for (int i = 1; i <= 30; i++) {
+                int incidentId = i;
+                assertTrue(QqStore.deliveries(c, incidentId).stream()
+                    .anyMatch(d -> "RECOVERY".equals(d.kind) && "SENT".equals(d.status)),
+                    "incident " + incidentId + " should link to the aggregated recovery delivery");
+            }
         }
     }
 
