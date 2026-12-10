@@ -334,9 +334,16 @@ final class MonitorRuntime implements AutoCloseable {
             MonitorConfig config = requireConfig();
             if (web != null) web.close();
             web = null;
-            String result = apply(config, false);
-            if (config.webEnabled && web == null) throw new IOException("网页服务未能恢复监听");
-            return result;
+            try {
+                if (config.webEnabled) {
+                    web = MonitorHttpServer.start(config.webBindAddress, config.webPort, auth, dashboard);
+                }
+            } catch (IOException ex) {
+                status = serviceStatus("HTTP 启动失败：" + ex.getMessage());
+                throw ex;
+            }
+            status = serviceStatus(null);
+            return status;
         });
     }
 
@@ -499,10 +506,14 @@ final class MonitorRuntime implements AutoCloseable {
             }
         }
         reconcileQq(candidate, System.currentTimeMillis());
-        status = (web == null ? "HTTP 未监听" : "HTTP 监听 " + web.address())
-            + (database == null ? "，数据库未就绪" : "，数据库就绪") + (webError == null ? "" : "。" + webError);
+        status = serviceStatus(webError);
         LOG.info("配置已应用，{}", status);
         return status;
+    }
+
+    private String serviceStatus(String webError) {
+        return (web == null ? "HTTP 未监听" : "HTTP 监听 " + web.address())
+            + (database == null ? "，数据库未就绪" : "，数据库就绪") + (webError == null ? "" : "。" + webError);
     }
 
     private void reconcileQq(MonitorConfig candidate, long now) {

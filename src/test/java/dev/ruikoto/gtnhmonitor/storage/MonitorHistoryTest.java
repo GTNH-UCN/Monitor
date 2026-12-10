@@ -388,6 +388,9 @@ class MonitorHistoryTest {
             java.util.List<MonitorDatabase.Incident> history = db.recentFaults(machine, 10);
             assertEquals(1, history.size());
             assertNotNull(history.get(0).endedAt);
+            MonitorHistory.Fault fault = db.read(c -> MonitorHistory.fault(c, history.get(0).id));
+            assertEquals(43, fault.metaId);
+            assertEquals(snapshot(1, 1_000, RUNNING, null).name, fault.name);
         }
     }
 

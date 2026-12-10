@@ -29,6 +29,7 @@ const props = defineProps<{
   historyLoading?: boolean
   machineFaults?: Fault[]
   machineFaultsCursor?: string
+  machineFaultsError: string
   user: User | null
   groups: Group[]
   iconPack: IconPack
@@ -469,6 +470,9 @@ async function teleport() {
         </div>
       </div>
 
+      <p v-if="showFaultRecords && machineFaultsError" class="inline-warning" role="alert">
+        读取故障记录失败：{{ machineFaultsError }}
+      </p>
       <p v-if="!showFaultRecords && !showStateRecords" class="muted" style="font-size: 12px">
         请勾选「故障记录」或「状态变更」查看该时段的运行明细。
       </p>
@@ -514,7 +518,7 @@ async function teleport() {
           </template>
         </li>
       </ul>
-      <p v-else class="muted" style="font-size: 12px">
+      <p v-else-if="!historyLoading && !(showFaultRecords && machineFaultsError) && !(showStateRecords && historyError)" class="muted" style="font-size: 12px">
         当前所选时间范围内暂无{{ showFaultRecords && !showStateRecords ? '故障' : '运行' }}记录，可切换更长时间范围或打开「查看完整记录」。
       </p>
 

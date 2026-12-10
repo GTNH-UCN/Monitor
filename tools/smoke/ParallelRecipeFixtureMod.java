@@ -34,10 +34,14 @@ public final class ParallelRecipeFixtureMod {
     private static final int X = 8;
     private static final int Y = 64;
     private static final int Z = 0;
+    private static final int MAINTENANCE_CONTROL_Z = Z - 4;
     private BaseMetaTileEntity energy;
     private BaseMetaTileEntity output;
+    private MTEIndustrialMacerator controller;
     private ItemStack expectedDust;
     private long suppliedEnergy;
+    private boolean outputReported;
+    private int maintenanceStage;
 
     @Mod.EventHandler
     public void onStarted(FMLServerStartedEvent event) {
@@ -49,11 +53,14 @@ public final class ParallelRecipeFixtureMod {
     @SubscribeEvent
     public void onTick(TickEvent.ServerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
+        WorldServer world = DimensionManager.getWorld(0);
+        if (world == null) return;
         if (energy == null) {
-            WorldServer world = DimensionManager.getWorld(0);
-            if (world != null) prepareStructure(world);
+            prepareStructure(world);
             return;
         }
+        updateMaintenance(world);
+        if (outputReported) return;
         int dustCount = 0;
         for (int slot = 0; slot < output.func_70302_i_(); slot++) {
             ItemStack product = output.func_70301_a(slot);
@@ -63,7 +70,7 @@ public final class ParallelRecipeFixtureMod {
         if (dustCount == 2 && drawn > 0) {
             FMLLog.info("GTMon Parallel Fixture: output bus received two dusts and drew %s EU",
                 drawn);
-            FMLCommonHandler.instance().bus().unregister(this);
+            outputReported = true;
             return;
         }
         long voltage = energy.getInputVoltage();
@@ -75,14 +82,14 @@ public final class ParallelRecipeFixtureMod {
         BaseMetaTileEntity inputBus = machine(world, X - 1, Y, MetaTileEntityIDs.INPUT_BUS_LV);
         BaseMetaTileEntity outputBus = machine(world, X + 1, Y, MetaTileEntityIDs.OUTPUT_BUS_LV);
         BaseMetaTileEntity energyHatch = machine(world, X - 1, Y + 1, MetaTileEntityIDs.ENERGY_HATCH_MV);
-        BaseMetaTileEntity maintenance = machine(world, X + 1, Y + 1, MetaTileEntityIDs.AUTO_MAINTENANCE_HATCH);
+        BaseMetaTileEntity maintenance = machine(world, X + 1, Y + 1, MetaTileEntityIDs.MAINTENANCE_HATCH);
         BaseMetaTileEntity muffler = machine(world, X - 1, Y + 5, MetaTileEntityIDs.MUFFLER_HATCH_LV);
         if (base == null || inputBus == null || outputBus == null || energyHatch == null
             || maintenance == null || muffler == null) return;
         if (!(base.getMetaTileEntity() instanceof MTEIndustrialMacerator)) {
             throw new IllegalStateException("工业研磨机 ID 指向错误控制器");
         }
-        MTEIndustrialMacerator controller = (MTEIndustrialMacerator) base.getMetaTileEntity();
+        controller = (MTEIndustrialMacerator) base.getMetaTileEntity();
         for (BaseMetaTileEntity tile : new BaseMetaTileEntity[] {
             base, inputBus, outputBus, energyHatch, maintenance, muffler}) {
             tile.setFrontFacing(ForgeDirection.NORTH);
@@ -119,6 +126,16 @@ public final class ParallelRecipeFixtureMod {
         controller.mCrowbar = true;
         base.enableWorking();
         FMLLog.info("GTMon Parallel Fixture: built T1 casing shell and supplied both recipe inputs");
+    }
+
+    /** 用隔离世界中的羊毛颜色在测试步骤之间切换实际维护反馈。 */
+    private void updateMaintenance(WorldServer world) {
+        int stage = world.func_147439_a(X, Y, MAINTENANCE_CONTROL_Z) == Blocks.field_150325_L
+            ? world.func_72805_g(X, Y, MAINTENANCE_CONTROL_Z) : 0;
+        if (stage == maintenanceStage) return;
+        maintenanceStage = stage;
+        controller.mWrench = stage == 0;
+        controller.mScrewdriver = stage < 2;
     }
 
     private static BaseMetaTileEntity machine(WorldServer world, int x, int y, MetaTileEntityIDs id) {

@@ -665,7 +665,8 @@ async function removePersonalHidden(id: number) {
   await act('/me/hidden/' + id, 'DELETE')
 }
 
-watch(() => [props.user?.playerId, props.user?.qqBound, props.user?.role], () => load(), { immediate: true })
+watch([() => props.user?.playerId, () => props.user?.qqBound, () => props.user?.role], () => load(), { immediate: true })
+defineExpose({ reload: () => load() })
 onBeforeUnmount(() => {
   active = false
   clearTimeout(gameTimer)

@@ -4,9 +4,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -23,6 +28,7 @@ import org.sqlite.JDBC;
 
 import com.google.gson.JsonPrimitive;
 
+import dev.ruikoto.gtnhmonitor.assets.DisplayAssets;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Activity;
@@ -84,6 +90,44 @@ class MonitorRuntimeTest {
             MonitorRuntime.await(runtime.setting("sampling.intervalMs", new JsonPrimitive(2000), null, () -> true));
             assertEquals(2000, runtime.config().samplingIntervalMs);
             assertTrue(new String(Files.readAllBytes(config), StandardCharsets.UTF_8).contains("2000"));
+        }
+    }
+
+    @Test
+    void webRestartRebindsWithoutReloadingAssetsOrConfiguration() throws Exception {
+        Path server = Files.createDirectory(base.resolve("web-restart"));
+        Path config = server.resolve("gtnhmonitor.json");
+        int port;
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            port = socket.getLocalPort();
+        }
+        Files.write(config, ("{\"web\":{\"port\":" + port + "},\"assets\":{\"path\":\"assets\"}}")
+            .getBytes(StandardCharsets.UTF_8));
+        Path assets = Files.createDirectory(server.resolve("assets"));
+        Files.createDirectory(assets.resolve("icons"));
+        Path manifest = assets.resolve("manifest.json");
+        Files.write(manifest, ("{\"version\":1,\"minecraft\":\"1.7.10\",\"gtnh\":\"2.9.2\","
+            + "\"resources\":0,\"icons\":0}").getBytes(StandardCharsets.UTF_8));
+        try (Connection connection = new JDBC().connect("jdbc:sqlite:" + assets.resolve("resources.sqlite"),
+            new Properties()); Statement sql = connection.createStatement()) {
+            sql.executeUpdate("PRAGMA user_version=1");
+            sql.executeUpdate("CREATE TABLE resources(kind TEXT,registry TEXT,metadata INTEGER,nbt TEXT,name TEXT,icon TEXT)");
+            sql.executeUpdate("CREATE TABLE icons(id TEXT)");
+        }
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            MonitorRuntime.await(runtime.reload());
+            DisplayAssets loaded = runtime.assets();
+            long revision = runtime.configRevision();
+            assertNotNull(loaded);
+            assertEquals(200, healthStatus(port));
+            Files.write(manifest, "{\"version\":99}".getBytes(StandardCharsets.UTF_8));
+            assertThrows(java.io.IOException.class, () -> MonitorRuntime.await(runtime.reload()));
+
+            MonitorRuntime.await(runtime.restartWeb(null, () -> true));
+
+            assertEquals(200, healthStatus(port));
+            assertSame(loaded, runtime.assets());
+            assertEquals(revision, runtime.configRevision());
         }
     }
 
@@ -199,5 +243,17 @@ class MonitorRuntimeTest {
         return new MachineSnapshot(UUID.randomUUID(), world, 0, position, 64, 0, 301, "Macerator",
             "fixture.BasicMachine", Availability.LOADED, Activity.RUNNING, true, null, EnergyKind.EU, now,
             position * 2L + 1, 1, 3, 30, 24L, null);
+    }
+
+    private static int healthStatus(int port) throws Exception {
+        HttpURLConnection request = (HttpURLConnection) new URI("http://127.0.0.1:" + port + "/healthz")
+            .toURL().openConnection();
+        request.setConnectTimeout(2_000);
+        request.setReadTimeout(2_000);
+        try {
+            return request.getResponseCode();
+        } finally {
+            request.disconnect();
+        }
     }
 }

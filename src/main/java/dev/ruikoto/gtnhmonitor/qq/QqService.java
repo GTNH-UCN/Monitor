@@ -537,12 +537,8 @@ public final class QqService implements AutoCloseable {
         if (work == null) return;
         resultWork = work;
         long now = time.getAsLong();
-        if (now >= work.expires) {
-            sendResult = new SendResult(SendResult.State.RETRY, null, "queue_expired", null, 0);
-        } else if (closing || !faultSendingEnabled) {
-            sendResult = new SendResult(SendResult.State.RETRY, null, "stopping", null, 1000);
-        } else {
-            // 一旦领取并开始发送，无法确认请求结果时按送达未知记录。
+        if (now < work.expires && !closing && faultSendingEnabled) {
+            // 开始发送后如果调用失败则按送达未知记录。未调用发送时保留 null，归还领取占用的配额。
             sendResult = new SendResult(SendResult.State.DELIVERY_UNKNOWN, null, "client_error", null, 0);
             sendResult = transport.send(work.target, work.content, null, now);
         }
@@ -550,11 +546,15 @@ public final class QqService implements AutoCloseable {
     }
 
     private void flushResult(long now) throws Exception {
+        QqStore.Work work = resultWork;
+        SendResult result = sendResult;
+        String app = config.appId;
         write(c -> {
-            QqStore.finish(c, config.appId, resultWork, sendResult, now);
+            if (result == null) QqStore.releaseUnsentClaim(c, app, now);
+            else QqStore.finish(c, app, work, result, now);
             return null;
         });
-        if (sendResult.state == SendResult.State.DELIVERY_UNKNOWN) unknown++;
+        if (result != null && result.state == SendResult.State.DELIVERY_UNKNOWN) unknown++;
         resultWork = null;
         sendResult = null;
     }

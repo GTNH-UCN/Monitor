@@ -266,7 +266,8 @@ public final class MonitorHistory {
         return "SELECT f.*,COALESCE(json_extract(f.location,'$.name'),m.name) AS name,"
             + " COALESCE(json_extract(f.location,'$.dimension'),m.dimension) AS dimension,"
             + " COALESCE(json_extract(f.location,'$.x'),m.x) AS x,COALESCE(json_extract(f.location,'$.y'),m.y) AS y,"
-            + " COALESCE(json_extract(f.location,'$.z'),m.z) AS z,m.meta_id FROM fault_incidents f"
+            + " COALESCE(json_extract(f.location,'$.z'),m.z) AS z,"
+            + " COALESCE(json_extract(f.location,'$.metaId'),m.meta_id) AS meta_id FROM fault_incidents f"
             + " LEFT JOIN machines m ON m.machine_id=f.machine_id";
     }
 

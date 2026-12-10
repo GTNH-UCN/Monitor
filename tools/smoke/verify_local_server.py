@@ -497,7 +497,7 @@ def verify_multiblock(server: LocalServer, database: Path, web_port: int) -> str
         bytes=hashlib.md5(f"OfflinePlayer:{USERNAME}".encode("utf-8"), usedforsecurity=False).digest(), version=3,
     )
     pieces = ((x, y, INDUSTRIAL_MACERATOR), (x - 1, y, 71), (x + 1, y, 81),
-              (x - 1, y + 1, 42), (x + 1, y + 1, 111), (x - 1, y + 5, 91))
+              (x - 1, y + 1, 42), (x + 1, y + 1, 90), (x - 1, y + 5, 91))
     for px, py, meta in pieces:
         # 直接从 NBT 放置时，GT 会把未指定等级的控制器按旧版 T2 兼容。
         tier = ",mTier:1b" if meta == INDUSTRIAL_MACERATOR else ""
@@ -539,10 +539,44 @@ def verify_multiblock(server: LocalServer, database: Path, web_port: int) -> str
     server.wait_for("并行配方实际耗电并向 GT 输出总线排料",
                     lambda: "GTMon Parallel Fixture: output bus received two dusts and drew" in server.tail(),
                     seconds=45)
+    server.wait_for("加工完成后待机的工业研磨机不再显示上一轮耗能", lambda: sql_rows(database,
+        "SELECT 1 FROM machines WHERE machine_id=? AND activity='IDLE' AND energy_per_tick IS NULL",
+        (snapshot["machineId"],)), seconds=15)
+    status, _, body = response(web_port, "GET", f"/api/v1/machines/{snapshot['machineId']}")
+    check(status == 200 and "energyPerTick" not in json.loads(body), "待机机器详情仍显示上一轮耗能")
     print(f"工业研磨机结构成型；SQLite 并行 2，进度 {snapshot['progress']}/{snapshot['maxProgress']}，"
           f"耗电 {-snapshot['energyPerTick']} EU/t，"
           "配方模板与网页实际待输出正确；GT 已耗电并完成排料", flush=True)
     return snapshot["machineId"]
+
+
+def verify_maintenance(server: LocalServer, database: Path, web_port: int, machine_id: str) -> None:
+    x, y, z = MULTIBLOCK_COORDINATES
+    control = f"{x} {y} {z - 4}"
+
+    def observed():
+        return sql_rows(database, "SELECT id,gt_reason,ended_at FROM fault_incidents"
+                        " WHERE machine_id=? AND kind='MAINTENANCE_FAILURE'", (machine_id,))
+
+    def reason(expected: str):
+        rows = observed()
+        return rows[0] if len(rows) == 1 and rows[0]["gt_reason"] == expected else None
+
+    server.command(f"setblock {control} minecraft:wool 1")
+    initial = server.wait_for("待机的工业研磨机记录维护缺失", lambda: reason("缺 1 项：扳手"), seconds=15)
+    status, _, body = response(web_port, "GET", f"/api/v1/machines/{machine_id}")
+    state = json.loads(body)
+    check(status == 200 and state.get("activity") == "IDLE" and state.get("faultKind") == "MAINTENANCE_FAILURE",
+          "待机工业研磨机的活动状态和维护告警未分开记录")
+    check(initial["ended_at"] is None, "未维修的维护故障已关闭")
+    server.command(f"setblock {control} minecraft:wool 2")
+    updated = server.wait_for("已开启的维护故障更新工具清单", lambda: reason("缺 2 项：扳手、螺丝刀"), seconds=15)
+    check(updated["id"] == initial["id"] and updated["ended_at"] is None, "更新工具清单时更换或关闭了故障")
+    server.command(f"setblock {control} minecraft:air")
+    server.wait_for("工具恢复后关闭同一维护故障",
+                    lambda: any(row["id"] == initial["id"] and row["ended_at"] is not None for row in observed()),
+                    seconds=15)
+    print("真实多方块待机仍报告维护缺陷，工具明细更新和修复沿用同一条故障", flush=True)
 
 
 def verify_teleport(server: LocalServer, database: Path, game_port: int, web_port: int,
@@ -806,6 +840,7 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                 verify_steam(first, database)
             if "multiblock" in scenarios:
                 multiblock_id = verify_multiblock(first, database, web_port)
+                verify_maintenance(first, database, web_port, multiblock_id)
             if "teleport" in scenarios:
                 verify_teleport(first, database, game_port, web_port,
                                 output / "machine-coverage.json" if display_pack is not None else None)

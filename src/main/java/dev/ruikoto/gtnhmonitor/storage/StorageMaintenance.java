@@ -115,10 +115,17 @@ public final class StorageMaintenance {
             }
         }
         if (removed.isEmpty()) return removed;
-        try (PreparedStatement close = connection.prepareStatement(
+        try (PreparedStatement retainFaultMachine = connection.prepareStatement(
+            "UPDATE fault_incidents SET location=(SELECT json_set(COALESCE(fault_incidents.location,"
+                + " json_object('dimension',dimension,'x',x,'y',y,'z',z,'name',name)), '$.metaId',meta_id)"
+                + " FROM machines WHERE machine_id=fault_incidents.machine_id) WHERE machine_id=?");
+            PreparedStatement close = connection.prepareStatement(
             "UPDATE fault_incidents SET ended_at=max(started_at, ?), end_change='REMOVED'"
                 + " WHERE machine_id=? AND ended_at IS NULL RETURNING id")) {
             for (UUID id : removed) {
+                // 保留故障历史的原位置和 GT 型号，删除机器资料后仍可用显示包翻译名称。
+                retainFaultMachine.setString(1, id.toString());
+                retainFaultMachine.executeUpdate();
                 close.setLong(1, now);
                 close.setString(2, id.toString());
                 try (ResultSet rows = close.executeQuery()) {

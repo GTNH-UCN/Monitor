@@ -258,6 +258,9 @@ function onKeydown(event: KeyboardEvent) {
     event.preventDefault()
     event.stopPropagation()
     closeDropdown(true)
+  } else if (event.target !== searchInputEl.value && event.target !== triggerEl.value) {
+    // 浮层里的原生按钮保留 Tab 焦点和 Enter 激活行为。
+    return
   } else if (event.key === 'ArrowDown') {
     event.preventDefault()
     moveHighlight(1)
@@ -468,6 +471,7 @@ onBeforeUnmount(() => {
             :aria-selected="selectedSet.has(opt.value)"
             :disabled="opt.disabled"
             @mouseenter="highlighted = index"
+            @focus="highlighted = index"
             @click="selectOption(opt)"
           >
             <span v-if="multiple" class="sselect-check" :class="{ checked: selectedSet.has(opt.value) }" aria-hidden="true">

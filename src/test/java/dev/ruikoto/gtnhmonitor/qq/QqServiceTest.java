@@ -26,6 +26,8 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.google.gson.JsonObject;
 
@@ -284,6 +286,7 @@ class QqServiceTest {
                     stopped.get(8, TimeUnit.SECONDS);
                     assertEquals("SENT", QqStore.deliveries(c, 1).get(0).status);
                     assertEquals("COLLECTING", QqStore.deliveries(c, 2).get(0).status);
+                    assertEquals(1, count(c, "SELECT COUNT(*) FROM qq_dispatch"));
                 } finally {
                     response.countDown();
                 }
@@ -291,8 +294,9 @@ class QqServiceTest {
         }
     }
 
-    @Test
-    void stoppingReleasesACommittedClaimThatNeverReachedTheTransport() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void stoppingReleasesACommittedClaimThatNeverReachedTheTransport(boolean claimResultLost) throws Exception {
         AtomicLong now = new AtomicLong(1770000100000L);
         AtomicBoolean failClaim = new AtomicBoolean(true);
         CountDownLatch committed = new CountDownLatch(1);
@@ -309,7 +313,7 @@ class QqServiceTest {
                     if (result instanceof QqStore.Work && failClaim.compareAndSet(true, false)) {
                         committed.countDown();
                         if (!reportTimeout.await(8, TimeUnit.SECONDS)) throw new IllegalStateException("未收到停服信号");
-                        throw new SQLTimeoutException("领取结果未及时返回");
+                        if (claimResultLost) throw new SQLTimeoutException("领取结果未及时返回");
                     }
                     return result;
                 }
@@ -332,6 +336,7 @@ class QqServiceTest {
                     stopped.get(8, TimeUnit.SECONDS);
                     assertTrue(transport.sent.isEmpty());
                     assertEquals("PENDING", QqStore.deliveries(c, 1).get(0).status);
+                    assertEquals(0, count(c, "SELECT COUNT(*) FROM qq_dispatch"));
                 } finally {
                     reportTimeout.countDown();
                 }

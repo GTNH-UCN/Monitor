@@ -129,6 +129,7 @@ const alertResetToken = ref(0)
 const refreshing = ref(false)
 const mastheadEl = ref<HTMLElement>()
 const audit = ref<InstanceType<typeof AuditPage>>()
+const settings = ref<InstanceType<typeof SettingsPage>>()
 const machineSearchInput = ref<HTMLInputElement>()
 const faultSearchInput = ref<HTMLInputElement>()
 let sessionChecked = false
@@ -154,6 +155,7 @@ const faultAppending = ref([false, false])
 const statistics = ref<Statistics | null>(null)
 const selectedId = ref('')
 const selectedFaultId = ref('')
+let selectedFaultTab: 'faults' | 'history' | null = null
 const faultDetail = ref<Fault | null>(null)
 const faultDetailError = ref('')
 const faultDetailLoading = ref(false)
@@ -162,6 +164,7 @@ const history = ref<History | null>(null)
 const historyLoading = ref(false)
 const machineFaults = ref<Fault[]>([])
 const machineFaultsCursor = ref('')
+const machineFaultsError = ref('')
 const mobileDetail = ref(false)
 const search = ref('')
 const status = ref('')
@@ -187,12 +190,18 @@ function setFaultGroup(value: string | string[]) {
   faultGroup.value = value
   resetFaultList(false)
   resetFaultList(true)
+  clearFaultSelection()
+  return true
+}
+
+function clearFaultSelection() {
+  faultEpoch++
+  selectedFaultTab = null
   selectedFaultId.value = ''
   faultDetail.value = null
   faultDetailError.value = ''
   faultDetailLoading.value = false
   mobileDetail.value = false
-  return true
 }
 
 function changeFaultGroup(value: string | string[]) {
@@ -544,6 +553,8 @@ function applyRange(next: number | TimeRange | null) {
   resetFaultList(true)
   detailEpoch++
   lastDetailHistoryAt = 0
+  clearMachineHistory()
+  historyLoading.value = tab.value === 'machines' && Boolean(selectedId.value)
   statistics.value = null
   void refresh(true)
 }
@@ -810,6 +821,7 @@ async function refresh(forceMeta = true) {
   }
   if (page === 'machines' && selectedId.value) await loadDetail(time, true, forceMeta)
   if ((page === 'faults' || page === 'history') && selectedFaultId.value) await loadFault(selectedFaultId.value)
+  if (page === 'settings' && fetchMeta && !forceMeta) void settings.value?.reload()
   if (epoch === refreshEpoch && !accessExpired.value) {
     pollTimer = setTimeout(() => void refresh(false), document.visibilityState === 'hidden' ? HIDDEN_POLL_MS : FOREGROUND_POLL_MS)
   }
@@ -822,6 +834,7 @@ async function manualRefresh() {
   try {
     await refresh(true)
     audit.value?.reload()
+    await settings.value?.reload()
   } finally {
     refreshing.value = false
   }
@@ -829,6 +842,14 @@ async function manualRefresh() {
 
 function rangeQuery([from, to]: TimeRange) {
   return '?from=' + from + '&to=' + to + '&limit=100'
+}
+
+function clearMachineHistory() {
+  history.value = null
+  machineFaults.value = []
+  machineFaultsCursor.value = ''
+  detailError.value = ''
+  machineFaultsError.value = ''
 }
 
 async function loadDetail(time = buildRange(), silent = false, forceHistory = !silent) {
@@ -852,10 +873,7 @@ async function loadDetail(time = buildRange(), silent = false, forceHistory = !s
   else if (detailResult.reason instanceof ApiError && detailResult.reason.status === 404) {
     selectedId.value = ''
     detail.value = null
-    history.value = null
-    machineFaults.value = []
-    machineFaultsCursor.value = ''
-    detailError.value = ''
+    clearMachineHistory()
     mobileDetail.value = false
     actionError.value = '该机器已被移除并永久清理。'
     return
@@ -866,6 +884,7 @@ async function loadDetail(time = buildRange(), silent = false, forceHistory = !s
       lastDetailHistoryId = id
     }
     detailError.value = historyResult.status === 'rejected' ? message(historyResult.reason) : ''
+    machineFaultsError.value = faultsResult.status === 'rejected' ? message(faultsResult.reason) : ''
     if (historyResult.status === 'fulfilled' && historyResult.value) history.value = historyResult.value
     if (faultsResult.status === 'fulfilled' && faultsResult.value) {
       const val = faultsResult.value
@@ -878,10 +897,7 @@ async function loadDetail(time = buildRange(), silent = false, forceHistory = !s
 function choose(id: string) {
   if (selectedId.value !== id) {
     detail.value = null
-    history.value = null
-    machineFaults.value = []
-    machineFaultsCursor.value = ''
-    detailError.value = ''
+    clearMachineHistory()
   }
   lastDetailHistoryAt = 0
   selectedId.value = id
@@ -899,6 +915,7 @@ function openFaultFromMachine(fault: Fault) {
     listRef.value = [fault, ...listRef.value]
   }
   selectedFaultId.value = id
+  selectedFaultTab = targetTab
   faultDetail.value = fault
   faultDetailError.value = ''
   lastMonitorTab = targetTab
@@ -939,10 +956,7 @@ async function openMachine(machineId: string) {
   if (target) revealMachine(target)
   if (selectedId.value !== machineId) {
     detail.value = null
-    history.value = null
-    machineFaults.value = []
-    machineFaultsCursor.value = ''
-    detailError.value = ''
+    clearMachineHistory()
   }
   selectedId.value = machineId
   lastMonitorTab = 'machines'
@@ -1023,6 +1037,7 @@ async function loadFault(id: string) {
 
 function chooseFault(id: string) {
   selectedFaultId.value = id
+  selectedFaultTab = tab.value === 'history' ? 'history' : 'faults'
   mobileDetail.value = true
   faultDetail.value = null
   faultDetailError.value = ''
@@ -1038,6 +1053,7 @@ function go(next: Tab) {
     historyLoading.value = false
   }
   if (next !== 'faults' && next !== 'history') ++faultEpoch
+  else if (selectedFaultTab && selectedFaultTab !== next) clearFaultSelection()
   void refresh()
 }
 
@@ -1613,6 +1629,7 @@ onBeforeUnmount(() => {
               :history-loading="historyLoading"
               :machine-faults="machineFaults"
               :machine-faults-cursor="machineFaultsCursor"
+              :machine-faults-error="machineFaultsError"
               :user="user"
               :groups="groups"
               :icon-pack="iconPack"
@@ -1831,6 +1848,7 @@ onBeforeUnmount(() => {
       />
       <SettingsPage
         v-else
+        ref="settings"
         :key="(user?.csrfToken ?? 'guest') + ':' + (user?.role ?? '')"
         :user="user"
         :theme="theme"

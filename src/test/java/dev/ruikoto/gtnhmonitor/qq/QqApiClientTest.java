@@ -12,6 +12,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -67,6 +68,35 @@ class QqApiClientTest {
             fixture.client.send(new Target(Target.Kind.GROUP, "group"), "测试", null, START).state);
         assertEquals(SendResult.State.RETRY,
             fixture.client.send(new Target(Target.Kind.GROUP, "group"), "测试", null, START).state);
+    }
+
+    @Test
+    void responseStatusStillControlsRetryWhenReadingItsBodyFails() {
+        Fixture fixture = new Fixture();
+        fixture.add(200, "{\"access_token\":\"test_token\",\"expires_in\":7200}");
+        MockHttp throttled = fixture.add(429, "{}");
+        throttled.retryAfter = "12";
+        throttled.bodyUnavailable = true;
+        fixture.add(401, "{}").bodyUnavailable = true;
+        fixture.add(200, "{\"access_token\":\"fresh_token\",\"expires_in\":7200}");
+        fixture.add(200, "{\"id\":\"official_message_id\"}");
+        fixture.add(200, "{\"id\":\"unreadable_message_id\"}").bodyUnavailable = true;
+        fixture.add(200, "{}").statusUnavailable = true;
+        Target group = new Target(Target.Kind.GROUP, "group");
+
+        SendResult limited = fixture.client.send(group, "测试", null, START);
+        assertEquals(SendResult.State.RETRY, limited.state);
+        assertEquals(12_000, limited.retryAfterMillis);
+        assertEquals(SendResult.State.SENT, fixture.client.send(group, "测试", null, START).state);
+        assertEquals("QQBot fresh_token", fixture.requests.get(4).getRequestProperty("Authorization"));
+        SendResult missingId = fixture.client.send(group, "测试", null, START);
+        assertEquals(SendResult.State.DELIVERY_UNKNOWN, missingId.state);
+        assertEquals("missing_message_id", missingId.platformCode);
+        SendResult noStatus = fixture.client.send(group, "测试", null, START);
+        assertEquals(SendResult.State.DELIVERY_UNKNOWN, noStatus.state);
+        assertEquals("transport_unknown", noStatus.platformCode);
+        fixture.add(-1, "");
+        assertEquals("transport_unknown", fixture.client.send(group, "测试", null, START).platformCode);
     }
 
     @Test
@@ -139,6 +169,8 @@ class QqApiClientTest {
         final byte[] response;
         final int status;
         String retryAfter;
+        boolean bodyUnavailable;
+        boolean statusUnavailable;
 
         MockHttp(int status, String response) {
             super(null);
@@ -161,6 +193,12 @@ class QqApiClientTest {
 
         @Override
         public InputStream getInputStream() {
+            if (bodyUnavailable) return new InputStream() {
+                @Override
+                public int read() throws IOException {
+                    throw new SocketTimeoutException("测试响应正文读取超时");
+                }
+            };
             return new ByteArrayInputStream(response);
         }
 
@@ -170,7 +208,8 @@ class QqApiClientTest {
         }
 
         @Override
-        public int getResponseCode() {
+        public int getResponseCode() throws IOException {
+            if (statusUnavailable) throw new SocketTimeoutException("测试 HTTP 状态读取超时");
             return status;
         }
 

@@ -258,12 +258,13 @@ final class QqApiClient implements QqTransport {
                 }
             }
             int status = connection.getResponseCode();
-            InputStream raw = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+            if (status == -1) throw new IOException("QQ 接口未返回有效的 HTTP 状态");
             JsonObject response = new JsonObject();
-            if (raw != null) {
-                try (InputStream stream = raw) {
-                    response = readResponse(stream);
-                }
+            try (InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream()) {
+                if (stream != null) response = readResponse(stream);
+            } catch (IOException ex) {
+                // 已收到 HTTP 状态和响应头，正文不完整仍能区分限流、鉴权失败和送达未知。
+                LOG.warn("QQ 接口返回 HTTP {}，但无法读取响应正文（{}）", status, ex.getClass().getSimpleName());
             }
             return new Response(
                 status,

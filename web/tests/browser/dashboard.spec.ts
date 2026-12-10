@@ -454,6 +454,39 @@ test('故障详情成功时使用最新恢复状态，即使列表刷新失败',
   await expect(detail.getByText('未恢复', { exact: true })).toBeHidden()
 })
 
+test('当前故障与历史不混用选中详情，机器记录仍能跳转到对应故障', async ({ page }) => {
+  await mockMonitor(page, false)
+  const previous = { ...fault, id: 3, kind: 'MAINTENANCE_FAILURE', gtReason: 'past-fault-detail',
+    startedAt: Date.now() - 60_000, endedAt: Date.now() - 30_000, endChange: 'RECOVERED' }
+  await page.route('**/api/v1/faults?*', route => route.fulfill({ json: {
+    items: new URL(route.request().url()).searchParams.get('state') === 'current' ? [fault] : [previous],
+  } }))
+  await page.route('**/api/v1/faults/2', route => route.fulfill({ json: fault }))
+  await page.route('**/api/v1/faults/3', route => route.fulfill({ json: previous }))
+  await page.goto('/')
+  const nav = page.getByRole('navigation')
+  const list = page.getByRole('region', { name: '故障列表' })
+  const detail = page.getByRole('region', { name: '故障详情' })
+  const currentTab = nav.getByRole('button', { name: /当前故障/ })
+  const historyTab = nav.getByRole('button', { name: '历史与统计' })
+  await currentTab.click()
+  await list.getByRole('button', { name: /蒸汽不足/ }).click()
+  await expect(detail.getByText('power_loss')).toBeVisible()
+  await historyTab.click()
+  await expect(detail.getByText('power_loss')).toBeHidden()
+  await list.getByRole('button', { name: /维护故障/ }).click()
+  await expect(detail.getByText(previous.gtReason)).toBeVisible()
+  await currentTab.click()
+  await expect(detail.getByText(previous.gtReason)).toBeHidden()
+
+  await nav.getByRole('button', { name: '机器', exact: true }).click()
+  await page.locator('.machine-card').click()
+  await page.getByRole('region', { name: '机器详情' }).getByRole('button', { name: '详情', exact: true }).click()
+  await expect(historyTab).toHaveAttribute('aria-current', 'page')
+  await expect(list.getByRole('button', { name: /维护故障/ })).toHaveAttribute('aria-pressed', 'true')
+  await expect(detail.getByText(previous.gtReason)).toBeVisible()
+})
+
 test('私聊告警只允许绑定玩家修改，并以服务端确认的设置为准', async ({ page }) => {
   await mockMonitor(page)
   let binding = { bound: false, enabled: false }
@@ -703,6 +736,28 @@ test('保存全服告警设置时保留其他参数和请求期间输入的新�
   expect(qq.enabled).toBe(true)
 })
 
+test('设置页常规会话轮询不重复加载设置，手动刷新读取一次最新设置', async ({ page }) => {
+  await mockMonitor(page, true, 'admin')
+  let configReads = 0
+  let currentPort = 18080
+  await page.route('**/api/v1/admin/config', route => {
+    configReads++
+    return route.fulfill({ json: { web: { enabled: true, port: currentPort } } })
+  })
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: '设置' }).click()
+  const port = page.getByLabel('网页端口')
+  await expect(port).toHaveValue('18080')
+  currentPort = 18081
+  await page.waitForResponse('**/api/v1/auth/me')
+  await page.waitForResponse('**/api/v1/auth/me')
+  expect(configReads).toBe(1)
+  await expect(port).toHaveValue('18080')
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(port).toHaveValue('18081')
+  expect(configReads).toBe(2)
+})
+
 test('大尺寸机器图标自动裁去透明边距，并支持按型号聚合折叠同类机器', async ({ page }) => {
   await mockMonitor(page, false)
   // 构造 64×64 带大片透明边距的 PNG（仅中心 24×24 为实色），模拟旧资源包图标
@@ -893,7 +948,7 @@ test('KPI 区块未加载与自定义故障筛选准确，报警规则编辑切�
   await expect(listRegion.getByRole('button', { name: /远端采矿机.*区块未加载/ })).toBeHidden()
 })
 
-test('报警规则支持拼音搜索多选多个型号（如 LV/MV/HV 电动泵）并回显编辑', async ({ page }) => {
+test('报警规则支持拼音筛选、键盘全选和清空，以及多型号编辑回显', async ({ page }) => {
   await mockMonitor(page, true, 'viewer')
   const pumps = [
     { ...machine, machineId: '11111111-1111-4111-8111-000000000101', metaId: 1140, name: 'LV 电动泵' },
@@ -919,10 +974,21 @@ test('报警规则支持拼音搜索多选多个型号（如 LV/MV/HV 电动泵�
   await page.getByRole('navigation').getByRole('button', { name: '报警规则' }).click()
   await page.getByRole('button', { name: /同型号机器/ }).click()
   await page.getByRole('combobox', { name: '目标机器型号' }).click()
-  await page.getByRole('searchbox', { name: '搜索目标机器型号' }).fill('ddb')
+  const search = page.getByRole('searchbox', { name: '搜索目标机器型号' })
+  await search.fill('ddb')
   await expect(page.getByRole('option', { name: /LV 电动泵/ })).toBeVisible()
   await expect(page.getByRole('option', { name: /进阶离心机/ })).toBeHidden()
-  await page.getByRole('button', { name: /全选结果 \(3\)/ }).click()
+  const selectAll = page.getByRole('button', { name: /全选结果 \(3\)/ })
+  const selectedOptions = page.getByRole('listbox', { name: '目标机器型号' }).getByRole('option', { selected: true })
+  await page.keyboard.press('Tab')
+  await expect(selectAll).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(selectedOptions).toHaveCount(3)
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: '清空', exact: true })).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(selectedOptions).toHaveCount(0)
+  await selectAll.press('Enter')
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: '添加报警规则' }).click()
   await expect(page.getByText('共匹配 3 台')).toBeVisible()
@@ -1068,6 +1134,29 @@ test('机器详情页支持勾选查看故障记录并打开完整历史模态�
   await expect(modal.getByText('drainEnergyForProcess')).toHaveCount(0)
   await modal.getByRole('button', { name: '关闭', exact: true }).click()
   await expect(modal).toBeHidden()
+})
+
+test('机器历史切换范围后单独提示故障读取失败，仍显示新状态记录', async ({ page }) => {
+  await mockMonitor(page, false)
+  const now = Date.now()
+  const isDay = (route: Route) => {
+    const params = new URL(route.request().url()).searchParams
+    return Number(params.get('to')) - Number(params.get('from')) > 3_600_000
+  }
+  await page.route('**/api/v1/machines/' + machine.machineId + '/history?*', route => route.fulfill({ json: {
+    events: [{ id: 1, observedAt: now - 3000, availability: 'LOADED', activity: 'IDLE', enabled: !isDay(route) }],
+  } }))
+  await page.route('**/api/v1/faults?*', route => isDay(route)
+    ? route.fulfill({ status: 503, json: { message: '故障接口暂不可用' } })
+    : route.fulfill({ json: { items: [{ ...fault, startedAt: now - 5000, gtReason: 'old-range-fault' }] } }))
+  await page.goto('/')
+  await page.locator('.machine-card').click()
+  const detail = page.getByRole('region', { name: '机器详情' })
+  await expect(detail.getByText('old-range-fault')).toBeVisible()
+  await detail.getByRole('button', { name: '近 24 小时', exact: true }).click()
+  await expect(detail.getByRole('alert')).toHaveText('读取故障记录失败：故障接口暂不可用')
+  await expect(detail.getByText('禁止工作', { exact: true })).toBeVisible()
+  await expect(detail.getByText('old-range-fault')).toBeHidden()
 })
 
 test('完整记录重试只加载失败的分页，切换到失败的时间范围时清除旧记录', async ({ page }) => {

@@ -12,7 +12,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Properties;
@@ -489,7 +491,8 @@ class QqStoreTest {
 
     @Test
     void aCommittedClaimWithoutAnySendCanBeSafelyReclaimed() throws Exception {
-        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        QqConfig config = new QqConfig(true, "1234", "fake_secret", "测试服", QqConfig.Route.GROUP_ONLY,
+            600, 10, true, 1, 1, EnumSet.of(ELECTRIC_POWER_LOSS), 1);
         try (Connection c = database()) {
             registerGroup(c, config.appId);
             record(c, config, 1, MACHINE, START, STARTED);
@@ -500,6 +503,40 @@ class QqStoreTest {
             assertNotNull(next);
             assertEquals(unreturned.id, next.id);
             assertEquals(unreturned.attempts, next.attempts);
+            QqStore.releaseUnsentClaim(c, config.appId, next.expires);
+            assertEquals("EXPIRED", QqStore.deliveries(c, 1).get(0).status);
+            assertEquals(next.expires, QqStore.limitUntil(c, config, next.target, next.expires));
+        }
+    }
+
+    @Test
+    void releasingAnUnsentRetryKeepsEarlierDispatchesAndMigratedHistory() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        try (Connection c = database(); Statement sql = c.createStatement()) {
+            sql.execute("ALTER TABLE qq_dispatch DROP COLUMN reservation");
+            sql.executeUpdate("INSERT INTO qq_dispatch VALUES('1234','GROUP','group_abcdef'," + START + ")");
+            QqStore.initialize(c);
+            registerGroup(c, config.appId);
+            record(c, config, 1, MACHINE, START, STARTED);
+            QqStore.Work first = claim(c, config, Collections.emptySet(), START + 10000);
+            assertNotNull(first);
+            QqStore.finish(c, config.appId, first, state(SendResult.State.RETRY), START + 10001);
+            QqStore.Work retry = claim(c, config, Collections.emptySet(), START + 12001);
+            assertNotNull(retry);
+            QqStore.releaseUnsentClaim(c, config.appId, START + 12002);
+            QqStore.Work interrupted = claim(c, config, Collections.emptySet(), START + 12002);
+            assertNotNull(interrupted);
+            QqStore.recoverInterrupted(c, config.appId);
+            assertEquals("DELIVERY_UNKNOWN", QqStore.deliveries(c, 1).get(0).status);
+            try (ResultSet rows = sql.executeQuery("SELECT attempted_at FROM qq_dispatch ORDER BY attempted_at")) {
+                assertTrue(rows.next());
+                assertEquals(START, rows.getLong(1));
+                assertTrue(rows.next());
+                assertEquals(START + 10000, rows.getLong(1));
+                assertTrue(rows.next());
+                assertEquals(START + 12002, rows.getLong(1));
+                assertFalse(rows.next());
+            }
         }
     }
 

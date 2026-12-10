@@ -157,12 +157,13 @@ public final class QqStore {
                 + " kind TEXT NOT NULL, target_kind TEXT NOT NULL, openid TEXT NOT NULL, committed_at INTEGER,"
                 + " reservation INTEGER, PRIMARY KEY(app,machine,kind,target_kind,openid))");
             sql.execute("CREATE TABLE IF NOT EXISTS qq_dispatch (app TEXT NOT NULL, target_kind TEXT NOT NULL,"
-                + " openid TEXT NOT NULL, attempted_at INTEGER NOT NULL)");
+                + " openid TEXT NOT NULL, attempted_at INTEGER NOT NULL, reservation INTEGER)");
             sql.execute("CREATE INDEX IF NOT EXISTS qq_dispatch_times ON qq_dispatch(app,attempted_at)");
         }
         ensureColumn(connection, "qq_challenges", "alternate_alias", "TEXT");
         ensureColumn(connection, "qq_faults", "removed", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn(connection, "qq_faults", "detail", "TEXT");
+        ensureColumn(connection, "qq_dispatch", "reservation", "INTEGER");
     }
 
     private static void ensureColumn(Connection connection, String table, String column, String definition)
@@ -434,16 +435,22 @@ public final class QqStore {
         execute(connection, "UPDATE qq_cooldowns SET committed_at=coalesce((SELECT attempted_at FROM qq_delivery"
             + " WHERE id=reservation),committed_at),reservation=NULL WHERE app=? AND reservation IN"
             + " (SELECT id FROM qq_delivery WHERE app=? AND state='SENDING')", app, app);
+        execute(connection, "UPDATE qq_dispatch SET reservation=NULL WHERE app=? AND reservation IN"
+            + " (SELECT id FROM qq_delivery WHERE app=? AND state='SENDING')", app, app);
         execute(connection, "UPDATE qq_delivery SET state='DELIVERY_UNKNOWN',platform_code='interrupted'"
             + " WHERE app=? AND state='SENDING'", app);
     }
 
-    /** 领取提交后调用方没有取得任务时，平台请求尚未开始，可以释放占位后重新领取。 */
+    /** 确认尚未发出平台请求时释放冷却和限流占位，仍有效的任务可重新领取。 */
     static void releaseUnsentClaim(Connection connection, String app, long now) throws SQLException {
         execute(connection, "UPDATE qq_cooldowns SET reservation=NULL WHERE app=? AND reservation IN"
             + " (SELECT id FROM qq_delivery WHERE app=? AND state='SENDING')", app, app);
-        execute(connection, "UPDATE qq_delivery SET state='PENDING',attempts=max(0,attempts-1),attempted_at=NULL,"
-            + " next_at=?,platform_code='claim_interrupted' WHERE app=? AND state='SENDING'", now, app);
+        execute(connection, "DELETE FROM qq_dispatch WHERE app=? AND reservation IN"
+            + " (SELECT id FROM qq_delivery WHERE app=? AND state='SENDING')", app, app);
+        execute(connection, "UPDATE qq_delivery SET state=CASE WHEN expires<=? THEN 'EXPIRED' ELSE 'PENDING' END,"
+            + " attempts=max(0,attempts-1),attempted_at=NULL,next_at=?,"
+            + " platform_code=CASE WHEN expires<=? THEN 'queue_expired' ELSE 'claim_interrupted' END"
+            + " WHERE app=? AND state='SENDING'", now, now, now, app);
     }
 
     /** 在单写线程的维护事务内清理 QQ 历史，包括停用期间。 */
@@ -663,13 +670,14 @@ public final class QqStore {
         }
         execute(connection, "UPDATE qq_delivery SET state='SENDING',attempts=attempts+1,attempted_at=? WHERE id=?",
             now, work.id);
-        logDispatch(connection, config.appId, work.target, now);
+        logDispatch(connection, config.appId, work.target, now, work.id);
         work.content = content(config.serverName, toSend, recovery);
         return work;
     }
 
     static void finish(Connection connection, String app, Work work, SendResult result, long now) throws SQLException {
         int failures = work.attempts + 1;
+        execute(connection, "UPDATE qq_dispatch SET reservation=NULL WHERE app=? AND reservation=?", app, work.id);
         if (result.state == SendResult.State.TARGET_UNAVAILABLE) setAvailability(connection, app, work.target, false);
         if (result.state == SendResult.State.SENT || result.state == SendResult.State.DELIVERY_UNKNOWN) {
             execute(connection, "UPDATE qq_cooldowns SET committed_at=?,reservation=NULL WHERE app=? AND reservation=?",
@@ -764,8 +772,13 @@ public final class QqStore {
     }
 
     static void logDispatch(Connection connection, String app, Target target, long now) throws SQLException {
-        execute(connection, "INSERT INTO qq_dispatch(app,target_kind,openid,attempted_at) VALUES(?,?,?,?)", app,
-            target.kind, target.openId, now);
+        logDispatch(connection, app, target, now, null);
+    }
+
+    private static void logDispatch(Connection connection, String app, Target target, long now, Long reservation)
+        throws SQLException {
+        execute(connection, "INSERT INTO qq_dispatch(app,target_kind,openid,attempted_at,reservation) VALUES(?,?,?,?,?)",
+            app, target.kind, target.openId, now, reservation);
     }
 
     static Target testTarget(Connection connection, String app, String idOrAlias) throws SQLException {

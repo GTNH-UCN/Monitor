@@ -413,10 +413,11 @@ public final class MachineTracker implements AutoCloseable {
         boolean recoverMaintenance = observeRecovery && maintenanceAlreadyActive && multi != null && multi.mMachine
             && (!multi.shouldCheckMaintenance() || multi.getRepairStatus() >= multi.getIdealStatus())
             && tracked.lastFaultTick != tick;
-        boolean willHaveMaintenance = maintenanceDefect
-            ? (maintenanceAlreadyActive || triggerMaintenance)
-            : (maintenanceAlreadyActive && !recoverMaintenance);
-        boolean hasShutdownFault = !running && willHaveMaintenance;
+        // 部分工具缺失仍允许加工，正常待机时只保留维护告警。GT 的实际维护停机单独计入故障状态。
+        boolean hasShutdownFault = !running && !recoverMaintenance && (
+            (maintenanceDefect && multi.getRepairStatus() == 0)
+                || (maintenanceAlreadyActive && tile.wasShutdown()
+                    && classify(tile, machine, tile.getLastShutDownReason()) == Kind.MAINTENANCE_FAILURE));
         if (!hasShutdownFault) {
             for (Kind activeKind : tracked.active) {
                 if (activeKind != Kind.MAINTENANCE_FAILURE) {
@@ -439,13 +440,16 @@ public final class MachineTracker implements AutoCloseable {
             tracked.steamPerTick = null;
         }
         Long energy = null;
-        if (steam) {
-            // GT 单方块青铜/钢制机器以内部蒸汽单位扣减，每单位对应 2 mB。
-            energy = machine instanceof MTEBasicMachineBronze && running
-                ? Long.valueOf(2L * ((MTEBasicMachineBronze) machine).mEUt) : tracked.steamPerTick;
-        } else if (basic) energy = (long) ((MTEBasicMachine) machine).mEUt;
-        else if (multi instanceof MTEExtendedPowerMultiBlockBase) energy = ((MTEExtendedPowerMultiBlockBase<?>) multi).lEUt;
-        else if (multi != null) energy = (long) multi.mEUt;
+        if (running) {
+            // GT 加工结束后可能保留上一轮的 mEUt/lEUt。仅在加工运行时采集耗能。
+            if (steam) {
+                // GT 单方块青铜/钢制机器以内部蒸汽单位扣减，每单位对应 2 mB。
+                energy = machine instanceof MTEBasicMachineBronze
+                    ? Long.valueOf(2L * ((MTEBasicMachineBronze) machine).mEUt) : tracked.steamPerTick;
+            } else if (basic) energy = (long) ((MTEBasicMachine) machine).mEUt;
+            else if (multi instanceof MTEExtendedPowerMultiBlockBase) energy = ((MTEExtendedPowerMultiBlockBase<?>) multi).lEUt;
+            else if (multi != null) energy = (long) multi.mEUt;
+        }
         // 通用 ProcessingLogic 的运行期并行数来自成功配方。lastParallel 可能只保存旧 NBT 值。
         int parallel = basic ? 1 : 0;
         if (multi != null) parallel = tracked.parallel > 0 ? tracked.parallel : multi.lastParallel;
