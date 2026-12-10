@@ -8,27 +8,37 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
-import java.util.Properties;
 import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.sqlite.JDBC;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 
 import dev.ruikoto.gtnhmonitor.assets.DisplayAssets;
+import dev.ruikoto.gtnhmonitor.config.MonitorConfig;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Activity;
@@ -76,6 +86,59 @@ class MonitorRuntimeTest {
     }
 
     @Test
+    void dashboardAndLiveFaultsUseTheActiveWorldWithoutDiscardingHistory() throws Exception {
+        Path server = Files.createDirectory(base.resolve("fault-world"));
+        Path config = server.resolve("gtnhmonitor.json");
+        int port = availableLoopbackPort();
+        Files.write(config, ("{\"web\":{\"port\":" + port + "}}").getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long observed = System.currentTimeMillis() - 1_000;
+        MachineSnapshot current = machine(world, 1, observed);
+        MachineSnapshot foreign = machine(UUID.randomUUID(), 2, observed);
+        UUID legacy = UUID.randomUUID();
+        FaultObservation.Kind power = FaultObservation.Kind.ELECTRIC_POWER_LOSS;
+        FaultObservation.Kind structure = FaultObservation.Kind.STRUCTURE_INCOMPLETE;
+        long foreignOpenId;
+        try (MonitorDatabase db = MonitorDatabase.open(MonitorConfig.load(config, server).databasePath, observed)) {
+            db.recordSnapshot(current);
+            db.recordSnapshot(foreign);
+            db.record(new FaultObservation(current.machineId, 1, 1, observed, FaultObservation.Change.STARTED,
+                power, "power_loss"));
+            db.record(new FaultObservation(foreign.machineId, 1, 1, observed, FaultObservation.Change.STARTED,
+                power, "power_loss"));
+            foreignOpenId = db.recentFaults(foreign.machineId, 1).get(0).id;
+            db.record(new FaultObservation(foreign.machineId, 2, 2, observed, FaultObservation.Change.STARTED,
+                structure, "structure_incomplete"));
+            db.record(new FaultObservation(foreign.machineId, 3, 3, observed + 1, FaultObservation.Change.RECOVERED,
+                structure, null));
+            db.recordCustomAlert(new FaultObservation(foreign.machineId, 1, 1, observed,
+                FaultObservation.Change.STARTED, FaultObservation.Kind.STOPPED_RUNNING, "规则：停机"), (tx, id, event) -> {});
+            db.record(new FaultObservation(legacy, 1, 1, observed, FaultObservation.Change.STARTED,
+                power, "power_loss"));
+        }
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            assertEquals(EnumSet.of(power), runtime.openKinds(current.machineId));
+            assertEquals(EnumSet.of(power), runtime.openKinds(legacy));
+            assertTrue(runtime.openKinds(foreign.machineId).isEmpty());
+
+            JsonArray active = getJson(port, "/api/v1/faults?state=current").getAsJsonArray("items");
+            Set<UUID> activeMachines = new HashSet<>();
+            active.forEach(row -> activeMachines.add(UUID.fromString(row.getAsJsonObject().get("machineId").getAsString())));
+            assertTrue(activeMachines.contains(current.machineId));
+            assertTrue(activeMachines.contains(legacy));
+            assertEquals(2, active.size());
+            JsonArray history = getJson(port, "/api/v1/faults?state=history").getAsJsonArray("items");
+            assertEquals(1, history.size());
+            assertEquals(foreign.machineId.toString(), history.get(0).getAsJsonObject().get("machineId").getAsString());
+            assertEquals(5, getJson(port, "/api/v1/faults?state=all").getAsJsonArray("items").size());
+            JsonObject foreignDetail = getJson(port, "/api/v1/faults/" + foreignOpenId);
+            assertFalse(foreignDetail.has("endedAt"));
+        }
+    }
+
+    @Test
     void rejectedSettingsDoNotSaveOrReplaceTheRunningConfiguration() throws Exception {
         Path server = Files.createDirectory(base.resolve("server"));
         Path config = server.resolve("gtnhmonitor.json");
@@ -99,10 +162,7 @@ class MonitorRuntimeTest {
     void webRestartRebindsWithoutReloadingAssetsOrConfiguration() throws Exception {
         Path server = Files.createDirectory(base.resolve("web-restart"));
         Path config = server.resolve("gtnhmonitor.json");
-        int port;
-        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-            port = socket.getLocalPort();
-        }
+        int port = availableLoopbackPort();
         Files.write(config, ("{\"web\":{\"port\":" + port + "},\"assets\":{\"path\":\"assets\"}}")
             .getBytes(StandardCharsets.UTF_8));
         Path assets = Files.createDirectory(server.resolve("assets"));
@@ -130,6 +190,34 @@ class MonitorRuntimeTest {
             assertEquals(200, healthStatus(port));
             assertSame(loaded, runtime.assets());
             assertEquals(revision, runtime.configRevision());
+        }
+    }
+
+    @Test
+    void failedManualBackupKeepsAutomaticDueTimeAndAutomaticFailureRetries() throws Exception {
+        Path server = Files.createDirectory(base.resolve("backup-retry"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            MonitorRuntime.await(runtime.reload());
+            Path backups = runtime.config().databasePath.resolveSibling("backups");
+            Files.createFile(backups);
+            assertThrows(java.io.IOException.class, () -> MonitorRuntime.await(runtime.backup(null, () -> true)));
+            long due = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(2);
+            runStorageTick(runtime, due);
+            assertNotNull(runtime.storageError());
+
+            Files.delete(backups);
+            runStorageTick(runtime, due + 1);
+            assertFalse(Files.exists(backups));
+            runStorageTick(runtime, due + TimeUnit.MINUTES.toMillis(10));
+            assertNull(runtime.storageError());
+            try (DirectoryStream<Path> backupFiles = Files.newDirectoryStream(backups, "*.db")) {
+                Iterator<Path> files = backupFiles.iterator();
+                assertTrue(files.hasNext());
+                assertTrue(Files.size(files.next()) > 0);
+                assertFalse(files.hasNext());
+            }
         }
     }
 
@@ -275,14 +363,44 @@ class MonitorRuntimeTest {
     }
 
     private static int healthStatus(int port) throws Exception {
-        HttpURLConnection request = (HttpURLConnection) new URI("http://127.0.0.1:" + port + "/healthz")
-            .toURL().openConnection();
-        request.setConnectTimeout(2_000);
-        request.setReadTimeout(2_000);
+        HttpURLConnection request = request(port, "/healthz");
         try {
             return request.getResponseCode();
         } finally {
             request.disconnect();
         }
+    }
+
+    private static JsonObject getJson(int port, String path) throws Exception {
+        HttpURLConnection request = request(port, path);
+        try {
+            assertEquals(200, request.getResponseCode());
+            try (InputStreamReader reader = new InputStreamReader(request.getInputStream(), StandardCharsets.UTF_8)) {
+                return JsonParser.parseReader(reader).getAsJsonObject();
+            }
+        } finally {
+            request.disconnect();
+        }
+    }
+
+    private static HttpURLConnection request(int port, String path) throws Exception {
+        HttpURLConnection request = (HttpURLConnection) new URI("http://127.0.0.1:" + port + path)
+            .toURL().openConnection();
+        request.setConnectTimeout(2_000);
+        request.setReadTimeout(2_000);
+        return request;
+    }
+
+    private static int availableLoopbackPort() throws Exception {
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            return socket.getLocalPort();
+        }
+    }
+
+    private static void runStorageTick(MonitorRuntime runtime, long now) throws Exception {
+        MonitorRuntime.await(runtime.submit(() -> {
+            runtime.tickStorage(now);
+            return null;
+        }));
     }
 }

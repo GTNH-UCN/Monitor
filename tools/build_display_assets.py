@@ -2,6 +2,7 @@
 """从现有 Oracle 导出生成可独立部署的监控显示包。需要 Python 3.10+ 和 Pillow 12.2.0。"""
 
 import argparse
+from contextlib import closing
 import hashlib
 import io
 from itertools import chain, islice
@@ -313,7 +314,8 @@ def build(oracle, source, output, limit, modernity=None, translations=()):
             name = names.get(identity)
             if name or any(variants):
                 rows.append((*identity, name, *variants))
-        with sqlite3.connect(pack / "resources.sqlite") as index:
+        # 事务上下文只提交事务。发布目录前关闭索引，避免 Windows 上文件仍被占用。
+        with closing(sqlite3.connect(pack / "resources.sqlite")) as index, index:
             index.executescript("""PRAGMA user_version=2;
                 CREATE TABLE resources(kind TEXT NOT NULL, registry TEXT NOT NULL, metadata INTEGER NOT NULL,
                 nbt TEXT NOT NULL, name TEXT, icon TEXT, modernity_icon TEXT,

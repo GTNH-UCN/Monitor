@@ -5,6 +5,7 @@ import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -501,19 +502,41 @@ public final class QqService implements AutoCloseable {
     }
 
     private boolean sendReply(long now) throws Exception {
-        while (!replies.isEmpty() && replies.peekFirst().expires <= now) replies.removeFirst();
-        Reply reply = replies.peekFirst();
-        if (reply == null || !accountAvailable()) return false;
-        boolean allowed = write(c -> {
-            if (!accountAvailable()) return false;
-            if (QqStore.limitUntil(c, config, reply.target, now) > now) return false;
-            QqStore.logDispatch(c, config.appId, reply.target, now);
+        if (!accountAvailable()) return false;
+        for (Iterator<Reply> iterator = replies.iterator(); iterator.hasNext();) {
+            Reply reply = iterator.next();
+            if (reply.expires <= now) {
+                iterator.remove();
+                continue;
+            }
+            if (reply.nextAt > now) continue;
+            Long readyAt = write(c -> {
+                if (!accountAvailable()) return null;
+                long allowedAt = QqStore.limitUntil(c, config, reply.target, now);
+                if (allowedAt <= now) QqStore.logDispatch(c, config.appId, reply.target, now);
+                return allowedAt;
+            });
+            if (readyAt == null || !accountAvailable()) return false;
+            if (readyAt > now) {
+                reply.nextAt = readyAt;
+                continue;
+            }
+            iterator.remove();
+            long sendAt = time.getAsLong();
+            if (sendAt >= reply.expires) continue;
+            SendResult result = transport.send(reply.target, reply.content, reply.messageId, sendAt);
+            if (result.state == SendResult.State.RETRY && ++reply.attempts < 4) {
+                // 仅在平台明确未送达时，用原消息 ID 在回复有效期内退避重试。
+                long completedAt = time.getAsLong();
+                long delay = Math.max(result.retryAfterMillis, 1_000L << reply.attempts);
+                if (delay < reply.expires - completedAt) {
+                    reply.nextAt = completedAt + delay;
+                    replies.addLast(reply);
+                }
+            }
             return true;
-        });
-        if (!allowed || !accountAvailable()) return false;
-        replies.removeFirst();
-        transport.send(reply.target, reply.content, reply.messageId, now);
-        return true;
+        }
+        return false;
     }
 
     private void dispatchFault() throws Exception {
@@ -754,6 +777,8 @@ public final class QqService implements AutoCloseable {
         final String messageId;
         final String content;
         final long expires;
+        long nextAt;
+        int attempts;
 
         Reply(Target target, String messageId, String content, long expires) {
             this.target = target;

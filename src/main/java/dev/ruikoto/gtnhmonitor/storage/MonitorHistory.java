@@ -31,6 +31,7 @@ public final class MonitorHistory {
     private static final int MAX_RESTORED_MACHINES = 100_000;
     private static final int MAX_HISTORY_RECIPE_BYTES = 512 * 1024;
     private static final int MAX_ONE_RECIPE_BYTES = 64 * 1024;
+    private static final String FAULT_WORLD_FILTER = " AND (m.world_id=? OR m.world_id IS NULL)";
 
     private MonitorHistory() {}
 
@@ -94,13 +95,24 @@ public final class MonitorHistory {
 
     /** 保留尚未确认恢复的故障类别，避免重启造成重复告警。 */
     public static Map<UUID, Set<FaultObservation.Kind>> activeKinds(Connection connection) throws SQLException {
+        return activeKinds(connection, null);
+    }
+
+    /** 恢复当前世界的未结故障。未关联到机器的旧记录继续保留，等待实际观察确认。 */
+    public static Map<UUID, Set<FaultObservation.Kind>> activeKinds(Connection connection, UUID worldId)
+        throws SQLException {
         Map<UUID, Set<FaultObservation.Kind>> result = new LinkedHashMap<>();
-        try (Statement sql = connection.createStatement();
-            ResultSet rows = sql.executeQuery("SELECT machine_id,kind FROM fault_incidents WHERE ended_at IS NULL")) {
-            while (rows.next()) {
-                UUID machineId = UUID.fromString(rows.getString("machine_id"));
-                result.computeIfAbsent(machineId, id -> EnumSet.noneOf(FaultObservation.Kind.class))
-                    .add(FaultObservation.Kind.valueOf(rows.getString("kind")));
+        String text = "SELECT f.machine_id,f.kind FROM fault_incidents f"
+            + (worldId == null ? "" : " LEFT JOIN machines m ON m.machine_id=f.machine_id")
+            + " WHERE f.ended_at IS NULL" + (worldId == null ? "" : FAULT_WORLD_FILTER);
+        try (PreparedStatement sql = connection.prepareStatement(text)) {
+            if (worldId != null) sql.setString(1, worldId.toString());
+            try (ResultSet rows = sql.executeQuery()) {
+                while (rows.next()) {
+                    UUID machineId = UUID.fromString(rows.getString("machine_id"));
+                    result.computeIfAbsent(machineId, id -> EnumSet.noneOf(FaultObservation.Kind.class))
+                        .add(FaultObservation.Kind.valueOf(rows.getString("kind")));
+                }
             }
         }
         return result;
@@ -223,13 +235,20 @@ public final class MonitorHistory {
     /** groupId 匹配故障发生时的分组。空值表示所有分组。 */
     public static Page<Fault> faults(Connection connection, UUID machineId, Boolean open, long from, long to,
         int limit, Long beforeAt, Long beforeId, Long groupId) throws SQLException {
+        return faults(connection, machineId, open, from, to, limit, beforeAt, beforeId, groupId, null);
+    }
+
+    /** 仅在查询当前故障时通过 worldId 排除已知属于其他世界的机器。 */
+    public static Page<Fault> faults(Connection connection, UUID machineId, Boolean open, long from, long to,
+        int limit, Long beforeAt, Long beforeId, Long groupId, UUID worldId) throws SQLException {
         validateRange(from, to);
         validatePage(limit, beforeAt, beforeId);
         String machineFilter = machineId == null ? "" : " AND f.machine_id=?";
         String groupFilter = groupId == null ? "" : " AND f.group_id=?";
+        boolean filterWorld = Boolean.TRUE.equals(open) && worldId != null;
         String stateFilter = open == null ? "" : open ? " AND f.ended_at IS NULL" : " AND f.ended_at IS NOT NULL";
         String text = faultSelect() + " WHERE f.started_at>=? AND f.started_at<?" + machineFilter + groupFilter
-            + stateFilter + cursorClause("f.started_at", "f.id", beforeAt)
+            + stateFilter + (filterWorld ? FAULT_WORLD_FILTER : "") + cursorClause("f.started_at", "f.id", beforeAt)
             + " ORDER BY f.started_at DESC,f.id DESC LIMIT ?";
         List<Fault> result = new ArrayList<>();
         try (PreparedStatement sql = connection.prepareStatement(text)) {
@@ -238,6 +257,7 @@ public final class MonitorHistory {
             int at = 3;
             if (machineId != null) sql.setString(at++, machineId.toString());
             if (groupId != null) sql.setLong(at++, groupId);
+            if (filterWorld) sql.setString(at++, worldId.toString());
             at = setCursor(sql, at, beforeAt, beforeId);
             sql.setInt(at, limit + 1);
             try (ResultSet rows = sql.executeQuery()) {

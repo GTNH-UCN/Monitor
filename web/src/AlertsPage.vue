@@ -14,6 +14,8 @@ export interface AlertDraftSeed {
   targetLabel: string
 }
 
+type AlertRuleDraft = Omit<AlertRule, 'id' | 'updatedAt'>
+
 const props = defineProps<{
   rules: AlertRule[]
   machines: Machine[]
@@ -23,8 +25,8 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  create: [payload: Omit<AlertRule, 'id' | 'updatedAt'>]
-  update: [id: number, payload: Omit<AlertRule, 'id' | 'updatedAt'>, fromForm: boolean]
+  create: [payload: AlertRuleDraft]
+  update: [id: number, payload: AlertRuleDraft | Pick<AlertRule, 'enabled'>, fromForm: boolean]
   remove: [id: number]
   consumeSeed: []
 }>()
@@ -298,19 +300,7 @@ function removeRule(rule: AlertRule) {
 
 function toggleEnabled(rule: AlertRule) {
   if (props.pending) return
-  const targets = normalizedTargets(rule)
-  emit('update', rule.id, {
-    name: rule.name,
-    scope: rule.scope,
-    targetKey: targets[0]?.targetKey ?? rule.targetKey,
-    targetLabel: rule.targetLabel ?? null,
-    targets,
-    ruleType: rule.ruleType,
-    graceSeconds: rule.graceSeconds,
-    threshold: rule.threshold ?? null,
-    enabled: !rule.enabled,
-    notifyQq: rule.notifyQq,
-  }, false)
+  emit('update', rule.id, { enabled: !rule.enabled }, false)
 }
 
 function buildAutoRuleName(summary: string, suffix: string) {
@@ -326,7 +316,7 @@ function submit() {
   const targets = resolvedTargetEntries.value
   const summary = autoTargetSummary.value
   const finalName = name.value.trim() || buildAutoRuleName(summary, currentTypeInfo.value.label)
-  const payload: Omit<AlertRule, 'id' | 'updatedAt'> = {
+  const payload: AlertRuleDraft = {
     name: finalName,
     scope: scope.value,
     targetKey: targets[0].targetKey,

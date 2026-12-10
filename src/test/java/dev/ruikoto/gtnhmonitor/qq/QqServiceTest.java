@@ -140,6 +140,51 @@ class QqServiceTest {
     }
 
     @Test
+    void retriesExplicitlyThrottledBindingReplyWithoutBlockingAnotherCommand() throws Exception {
+        AtomicLong now = new AtomicLong(1770000100000L);
+        AtomicBoolean throttleFirst = new AtomicBoolean(true);
+        LocalTransport transport = new LocalTransport() {
+            @Override
+            public SendResult send(Target target, String content, String replyTo, long at) {
+                SendResult sent = super.send(target, content, replyTo, at);
+                return "limited".equals(replyTo) && throttleFirst.compareAndSet(true, false)
+                    ? new SendResult(SendResult.State.RETRY, null, "429", null, 5_000) : sent;
+            }
+        };
+        QqConfig config = QqStoreTest.config(QqConfig.Route.PRIVATE_ONLY);
+        UUID player = UUID.randomUUID();
+        try (Connection c = QqStoreTest.openDatabase(directory.resolve("reply-retry.db"));
+            QqService service = new QqService(serialized(c), Collections::emptySet, (db, machine, kind, at) -> false,
+                admin -> true, now::get, ignored -> transport)) {
+            service.fenceConfiguration(config);
+            assertTrue(service.configure(config).get(8, TimeUnit.SECONDS));
+            QqTransport.Listener socket = transport.listeners.poll(8, TimeUnit.SECONDS);
+            assertNotNull(socket);
+            socket.message("{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}");
+            socket.message("{\"op\":0,\"t\":\"READY\",\"s\":1,\"d\":{\"session_id\":\"mock_session\"}}");
+            String code = service.bindingCode(player).get(8, TimeUnit.SECONDS);
+            socket.message(frame(2, "C2C_MESSAGE_CREATE", "limited", "/绑定 " + code, "mock_user", null));
+            Sent first = transport.waitForMessage();
+            assertEquals("limited", first.replyTo);
+            assertTrue(first.content.contains("已绑定"));
+
+            socket.message(frame(3, "C2C_MESSAGE_CREATE", "ready", "/绑定 ABCDEFGHIJKLMNOPQRSTUVWX", "other_user", null));
+            assertEquals("ready", transport.waitForMessage().replyTo);
+            assertTrue(service.binding(player).get(8, TimeUnit.SECONDS).bound);
+            now.addAndGet(4_999);
+            assertNull(transport.sent.poll(600, TimeUnit.MILLISECONDS));
+            now.incrementAndGet();
+
+            Sent retried = transport.waitForMessage();
+            assertEquals(first.replyTo, retried.replyTo);
+            assertEquals(first.target.openId, retried.target.openId);
+            assertEquals(first.content, retried.content);
+            service.stop().get(8, TimeUnit.SECONDS);
+            assertEquals(1L, count(c, "SELECT COUNT(*) FROM audit_events WHERE action='qq_bound'"));
+        }
+    }
+
+    @Test
     void cancelledAccountCannotPublishItsGatewayAfterStorageFinishes() throws Exception {
         long now = 1770000100000L;
         LocalTransport original = new LocalTransport();

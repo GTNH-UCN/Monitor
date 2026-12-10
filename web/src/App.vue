@@ -687,12 +687,12 @@ function updateUser(next: User | null) {
     clearNearby()
     favorites.value = new Set()
     favoritesOnly.value = false
-    if (!next || previous != null) {
-      hiddenConfig.value = { globalModels: hiddenConfig.value.globalModels, personal: [] }
-    }
     alertRules.value = []
     alertDraftSeed.value = null
     flashHint('')
+  }
+  if ((changedAccount || !isAccountBound(next)) && hiddenConfig.value.personal.length) {
+    hiddenConfig.value = { globalModels: hiddenConfig.value.globalModels, personal: [] }
   }
   if (!isAccountBound(next)) {
     if (tab.value === 'alerts') tab.value = lastMonitorTab
@@ -752,6 +752,7 @@ async function refresh(forceMeta = true) {
   const fetchMeta = forceMeta || !lastMetaRefreshAt || (nowMs - lastMetaRefreshAt >= META_POLL_MS)
   const fetchIdentity = fetchMeta || !sessionChecked || page === 'settings' || (Boolean(startingUser) && !startingBound)
   let metaOk = true
+  let identityConfirmed = false
   const monitoring = Promise.allSettled([
     monitorPage ? request<Overview>('/overview') : Promise.resolve(null),
     needsMachines ? listMachines() : Promise.resolve(null),
@@ -776,8 +777,9 @@ async function refresh(forceMeta = true) {
     if (hiddenResult.status === 'fulfilled' && hiddenResult.value) {
       hiddenConfig.value = {
         globalModels: Array.isArray(hiddenResult.value.globalModels) ? hiddenResult.value.globalModels : [],
-        personal: Array.isArray(hiddenResult.value.personal) ? hiddenResult.value.personal : [],
+        personal: hiddenConfig.value.personal,
       }
+      return Array.isArray(hiddenResult.value.personal) ? hiddenResult.value.personal : []
     } else if (hiddenResult.status === 'rejected') {
       metaOk = false
     }
@@ -791,7 +793,10 @@ async function refresh(forceMeta = true) {
         if (epoch !== refreshEpoch) return false
         let nextUser = startingUser
         if (identity.status === 'fulfilled') {
-          if (identity.value) nextUser = identity.value
+          if (identity.value) {
+            nextUser = identity.value
+            identityConfirmed = true
+          }
           sessionChecked = true
         } else if (unauthorized(identity.reason)) {
           nextUser = null
@@ -822,8 +827,12 @@ async function refresh(forceMeta = true) {
         return changedAccount
       })
     : Promise.resolve(false)
-  const [, changedAccount] = await Promise.all([monitoring, identityCheck])
+  const [personalHidden, changedAccount] = await Promise.all([monitoring, identityCheck])
   if (epoch !== refreshEpoch) return
+  // 公共隐藏规则可先显示，个人规则等同一轮会话校验通过后再用。
+  if (personalHidden && identityConfirmed && !changedAccount && isAccountBound(user.value)) {
+    hiddenConfig.value = { globalModels: hiddenConfig.value.globalModels, personal: personalHidden }
+  }
   pollError.value = cycleError
   if (fetchMeta && metaOk) lastMetaRefreshAt = nowMs
   if (tab.value !== page || changedAccount && user.value && (page === 'machines' || page === 'alerts' || page === 'settings')) {
@@ -1655,7 +1664,7 @@ onBeforeUnmount(() => {
               @login="loginOpen = true"
               @expired="loginAfterExpiry"
               @account="go('settings')"
-              @save="labels => mutation('/machines/' + selectedId + '/labels', 'PATCH', labels)"
+              :save-labels="labels => mutation('/machines/' + selectedId + '/labels', 'PATCH', labels)"
               @apply-range="applyRange"
               @update:editing-range="editingRange = $event"
               @update:custom-from="customFrom = $event"

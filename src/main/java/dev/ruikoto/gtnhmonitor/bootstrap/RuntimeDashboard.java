@@ -289,7 +289,7 @@ final class RuntimeDashboard implements DashboardBackend {
             return Response.ok(runtime.read(sql -> {
                 MonitorHistory.Page<MonitorHistory.Fault> page = MonitorHistory.faults(sql,
                     id == null ? null : UUID.fromString(id), open, range[0], range[1], limit(request), cursor[0],
-                    cursor[1], group == null ? null : Long.valueOf(group));
+                    cursor[1], group == null ? null : Long.valueOf(group), runtime.worldId());
                 List<JsonObject> entries = new ArrayList<>();
                 for (MonitorHistory.Fault fault : page.items) entries.add(faultView(sql, fault, now));
                 JsonObject result = new JsonObject();

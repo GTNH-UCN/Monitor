@@ -440,8 +440,8 @@ public final class MachineTracker implements AutoCloseable {
             tracked.steamPerTick = null;
         }
         Long energy = null;
-        if (running) {
-            // GT 加工结束后可能保留上一轮的 mEUt/lEUt。仅在加工运行时采集耗能。
+        if (activity == Activity.RUNNING) {
+            // GT 加工结束后可能保留上一轮的 mEUt/lEUt，供能失败当 tick 也可能仍标为 active。
             if (steam) {
                 // GT 单方块青铜/钢制机器以内部蒸汽单位扣减，每单位对应 2 mB。
                 energy = machine instanceof MTEBasicMachineBronze

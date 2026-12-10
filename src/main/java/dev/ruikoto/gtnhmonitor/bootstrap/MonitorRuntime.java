@@ -57,6 +57,7 @@ final class MonitorRuntime implements AutoCloseable {
     private static final Logger LOG = LogManager.getLogger("GTNH Monitor");
     private static final int MAX_LIVE = 32_768;
     private static final int WRITE_BATCH = 512;
+    private static final long BACKUP_RETRY_MS = TimeUnit.MINUTES.toMillis(10);
     private final Path configFile;
     private final Path serverDir;
     private final ThreadPoolExecutor writer;
@@ -305,6 +306,7 @@ final class MonitorRuntime implements AutoCloseable {
         coverage = value;
     }
     void setWorldId(UUID id) { worldId = id; }
+    UUID worldId() { return worldId; }
     void setSamplingStats(MachineTracker.SampleStats value) { samplingStats = value; }
 
     private void markGap(long time) {
@@ -551,18 +553,19 @@ final class MonitorRuntime implements AutoCloseable {
         MonitorDatabase opened = null;
         try {
             opened = MonitorDatabase.open(candidate.databasePath, now);
+            UUID activeWorld = worldId;
             opened.execute(connection -> {
                 QqStore.initialize(connection);
                 labels = MonitorHistory.labels(connection);
                 alertRules = MonitorHistory.alertRules(connection);
-                for (MachineSnapshot snapshot : MonitorHistory.lastMachines(connection, worldId, now - TimeUnit.HOURS.toMillis(24))) {
+                for (MachineSnapshot snapshot : MonitorHistory.lastMachines(connection, activeWorld, now - TimeUnit.HOURS.toMillis(24))) {
                     synchronized (liveLock) {
                         if (live.size() >= MAX_LIVE) break;
                         if (live.putIfAbsent(snapshot.machineId, snapshot) == null) inactiveMachines.add(snapshot.machineId);
                     }
                 }
                 generation.incrementAndGet();
-                restoreFaults(MonitorHistory.activeKinds(connection));
+                restoreFaults(MonitorHistory.activeKinds(connection, activeWorld));
                 auth.initialize(connection, candidate.databasePath.resolveSibling("auth.json"));
                 return null;
             });
@@ -580,7 +583,7 @@ final class MonitorRuntime implements AutoCloseable {
             try {
                 backupAt = nextBackup(opened, candidate, now);
             } catch (IOException ex) {
-                backupAt = now + TimeUnit.MINUTES.toMillis(10);
+                backupAt = now + BACKUP_RETRY_MS;
                 LOG.warn("无法检查已有监控备份，稍后重试。", ex);
             }
         } catch (Exception | LinkageError ex) {
@@ -656,7 +659,7 @@ final class MonitorRuntime implements AutoCloseable {
         try {
             writer.execute(() -> {
                 try {
-                    tickStorage();
+                    tickStorage(System.currentTimeMillis());
                 } finally {
                     tickQueued.set(false);
                 }
@@ -666,10 +669,10 @@ final class MonitorRuntime implements AutoCloseable {
         }
     }
 
-    private void tickStorage() {
+    /** 存储线程按指定时间推进本轮写入和维护。 */
+    void tickStorage(long now) {
         MonitorConfig config = activeConfig;
         if (config == null) return;
-        long now = System.currentTimeMillis();
         try {
             if (database != null && database.isClosed()) {
                 database = null;
@@ -699,17 +702,25 @@ final class MonitorRuntime implements AutoCloseable {
                     config.databaseMiB * 1024L * 1024L, qq::removeFault, purged -> evictPurgedMachines(current, purged));
                 updateBackupUsage(current, config.databasePath.resolveSibling("backups"));
             }
-            if (now >= backupAt) performBackup(current, config, now);
+            if (now >= backupAt) {
+                try {
+                    performBackup(current, config, now);
+                } catch (IOException | java.sql.SQLException ex) {
+                    backupAt = now + BACKUP_RETRY_MS;
+                    throw ex;
+                }
+            }
         } catch (Exception ex) {
             reportStorage(ex);
         }
     }
 
     private Path performBackup(MonitorDatabase db, MonitorConfig cfg, long now) throws IOException, java.sql.SQLException {
-        backupAt = now + TimeUnit.HOURS.toMillis(cfg.backupIntervalHours);
         Path directory = cfg.databasePath.resolveSibling("backups");
         try {
-            return db.backup(directory, now, cfg.backupsToKeep);
+            Path backup = db.backup(directory, now, cfg.backupsToKeep);
+            backupAt = now + TimeUnit.HOURS.toMillis(cfg.backupIntervalHours);
+            return backup;
         } finally {
             updateBackupUsage(db, directory);
         }

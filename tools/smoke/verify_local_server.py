@@ -809,9 +809,17 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                 "电力故障没有成为唯一的实时未恢复事件",
             )
             incident_id = original_faults[0]["id"]
-            status, _, body = response(web_port, "GET", f"/api/v1/machines/{machine_id}")
-            check(status == 200 and json.loads(body).get("machineId") == machine_id,
-                  f"访客查询真实机器详情失败，HTTP {status}")
+
+            def faulted_machine_detail():
+                status, _, body = response(web_port, "GET", f"/api/v1/machines/{machine_id}")
+                if status != 200:
+                    return None
+                detail = json.loads(body)
+                return detail if detail.get("activity") == "FAULTED" else None
+
+            detail = first.wait_for("访客详情显示真实电力故障", faulted_machine_detail, seconds=15)
+            check(detail.get("machineId") == machine_id and "energyPerTick" not in detail,
+                  "供能失败的机器仍显示当前耗能")
             verify_guest_fault(web_port, machine_id, incident_id, "current", machine_name)
             verify_acknowledgement_requires_binding(web_port, viewer, incident_id)
             print("访客可读真实电力故障，未完成绑定的账号无法确认", flush=True)

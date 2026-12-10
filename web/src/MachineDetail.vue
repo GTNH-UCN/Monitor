@@ -22,6 +22,8 @@ type InlineTimelineItem =
   | { kind: 'fault'; time: number; key: string; fault: Fault }
   | { kind: 'state'; time: number; key: string; state: string; stateLabel: string; tags: string[] }
 
+type MachineLabels = { alias: string; groupId: string | null; notes: string }
+
 const props = defineProps<{
   machine: Machine
   history: History | null
@@ -41,10 +43,10 @@ const props = defineProps<{
   personalHiddenId?: number | null
   hiddenReason?: string
   now: number
+  saveLabels: (labels: MachineLabels) => Promise<boolean>
 }>()
 
 const emit = defineEmits<{
-  save: [label: { alias: string; groupId: string | null; notes: string }]
   login: []
   expired: []
   account: []
@@ -58,6 +60,7 @@ const emit = defineEmits<{
 }>()
 
 const editingLabels = ref(false)
+const savingLabels = ref(false)
 const draft = ref({ alias: '', groupId: '', notes: '' })
 const positionStatus = ref('')
 const positionError = ref('')
@@ -208,9 +211,15 @@ function beginEditing() {
   editingLabels.value = true
 }
 
-function submit() {
-  emit('save', { ...draft.value, groupId: draft.value.groupId || null })
-  editingLabels.value = false
+async function submit() {
+  if (savingLabels.value) return
+  savingLabels.value = true
+  try {
+    const saved = await props.saveLabels({ ...draft.value, groupId: draft.value.groupId || null })
+    if (active && saved) editingLabels.value = false
+  } finally {
+    savingLabels.value = false
+  }
 }
 
 function clearPositionFeedback() {
@@ -542,7 +551,7 @@ async function teleport() {
         </button>
       </div>
       <form v-if="editingLabels" class="form-stack" @submit.prevent="submit">
-        <label>别名<input v-model.trim="draft.alias" maxlength="64" placeholder="例如：主线 1 号发电机"></label>
+        <label>别名<input v-model.trim="draft.alias" maxlength="64" :disabled="savingLabels" placeholder="例如：主线 1 号发电机"></label>
         <div class="form-field">
           <span class="form-field-label">分组</span>
           <SearchableSelect
@@ -552,12 +561,13 @@ async function teleport() {
             placeholder="未分组"
             search-placeholder="搜索分组名称…"
             empty-text="暂无匹配分组"
+            :disabled="savingLabels"
           />
         </div>
-        <label>备注<textarea v-model.trim="draft.notes" maxlength="512" rows="3" placeholder="记录供电线路、配方用途或维护说明…" /></label>
+        <label>备注<textarea v-model.trim="draft.notes" maxlength="280" rows="3" :disabled="savingLabels" placeholder="记录供电线路、配方用途或维护说明…" /></label>
         <div class="action-row">
-          <button class="primary small" type="submit">保存</button>
-          <button type="button" class="small quiet" @click="editingLabels = false">取消</button>
+          <button class="primary small" type="submit" :disabled="savingLabels">{{ savingLabels ? '保存中…' : '保存' }}</button>
+          <button type="button" class="small quiet" :disabled="savingLabels" @click="editingLabels = false">取消</button>
         </div>
       </form>
       <p v-else-if="machine.notes || machine.remark" class="notes-box">{{ machine.notes ?? machine.remark }}</p>

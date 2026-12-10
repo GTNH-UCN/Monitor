@@ -201,6 +201,58 @@ test('会话撤销后保留监控选择，换号后不复用上个账号收藏',
   await expect(page.getByRole('button', { name: '收藏 大型蒸汽研磨机', exact: true })).toBeVisible()
 })
 
+test('会话失效后只应用迟到的全局隐藏配置', async ({ page }) => {
+  const account = await mockMonitor(page)
+  const globalMachine = { ...machine, machineId: '08e66f26-a862-45a0-b0e9-29509a0c2812', modelKey: 'meta:471', name: '全局隐藏演示设备' }
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: [machine, globalMachine] } }))
+  await page.goto('/')
+  const personalCard = page.locator('.machine-card', { hasText: machine.name })
+  const globalCard = page.locator('.machine-card', { hasText: globalMachine.name })
+  await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeVisible()
+  await expect(personalCard).toBeVisible()
+  await expect(globalCard).toBeVisible()
+
+  let releaseHidden!: () => void
+  const pendingHidden = new Promise<void>(resolve => { releaseHidden = resolve })
+  await page.route('**/api/v1/hidden', async route => {
+    await pendingHidden
+    await route.fulfill({ json: {
+      globalModels: [{ modelKey: globalMachine.modelKey }],
+      personal: [{ id: 1, scope: 'MACHINE', targetKey: machine.machineId }],
+    } })
+  })
+  account.revokeWhileProfileResponds()
+  const hiddenRequested = page.waitForRequest('**/api/v1/hidden')
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await hiddenRequested
+  await expect(page.getByRole('button', { name: '登录', exact: true })).toBeVisible()
+  releaseHidden()
+  await expect(globalCard).toBeHidden()
+  await expect(personalCard).toBeVisible()
+})
+
+test('会话读取失败后保留原个人隐藏规则，直到同一账号重新确认', async ({ page }) => {
+  await mockMonitor(page)
+  await page.goto('/')
+  const card = page.locator('.machine-card', { hasText: machine.name })
+  await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeVisible()
+  await expect(card).toBeVisible()
+
+  await page.route('**/api/v1/auth/me', route => route.fulfill({ status: 503, json: { message: '会话暂不可用' } }))
+  await page.route('**/api/v1/hidden', route => route.fulfill({ json: {
+    globalModels: [],
+    personal: [{ id: 1, scope: 'MACHINE', targetKey: machine.machineId }],
+  } }))
+  const refresh = page.getByRole('button', { name: '刷新', exact: true })
+  await refresh.click()
+  await expect(page.getByText('会话暂不可用')).toBeVisible()
+  await expect(card).toBeVisible()
+
+  await page.unroute('**/api/v1/auth/me')
+  await refresh.click()
+  await expect(card).toBeHidden()
+})
+
 test('访客浏览机器的请求不等待会话接口返回', async ({ page }) => {
   await mockMonitor(page, false)
   let release!: () => void
@@ -213,6 +265,41 @@ test('访客浏览机器的请求不等待会话接口返回', async ({ page }) 
     await page.goto('/')
     await expect(page.getByRole('button', { name: /大型蒸汽研磨机.*运行中/ })).toBeVisible({ timeout: 3000 })
   } finally { release() }
+})
+
+test('保存机器标签失败后保留编辑内容，重试成功再关闭表单', async ({ page }) => {
+  await mockMonitor(page)
+  let savedLabels: { alias: string; groupId: string | null; notes: string } | null = null
+  let failed = false
+  await page.route('**/api/v1/machines/' + machine.machineId, route => route.fulfill({ json: { ...machine, ...savedLabels } }))
+  await page.route('**/api/v1/machines/' + machine.machineId + '/labels', route => {
+    expect(route.request().method()).toBe('PATCH')
+    if (!failed) {
+      failed = true
+      return route.fulfill({ status: 503, json: { message: '标签暂不可保存' } })
+    }
+    savedLabels = route.request().postDataJSON()
+    return route.fulfill({ json: savedLabels })
+  })
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeVisible()
+  await page.locator('.machine-card').click()
+  const detail = page.getByRole('region', { name: '机器详情' })
+  await detail.getByRole('button', { name: '编辑', exact: true }).click()
+  const alias = detail.getByLabel('别名')
+  const notes = detail.getByLabel('备注')
+  await alias.fill('维护台一号')
+  await notes.fill('优先接入蒸汽管线')
+  const save = detail.getByRole('button', { name: '保存', exact: true })
+  await save.click()
+  await expect(page.getByRole('alert')).toContainText('标签暂不可保存')
+  await expect(alias).toHaveValue('维护台一号')
+  await expect(notes).toHaveValue('优先接入蒸汽管线')
+  await save.click()
+  await expect(alias).toBeHidden()
+  await expect(detail.getByRole('heading', { name: '维护台一号' })).toBeVisible()
+  await expect(detail.getByText('优先接入蒸汽管线')).toBeVisible()
+  expect(savedLabels).toEqual({ alias: '维护台一号', groupId: null, notes: '优先接入蒸汽管线' })
 })
 
 test('找回密码、注册和一次性游戏绑定在网页内完成', async ({ page }) => {
@@ -893,7 +980,9 @@ test('普通用户可管理自定义报警规则，且从当前和历史故障�
       rules = []
       return route.fulfill({ status: 204 })
     }
-    rules = [{ id: 1, ...route.request().postDataJSON() }]
+    const patch = route.request().postDataJSON()
+    expect(patch).toEqual({ enabled: false })
+    rules = [{ ...rules[0], ...patch }]
     return route.fulfill({ json: rules[0] })
   })
 
@@ -917,6 +1006,12 @@ test('普通用户可管理自定义报警规则，且从当前和历史故障�
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: '添加报警规则' }).click()
   await expect(page.getByText('大型蒸汽研磨机 停止运行报警')).toBeVisible()
+  rules = [{ ...rules[0], graceSeconds: 45, notifyQq: false }]
+  const enableRule = page.getByRole('checkbox', { name: /启用规则 大型蒸汽研磨机/ })
+  await expect(enableRule).toBeChecked()
+  await enableRule.click()
+  await expect(enableRule).not.toBeChecked()
+  expect(rules[0]).toMatchObject({ graceSeconds: 45, notifyQq: false, enabled: false })
   page.once('dialog', dialog => dialog.accept())
   await page.getByRole('button', { name: '删除', exact: true }).click()
   await expect(page.getByText('大型蒸汽研磨机 停止运行报警')).toBeHidden()
@@ -1069,11 +1164,16 @@ test('设置页瀑布流隐藏下拉过滤已隐藏项，且 QQ 路由停用时�
     json: { status: 'ok', storageReady: true, qq: { enabled: true, gatewayReady: true, route: qqConfig.route, notificationsEnabled: qqConfig.route !== 'disabled' } },
   }))
   await page.route('**/api/v1/admin/qq/groups', route => route.fulfill({
-    json: [{ id: 'g1', alias: 'GTNH', enabled: true }],
+    json: [
+      { id: 'g1', alias: 'GTNH', enabled: true, available: true },
+      { id: 'g2', alias: '暂停群', enabled: false, available: true },
+      { id: 'g3', alias: '失联群', enabled: true, available: false },
+    ],
   }))
-  await page.route('**/api/v1/admin/qq/test', route => route.fulfill({
-    json: { state: 'SENT', platformCode: null, traceId: 't1' },
-  }))
+  await page.route('**/api/v1/admin/qq/test', route => {
+    expect(route.request().postDataJSON()).toEqual({ groupId: 'g1' })
+    return route.fulfill({ json: { state: 'SENT', platformCode: null, traceId: 't1' } })
+  })
   await page.route('**/api/v1/admin/sessions', route => route.fulfill({ json: [] }))
   await page.route('**/api/v1/admin/qq/bindings', route => route.fulfill({ json: [] }))
 
@@ -1093,7 +1193,12 @@ test('设置页瀑布流隐藏下拉过滤已隐藏项，且 QQ 路由停用时�
   await expect(page.getByText('当前全服推送路由已设为「停用推送」')).toBeVisible()
   await page.getByLabel('推送路由策略').selectOption('group_only')
   await expect(page.getByText('有未保存更改')).toBeVisible()
-  await page.getByRole('button', { name: '测试', exact: true }).click()
+  const groupRow = (name: string) => page.getByRole('listitem').filter({ hasText: name })
+  await expect(groupRow('暂停群')).toContainText('已停用')
+  await expect(groupRow('暂停群').getByRole('button', { name: '测试', exact: true })).toBeDisabled()
+  await expect(groupRow('失联群')).toContainText('群不可用，请重新登记')
+  await expect(groupRow('失联群').getByRole('button', { name: '测试', exact: true })).toBeDisabled()
+  await groupRow('GTNH').getByRole('button', { name: '测试', exact: true }).click()
   await expect(page.getByText(/测试消息已送达「GTNH」.*停用/)).toBeVisible()
   await expect(page.getByLabel('推送路由策略')).toHaveValue('group_only')
 

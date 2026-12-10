@@ -16,7 +16,7 @@ import UiIcon from './components/UiIcon.vue'
 type Theme = 'dark' | 'light' | 'custom'
 type Session = { id: string; username: string; createdAt: number; expiresAt: number }
 type QQBinding = { botEnabled?: boolean; available?: boolean; enabled?: boolean; bound?: boolean; maskedOpenId?: string; nickname?: string; playerId?: string }
-type QQGroup = { id: string; name?: string; alias?: string; enabled?: boolean; maskedOpenId?: string }
+type QQGroup = { id: string; name?: string; alias?: string; enabled?: boolean; available?: boolean; maskedOpenId?: string }
 type Challenge = { code: string; expiresAt?: number }
 type AlertConfig = { enabled?: boolean; route?: string; cooldownSeconds: number; aggregateWindowSeconds: number; sendRecovery: boolean; allowedFaultKinds: string[] }
 type RuntimeConfig = { web?: { enabled?: boolean; port?: number }; webEnabled?: boolean; webPort?: number; qq?: AlertConfig }
@@ -498,9 +498,13 @@ async function removeQqGroup(row: QQGroup) {
   await act('/admin/qq/groups/' + row.id, 'DELETE')
 }
 
+function canTestQqGroup(row: QQGroup) {
+  return !qqBotDisabled.value && row.enabled !== false && row.available !== false
+}
+
 async function testQqGroup(row: QQGroup) {
   const token = props.user?.csrfToken
-  if (!token || testingGroupId.value) return
+  if (!token || testingGroupId.value || !canTestQqGroup(row)) return
   testingGroupId.value = row.id
   feedback.value = ''
   failure.value = ''
@@ -1025,13 +1029,14 @@ onBeforeUnmount(() => {
           <ul v-if="qqGroups.length" class="settings-list">
             <li v-for="row in qqGroups" :key="row.id">
               <strong>{{ row.alias ?? row.name ?? row.maskedOpenId ?? 'QQ群' }}</strong>
-              <span class="tag-chip" :class="row.enabled === false ? '' : qqRouteDisabled ? 'accent' : 'good'">
+              <span class="tag-chip" :class="row.enabled === false || row.available === false ? '' : qqRouteDisabled ? 'accent' : 'good'">
                 {{ row.enabled === false ? '已停用' : qqRouteDisabled ? '已启用（路由停用）' : '已启用' }}
               </span>
+              <span v-if="row.available === false" class="tag-chip fault">群不可用，请重新登记</span>
               <button type="button" class="small quiet" @click="act('/admin/qq/groups', 'PATCH', { id: row.id, enabled: row.enabled === false })">
                 {{ row.enabled === false ? '启用' : '停用' }}
               </button>
-              <button type="button" class="small quiet" :disabled="Boolean(testingGroupId)" @click="testQqGroup(row)">
+              <button type="button" class="small quiet" :disabled="Boolean(testingGroupId) || !canTestQqGroup(row)" @click="testQqGroup(row)">
                 {{ testingGroupId === row.id ? '发送中…' : '测试' }}
               </button>
               <button type="button" class="small danger-quiet" @click="removeQqGroup(row)">移除</button>

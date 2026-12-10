@@ -1,3 +1,4 @@
+from contextlib import closing
 import hashlib
 import json
 import sqlite3
@@ -61,7 +62,7 @@ class DisplayAssetTest(unittest.TestCase):
             self.assertEqual(1, manifest["unrecoverableNbt"])
             self.assertEqual(1, manifest["missingIcons"])
             self.assertEqual(1, manifest["modernityResources"])
-            with sqlite3.connect(target / "resources.sqlite") as connection:
+            with closing(sqlite3.connect(target / "resources.sqlite")) as connection:
                 query = "SELECT registry,metadata,nbt,name,icon,modernity_icon FROM resources ORDER BY registry,nbt"
                 found = connection.execute(query).fetchall()
                 keys = ("gt.blockmachines.example.name", "gt.blockmachines.gt_frame_iron.name",
