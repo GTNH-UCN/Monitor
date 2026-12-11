@@ -16,6 +16,8 @@ import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import dev.ruikoto.gtnhmonitor.config.MonitorConfig;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
@@ -57,7 +59,8 @@ class LegacyRuleRecoveryTest {
             });
             // 旧版只保存机器级故障及投递编号，没有逐规则活动事件。
             db.recordCustomAlert(new FaultObservation(machine, 1, 1, started, Change.STARTED,
-                Kind.LOW_ENERGY_DRAW, "升级前故障"), (sql, id, event) -> seedQqDelivery(sql, id, machine, started));
+                Kind.LOW_ENERGY_DRAW, "升级前故障"),
+                (sql, id, event) -> seedQqDelivery(sql, id, machine, started, "DONE"));
         }
 
         try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
@@ -75,21 +78,87 @@ class LegacyRuleRecoveryTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void narrowingLegacyRuleCancelsPublicDeliveriesUnlessAnOverlappingPublicRuleStillMatches(boolean hasPublicSibling)
+        throws Exception {
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        Path database = MonitorConfig.load(config, server).databasePath;
+        UUID world = UUID.randomUUID();
+        UUID machine = UUID.randomUUID();
+        UUID owner = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        Files.createDirectories(database.getParent());
+        long ruleId;
+        try (MonitorDatabase db = MonitorDatabase.open(database, now)) {
+            db.recordSnapshot(snapshot(world, machine, 1, now, 25));
+            ruleId = db.execute(sql -> {
+                QqStore.initialize(sql);
+                InGameAlerts.initialize(sql);
+                try (PreparedStatement account = sql.prepareStatement(
+                    "INSERT INTO web_accounts(id,username,password,player_id) VALUES(?,'owner','fixture',?)")) {
+                    account.setString(1, owner.toString());
+                    account.setString(2, UUID.randomUUID().toString());
+                    account.executeUpdate();
+                }
+                MonitorHistory.AlertRule edited = MonitorHistory.createAlertRule(sql, "将改为个人规则", "MACHINE",
+                    machine.toString(), "研磨机", "LOW_ENERGY_DRAW", 0, 100L, true, true, owner, now);
+                if (hasPublicSibling) {
+                    MonitorHistory.createAlertRule(sql, "仍公开的同类规则", "MACHINE", machine.toString(), "研磨机",
+                        "LOW_ENERGY_DRAW", 0, 50L, true, true, owner, now);
+                }
+                return edited.id;
+            });
+            db.recordCustomAlert(new FaultObservation(machine, 1, 1, now, Change.STARTED, Kind.LOW_ENERGY_DRAW,
+                "升级前故障"), (sql, incident, event) -> {
+                    seedQqDelivery(sql, incident, machine, now, "COLLECTING");
+                    assertTrue(InGameAlerts.tryClaimStart(sql, incident));
+                });
+        }
+
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            MonitorRuntime.await(runtime.write(sql -> {
+                MonitorHistory.AlertRule rule = MonitorHistory.alertRule(sql, ruleId);
+                MonitorHistory.AlertDelivery privateDelivery = new MonitorHistory.AlertDelivery(
+                    true, true, "SELF", "PRIVATE_ONLY", "FAULT", false);
+                MonitorHistory.updateAlertRule(sql, rule.id, rule.name, rule.scope, rule.targets, rule.ruleType,
+                    rule.graceSeconds, rule.threshold, true, privateDelivery, owner, now + 1_000);
+                runtime.refreshAlertRules();
+                return null;
+            }));
+            runtime.read(sql -> {
+                try (PreparedStatement query = sql.prepareStatement("SELECT f.removed, EXISTS(SELECT 1"
+                    + " FROM chat_alert_incidents c WHERE c.incident_id=f.incident_id) FROM qq_faults f");
+                    ResultSet row = query.executeQuery()) {
+                    assertTrue(row.next());
+                    assertEquals(!hasPublicSibling, row.getBoolean(1));
+                    assertEquals(hasPublicSibling, row.getBoolean(2));
+                    assertFalse(row.next());
+                }
+                return null;
+            });
+        }
+    }
+
     private static MachineSnapshot snapshot(UUID world, UUID machine, long sequence, long now, long energy) {
         return new MachineSnapshot(machine, world, 0, 0, 60, 0, 43, "研磨机", "GtMachine",
             Availability.LOADED, Activity.RUNNING, true, null, EnergyKind.EU, now, sequence, sequence, 1, 10,
             energy, null);
     }
 
-    private static void seedQqDelivery(Connection connection, long incident, UUID machine, long started)
+    private static void seedQqDelivery(Connection connection, long incident, UUID machine, long started, String phase)
         throws SQLException {
         try (PreparedStatement batch = connection.prepareStatement(
-            "INSERT INTO qq_batches(id,app,phase,route,send_at,expires) VALUES(1,'legacy','DONE','GROUP_ONLY',?,?)");
+            "INSERT INTO qq_batches(id,app,phase,route,send_at,expires) VALUES(1,'legacy',?,'GROUP_ONLY',?,?)");
             PreparedStatement delivery = connection.prepareStatement("INSERT INTO qq_faults"
                 + "(incident_id,app,batch,machine,name,dimension,x,y,z,kind,started)"
                 + " VALUES(?,'legacy',1,?,'研磨机',0,0,60,0,'LOW_ENERGY_DRAW',?)")) {
-            batch.setLong(1, started);
-            batch.setLong(2, started + 60_000);
+            batch.setString(1, phase);
+            batch.setLong(2, started);
+            batch.setLong(3, started + 60_000);
             batch.executeUpdate();
             delivery.setLong(1, incident);
             delivery.setString(2, machine.toString());

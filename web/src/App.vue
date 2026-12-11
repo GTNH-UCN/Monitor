@@ -1040,6 +1040,7 @@ async function openMachine(machineId: string) {
   tab.value = 'machines'
   mobileDetail.value = true
   await refresh()
+  if (tab.value !== 'machines' || selectedId.value !== machineId) return
   const resolved = machineMap.value.get(machineId)
   if (resolved) revealMachine(resolved)
   void nextTick(() => {

@@ -6,7 +6,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind;
@@ -63,6 +65,22 @@ final class RuleAlertEvents {
             }
         }
         return result;
+    }
+
+    /** 查找仍使用升级前共享故障编号投递的记录，规则自身的投递另按事件编号管理。 */
+    static Set<Long> legacyDeliveryIncidents(Connection connection, UUID world) throws SQLException {
+        Set<Long> ids = new LinkedHashSet<>();
+        if (world == null) return ids;
+        try (PreparedStatement sql = connection.prepareStatement("SELECT DISTINCT a.incident_id FROM active_rule_alerts a"
+            + " JOIN machines m ON m.machine_id=a.machine_id WHERE m.world_id=? AND a.detached=0 AND ("
+            + "EXISTS(SELECT 1 FROM qq_faults q WHERE q.incident_id=a.incident_id AND q.alert_rule_id=0 AND q.removed=0)"
+            + " OR EXISTS(SELECT 1 FROM chat_alert_incidents c WHERE c.incident_id=a.incident_id))")) {
+            sql.setString(1, world.toString());
+            try (ResultSet rows = sql.executeQuery()) {
+                while (rows.next()) ids.add(rows.getLong(1));
+            }
+        }
+        return ids;
     }
 
     static Event find(Connection connection, long ruleId, UUID machine) throws SQLException {

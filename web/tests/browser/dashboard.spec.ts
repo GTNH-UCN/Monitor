@@ -614,6 +614,51 @@ test('机器列表读取失败时仍能从故障和排行打开可用快照', as
   await expect(page.getByRole('region', { name: '机器详情' }).getByRole('heading', { name: machine.name })).toBeVisible()
 })
 
+test('故障跳转的迟到结果不会清空另一台机器的新筛选', async ({ page }) => {
+  await mockMonitor(page, false)
+  const other = { ...machine, machineId: 'd7bcc7d4-35c4-4aae-bfd8-799f8a6e239f', name: '车间备用高炉' }
+  const current = { ...fault, machineName: machine.name, machinePresent: true }
+  let holdList = false
+  let released = false
+  let releaseList!: () => void
+  const pendingList = new Promise<void>(resolve => { releaseList = resolve })
+  await page.route(url => url.pathname === '/api/v1/machines', async route => {
+    if (holdList) {
+      holdList = false
+      await pendingList
+    }
+    return route.fulfill({ json: { items: [machine, other], total: 2 } })
+  })
+  await page.route('**/api/v1/machines/' + other.machineId, route =>
+    route.fulfill({ json: { ...other, x: released ? 200 : other.x } }))
+  await page.route('**/api/v1/machines/' + other.machineId + '/history*', route => route.fulfill({ json: { buckets: [] } }))
+  await page.route('**/api/v1/faults?*', route => route.fulfill({ json: { items: [current] } }))
+  await page.route('**/api/v1/faults/2', route => route.fulfill({ json: current }))
+
+  await page.goto('/')
+  await expect(page.locator('.machine-card')).toHaveCount(2)
+  await page.getByRole('navigation').getByRole('button', { name: /当前故障/ }).click()
+  await page.getByRole('region', { name: '故障列表' }).getByRole('button', { name: /蒸汽不足/ }).click()
+  const inspect = page.getByRole('button', { name: '查看机器', exact: true })
+  await expect(inspect).toBeVisible()
+  const listRequested = page.waitForRequest(request => new URL(request.url()).pathname === '/api/v1/machines')
+  holdList = true
+  await inspect.click()
+  await listRequested
+
+  const search = page.getByRole('searchbox', { name: '搜索机器' })
+  await search.fill(other.name)
+  await page.locator('.machine-card').getByText(other.name, { exact: true }).click()
+  const detail = page.getByRole('region', { name: '机器详情' })
+  await expect(detail.getByRole('heading', { name: other.name })).toBeVisible()
+  released = true
+  releaseList()
+
+  await expect(detail.getByText(`200, ${other.y}, ${other.z}`, { exact: true })).toBeVisible()
+  await expect(search).toHaveValue(other.name)
+  await expect(page.locator('.machine-card')).toHaveCount(1)
+})
+
 test('私聊告警只允许绑定玩家修改，并以服务端确认的设置为准', async ({ page }) => {
   await mockMonitor(page)
   let binding = { bound: false, enabled: false }

@@ -150,7 +150,9 @@ final class CustomAlertEvaluator {
             BindingKey key = entry.getKey();
             AlertRule rule = enabledRules.get(key.ruleId);
             MachineSnapshot machine = live.get(key.machineId);
-            if (rule == null || machine == null || !matches(rule, machine) || !entry.getValue().appliesTo(rule)) {
+            RuleBinding binding = entry.getValue();
+            if (!appliesTo(rule, machine, binding.kind, binding.threshold, binding.fault)
+                || (binding.active && rule.oneShot)) {
                 staleKeys.add(key);
             }
         }
@@ -274,6 +276,12 @@ final class CustomAlertEvaluator {
             || (machine.machineClass != null && rule.hasTargetKey("class:" + machine.machineClass));
     }
 
+    /** 规则编辑和下一次评估共用旧事件是否仍适用的判定。 */
+    static boolean appliesTo(AlertRule rule, MachineSnapshot machine, Kind kind, Long threshold, boolean fault) {
+        return rule != null && rule.enabled && machine != null && matches(rule, machine)
+            && kind == kindOf(rule.ruleType) && Objects.equals(threshold, rule.threshold) && fault == "FAULT".equals(rule.category);
+    }
+
     private static boolean conditionHolds(AlertRule rule, MachineSnapshot machine, MachineTrack track, boolean armed) {
         switch (rule.ruleType) {
             case "STOPPED_RUNNING":
@@ -371,11 +379,6 @@ final class CustomAlertEvaluator {
             this.threshold = threshold;
             this.fault = fault;
             this.lastRule = rule;
-        }
-
-        boolean appliesTo(AlertRule rule) {
-            return kind == kindOf(rule.ruleType) && Objects.equals(threshold, rule.threshold)
-                && fault == "FAULT".equals(rule.category) && (!active || !rule.oneShot);
         }
     }
 

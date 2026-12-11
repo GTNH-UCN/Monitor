@@ -32,6 +32,8 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.sqlite.JDBC;
 
 import com.google.gson.JsonArray;
@@ -722,8 +724,9 @@ class MonitorRuntimeTest {
         }
     }
 
-    @Test
-    void changingAGameRuleToPersonalCancelsItsPendingPublicMessage() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void changingGameRuleTargetOrRecipientCancelsItsPendingPublicMessage(boolean changeTarget) throws Exception {
         Path server = Files.createDirectory(base.resolve("rule-game-scope-change"));
         Path config = server.resolve("gtnhmonitor.json");
         Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
@@ -732,11 +735,13 @@ class MonitorRuntimeTest {
         UUID player = UUID.randomUUID();
         long now = System.currentTimeMillis();
         MachineSnapshot machine = machine(world, 0, now);
+        MachineSnapshot other = machine(world, 1, now);
         try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
             runtime.setWorldId(world);
             MonitorRuntime.await(runtime.reload());
             runtime.setOnline(new HashSet<>(java.util.Arrays.asList(player, UUID.randomUUID())));
             runtime.publish(machine);
+            runtime.publish(other);
             runStorageTick(runtime, now);
             MonitorHistory.AlertRule rule = MonitorRuntime.await(runtime.write(sql -> {
                 addRuleCreator(sql, owner, player);
@@ -751,9 +756,13 @@ class MonitorRuntimeTest {
             runStorageTick(runtime, now + 1000);
 
             MonitorRuntime.await(runtime.write(sql -> {
-                MonitorHistory.updateAlertRule(sql, rule.id, rule.name, rule.scope, rule.targets, rule.ruleType,
+                java.util.List<MonitorHistory.AlertRuleTarget> targets = changeTarget
+                    ? Collections.singletonList(new MonitorHistory.AlertRuleTarget(other.machineId.toString(), null))
+                    : rule.targets;
+                MonitorHistory.updateAlertRule(sql, rule.id, rule.name, rule.scope, targets, rule.ruleType,
                     rule.graceSeconds, rule.threshold, true,
-                    new MonitorHistory.AlertDelivery(false, true, "SELF", "PRIVATE_ONLY", "FAULT", false), owner, now + 1100);
+                    new MonitorHistory.AlertDelivery(false, true, changeTarget ? "ALL" : "SELF", "PRIVATE_ONLY",
+                        "FAULT", false), owner, now + 1100);
                 runtime.refreshAlertRules();
                 return null;
             }));

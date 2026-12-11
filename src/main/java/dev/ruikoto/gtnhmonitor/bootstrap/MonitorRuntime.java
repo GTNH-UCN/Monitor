@@ -626,12 +626,21 @@ final class MonitorRuntime implements AutoCloseable {
             List<AlertRule> current = MonitorHistory.alertRules(sql);
             Map<Long, AlertRule> byId = rulesById(current);
             MonitorDatabase.transact(sql, () -> {
+                Set<Long> legacyQq = RuleAlertEvents.legacyDeliveryIncidents(sql, worldId);
+                Set<Long> legacyGame = new LinkedHashSet<>(legacyQq);
                 for (RuleAlertEvents.Event event : RuleAlertEvents.inWorld(sql, worldId, false)) {
-                    if (event.detached || event.legacyDelivery()) continue;
+                    if (event.detached) continue;
                     AlertRule rule = byId.get(event.ruleId);
-                    boolean sameScope = rule != null && rule.enabled && sameRecipient(event, rule);
-                    boolean cancelQq = event.qqStarted && (!sameScope || !rule.notifyQq || !event.qqMode.equals(rule.qqMode));
-                    boolean cancelGame = event.chatStarted && (!sameScope || !rule.notifyGame);
+                    boolean applies = CustomAlertEvaluator.appliesTo(rule, live.get(event.machine), event.kind,
+                        event.threshold, event.incident != null) && !rule.oneShot;
+                    if (applies && "ALL".equals(rule.recipientScope)) {
+                        if (rule.notifyQq && "INHERIT".equals(rule.qqMode)) legacyQq.remove(event.incident);
+                        if (rule.notifyGame) legacyGame.remove(event.incident);
+                    }
+                    if (event.legacyDelivery()) continue;
+                    boolean sameRule = applies && sameRecipient(event, rule);
+                    boolean cancelQq = event.qqStarted && (!sameRule || !rule.notifyQq || !event.qqMode.equals(rule.qqMode));
+                    boolean cancelGame = event.chatStarted && (!sameRule || !rule.notifyGame);
                     if (cancelQq) qq.removeAlertEvent(sql, event.id);
                     if (cancelGame) {
                         InGameAlerts.cancelRule(sql, event.id);
@@ -639,6 +648,12 @@ final class MonitorRuntime implements AutoCloseable {
                         canceledGame.add(event.id);
                     }
                     if (cancelQq || cancelGame) RuleAlertEvents.disableDeliveries(sql, event, cancelQq, cancelGame);
+                }
+                for (long incident : legacyQq) qq.removeAlertEvent(sql, incident);
+                for (long incident : legacyGame) {
+                    InGameAlerts.removeIncident(sql, incident);
+                    InGameAlerts.cancelRule(sql, incident);
+                    canceledGame.add(incident);
                 }
                 return null;
             });
