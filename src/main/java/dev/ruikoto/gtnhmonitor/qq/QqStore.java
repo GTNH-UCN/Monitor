@@ -452,6 +452,11 @@ public final class QqStore {
         execute(connection, "UPDATE qq_faults SET removed=1,recovery_allowed=0 WHERE incident_id=?", eventId);
     }
 
+    static void removeRuleDeliveries(Connection connection, long ruleId) throws SQLException {
+        execute(connection, "UPDATE qq_faults SET removed=1,recovery_allowed=0 WHERE alert_rule_id=? AND removed=0",
+            ruleId);
+    }
+
     static void associateCustomFault(Connection connection, long eventId, long incidentId) throws SQLException {
         execute(connection, "UPDATE qq_faults SET projected_incident=? WHERE incident_id=? AND alert_rule_id<>0",
             incidentId, eventId);

@@ -771,6 +771,57 @@ class MonitorRuntimeTest {
         }
     }
 
+    @Test
+    void narrowingACompletedNoticeCancelsTheGameMessageStillWaitingForPlayers() throws Exception {
+        Path server = Files.createDirectory(base.resolve("completed-game-notice"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        UUID owner = UUID.randomUUID();
+        UUID player = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot machine = machine(world, 0, now);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.publish(machine);
+            runStorageTick(runtime, now);
+            MonitorHistory.AlertRule rule = MonitorRuntime.await(runtime.write(sql -> {
+                addRuleCreator(sql, owner, player);
+                MonitorHistory.AlertRule created = MonitorHistory.createAlertRule(sql, "待机提醒", "MACHINE",
+                    Collections.singletonList(new MonitorHistory.AlertRuleTarget(machine.machineId.toString(), null)),
+                    "PROLONGED_IDLE", 0, null, true,
+                    new MonitorHistory.AlertDelivery(false, true, "ALL", "PRIVATE_ONLY", "NOTICE", false), owner, now);
+                runtime.refreshAlertRules();
+                return created;
+            }));
+            runtime.publish(withActivity(machine, Activity.IDLE, now + 1000, 2L, 2L));
+            runStorageTick(runtime, now + 1000);
+            runtime.publish(withActivity(machine, Activity.RUNNING, now + 2000, 3L, 3L));
+            runStorageTick(runtime, now + 2000);
+            runtime.read(connection -> {
+                try (Statement sql = connection.createStatement(); ResultSet row = sql.executeQuery(
+                    "SELECT (SELECT COUNT(*) FROM active_rule_alerts), (SELECT COUNT(*) FROM chat_rule_outbox)")) {
+                    assertTrue(row.next());
+                    assertEquals(0, row.getInt(1));
+                    assertEquals(1, row.getInt(2));
+                }
+                return null;
+            });
+
+            MonitorRuntime.await(runtime.write(sql -> {
+                MonitorHistory.updateAlertRule(sql, rule.id, rule.name, rule.scope, rule.targets, rule.ruleType,
+                    rule.graceSeconds, rule.threshold, true,
+                    new MonitorHistory.AlertDelivery(false, true, "SELF", "PRIVATE_ONLY", "NOTICE", false), owner, now + 2100);
+                runtime.refreshAlertRules();
+                return null;
+            }));
+            runtime.setOnline(Collections.singleton(UUID.randomUUID()));
+            runStorageTick(runtime, now + 3000);
+            assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
+        }
+    }
+
     private static void addRuleCreator(Connection connection, UUID account, UUID player) throws Exception {
         try (PreparedStatement insert = connection.prepareStatement(
             "INSERT INTO web_accounts(id,username,password,player_id) VALUES(?,?,'test',?)")) {

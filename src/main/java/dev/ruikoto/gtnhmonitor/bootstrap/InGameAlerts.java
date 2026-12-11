@@ -50,8 +50,13 @@ final class InGameAlerts {
             sql.execute("CREATE TABLE IF NOT EXISTS chat_rule_outbox (event_id INTEGER NOT NULL, change TEXT NOT NULL,"
                 + " machine_id TEXT NOT NULL, name TEXT NOT NULL, dimension INTEGER NOT NULL, x INTEGER NOT NULL,"
                 + " y INTEGER NOT NULL, z INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT, observed_at INTEGER NOT NULL,"
-                + " expires_at INTEGER NOT NULL, recipient TEXT, notice INTEGER NOT NULL,"
+                + " expires_at INTEGER NOT NULL, recipient TEXT, notice INTEGER NOT NULL, rule_id INTEGER NOT NULL DEFAULT 0,"
                 + " PRIMARY KEY(event_id,change))");
+            boolean hasRuleId = false;
+            try (ResultSet columns = sql.executeQuery("PRAGMA table_info(chat_rule_outbox)")) {
+                while (columns.next()) hasRuleId |= "rule_id".equals(columns.getString("name"));
+            }
+            if (!hasRuleId) sql.execute("ALTER TABLE chat_rule_outbox ADD COLUMN rule_id INTEGER NOT NULL DEFAULT 0");
         }
     }
 
@@ -123,8 +128,8 @@ final class InGameAlerts {
             expired.executeUpdate();
         }
         try (PreparedStatement sql = connection.prepareStatement("INSERT OR IGNORE INTO chat_rule_outbox"
-            + "(event_id,change,machine_id,name,dimension,x,y,z,kind,detail,observed_at,expires_at,recipient,notice)"
-            + " SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM chat_rule_outbox)<?")) {
+            + "(event_id,change,machine_id,name,dimension,x,y,z,kind,detail,observed_at,expires_at,recipient,notice,rule_id)"
+            + " SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM chat_rule_outbox)<?")) {
             sql.setLong(1, alert.incidentId);
             sql.setString(2, alert.change.name());
             sql.setString(3, alert.machineId.toString());
@@ -139,7 +144,8 @@ final class InGameAlerts {
             sql.setLong(12, now + OUTBOX_TTL_MS);
             sql.setString(13, alert.recipient == null ? null : alert.recipient.toString());
             sql.setBoolean(14, alert.notice);
-            sql.setInt(15, MAX_PENDING);
+            sql.setLong(15, alert.ruleId);
+            sql.setInt(16, MAX_PENDING);
             return sql.executeUpdate() == 1;
         }
     }
@@ -154,6 +160,18 @@ final class InGameAlerts {
     /** 持久取消提交后，移除已经领取但还未发出的游戏内通知。 */
     void discardPendingRuleAlerts(Set<Long> eventIds) {
         if (!eventIds.isEmpty()) pending.removeIf(alert -> eventIds.contains(alert.incidentId));
+    }
+
+    /** 撤销规则的未发消息，包括触发条件已结束、仍在等待收件人的通知。 */
+    static void cancelRuleDeliveries(Connection connection, long ruleId) throws SQLException {
+        try (PreparedStatement sql = connection.prepareStatement("DELETE FROM chat_rule_outbox WHERE rule_id=?")) {
+            sql.setLong(1, ruleId);
+            sql.executeUpdate();
+        }
+    }
+
+    void discardPendingRuleDeliveries(Set<Long> ruleIds) {
+        if (!ruleIds.isEmpty()) pending.removeIf(alert -> ruleIds.contains(alert.ruleId));
     }
 
     /** 由单写线程领取已经提交的任务，随后交给游戏线程。领取后不会因重启重复发送。 */
@@ -180,7 +198,7 @@ final class InGameAlerts {
                         alerts.add(new Alert(rows.getLong("event_id"), machine, rows.getString("name"),
                             rows.getInt("dimension"), rows.getInt("x"), rows.getInt("y"), rows.getInt("z"), kind,
                             Change.valueOf(rows.getString("change")), rows.getString("detail"),
-                            rows.getLong("observed_at"), recipient, rows.getBoolean("notice")));
+                            rows.getLong("observed_at"), recipient, rows.getBoolean("notice"), rows.getLong("rule_id")));
                     }
                 }
                 remove.executeBatch();
@@ -342,6 +360,7 @@ final class InGameAlerts {
         final long observedAt;
         final UUID recipient;
         final boolean notice;
+        final long ruleId;
 
         Alert(long incidentId, UUID machineId, String machineName, int dimension, int x, int y, int z,
             Kind kind, Change change, String detail, long observedAt) {
@@ -350,6 +369,12 @@ final class InGameAlerts {
 
         Alert(long incidentId, UUID machineId, String machineName, int dimension, int x, int y, int z,
             Kind kind, Change change, String detail, long observedAt, UUID recipient, boolean notice) {
+            this(incidentId, machineId, machineName, dimension, x, y, z, kind, change, detail, observedAt, recipient,
+                notice, 0);
+        }
+
+        Alert(long incidentId, UUID machineId, String machineName, int dimension, int x, int y, int z,
+            Kind kind, Change change, String detail, long observedAt, UUID recipient, boolean notice, long ruleId) {
             if (incidentId <= 0 || observedAt < 0 || (change != Change.STARTED && change != Change.RECOVERED)) {
                 throw new IllegalArgumentException("无效的游戏内通知事件");
             }
@@ -366,6 +391,7 @@ final class InGameAlerts {
             this.observedAt = observedAt;
             this.recipient = recipient;
             this.notice = notice;
+            this.ruleId = ruleId;
         }
     }
 }

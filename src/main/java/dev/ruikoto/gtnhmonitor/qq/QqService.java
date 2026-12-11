@@ -276,6 +276,11 @@ public final class QqService implements AutoCloseable {
         QqStore.removeAlertEvent(connection, eventId);
     }
 
+    /** 撤销指定规则尚未发送的通知，保留已完成的投递历史。 */
+    public void removeRuleDeliveries(Connection connection, long ruleId) throws SQLException {
+        QqStore.removeRuleDeliveries(connection, ruleId);
+    }
+
     public Health health() {
         return health;
     }

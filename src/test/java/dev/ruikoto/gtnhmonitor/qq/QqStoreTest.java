@@ -326,6 +326,39 @@ class QqStoreTest {
     }
 
     @Test
+    void revokingRuleDeliveriesCancelsQueuedRecoveriesAndShortFaultsWithoutAffectingOtherRules() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        Set<UUID> offline = Collections.emptySet();
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            long editedRule = 10;
+            assertTrue(recordCustom(c, config, 1, editedRule, null, "GROUP_ONLY", false, false, offline, "已发异常", START));
+            QqStore.Work sent = claim(c, config, offline, START + 10000);
+            assertNotNull(sent);
+            QqStore.finish(c, config.appId, sent, state(SendResult.State.SENT), START + 10001);
+            record(c, config, 1, MACHINE, START + 11000, RECOVERED);
+
+            assertTrue(recordCustom(c, config, 2, editedRule, null, "GROUP_ONLY", false, false, offline,
+                "已恢复待发", START + 12000));
+            assertTrue(recordCustom(c, config, 3, 20, null, "GROUP_ONLY", false, false, offline,
+                "保留同批规则", START + 12000));
+            record(c, config, 2, MACHINE, START + 13000, RECOVERED);
+            QqStore.prepare(c, config, offline, START + 13000);
+
+            QqStore.removeRuleDeliveries(c, editedRule);
+            assertNull(claim(c, config, offline, START + 21000));
+            QqStore.Work remaining = claim(c, config, offline, START + 22000);
+            assertNotNull(remaining);
+            assertTrue(remaining.content.contains("保留同批规则"));
+            assertFalse(remaining.content.contains("已恢复待发"));
+            QqStore.finish(c, config.appId, remaining, state(SendResult.State.SENT), START + 22001);
+            List<QqStore.Delivery> history = QqStore.deliveries(c, 1);
+            assertTrue(history.stream().anyMatch(d -> "FAULT".equals(d.kind) && "SENT".equals(d.status)));
+            assertTrue(history.stream().anyMatch(d -> "RECOVERY".equals(d.kind) && "CANCELLED".equals(d.status)));
+        }
+    }
+
+    @Test
     void noticeBatchIncludesEveryReminderWithoutReferringToFaultHistory() throws Exception {
         QqConfig config = config(QqConfig.Route.GROUP_ONLY);
         Set<UUID> offline = Collections.emptySet();
