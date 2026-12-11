@@ -683,6 +683,7 @@ final class RuntimeDashboard implements DashboardBackend {
         String name = trimRuleLabel(label, 80 - suffix.length()) + suffix;
         boolean alreadyRunning = machine.availability == MachineSnapshot.Availability.LOADED
             && machine.activity == MachineSnapshot.Activity.RUNNING;
+        runtime.ensureRuleMachine(machine);
         return MonitorHistory.createQuickAlertRule(sql, name,
             new MonitorHistory.AlertRuleTarget(id.toString(), trimRuleLabel(label, 128)), type,
             optionalLong(request.body, "threshold"), true, alreadyRunning,

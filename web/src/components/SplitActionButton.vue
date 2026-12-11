@@ -26,6 +26,12 @@ function positionPanel() {
   if (!menu?.matches(':popover-open') || !trigger) return
   const anchor = trigger.getBoundingClientRect()
   const pane = trigger.closest('.detail-pane')?.getBoundingClientRect()
+  const visibleTop = Math.max(0, pane?.top ?? 0)
+  const visibleBottom = Math.min(window.innerHeight, pane?.bottom ?? Infinity)
+  if (anchor.bottom <= visibleTop || anchor.top >= visibleBottom) {
+    close()
+    return
+  }
   const gap = 6
   const leftEdge = Math.max(0, pane?.left ?? 0) + gap
   const rightEdge = Math.min(document.documentElement.clientWidth, pane?.right ?? Infinity) - gap

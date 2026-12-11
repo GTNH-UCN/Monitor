@@ -103,7 +103,7 @@ class AlertRulesApiTest {
     }
 
     @Test
-    void quickEndpointUsesTheCanonicalPresetAndRequiresAnEnergyThresholdWhenApplicable() throws Exception {
+    void quickEndpointAcceptsANewMachineAndUsesTheCanonicalPreset() throws Exception {
         Path server = Files.createDirectory(base.resolve("server"));
         Path config = server.resolve("gtnhmonitor.json");
         Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
@@ -119,10 +119,6 @@ class AlertRulesApiTest {
             runtime.publish(new MachineSnapshot(machine, world, 0, 0, 60, 0, 43, "研磨机", "GtMachine",
                 MachineSnapshot.Availability.LOADED, MachineSnapshot.Activity.RUNNING, true, null,
                 MachineSnapshot.EnergyKind.EU, now, 1, 1, 1, 10, 40L, null));
-            MonitorRuntime.await(runtime.submit(() -> {
-                runtime.tickStorage(now);
-                return null;
-            }));
 
             JsonObject draft = new JsonObject();
             draft.addProperty("machineId", machine.toString());

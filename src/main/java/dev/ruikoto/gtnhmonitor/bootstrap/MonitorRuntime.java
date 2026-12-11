@@ -614,6 +614,11 @@ final class MonitorRuntime implements AutoCloseable {
         generation.incrementAndGet();
     }
 
+    /** 快捷创建在单写事务中使用实时机器；机器的第一条快照可能仍在等常规批次。 */
+    void ensureRuleMachine(MachineSnapshot machine) throws Exception {
+        requireDatabase().ensureRuleMachine(machine);
+    }
+
     /** 必须在单写线程（writer）内部调用，避免跨线程并发操作 SQLite 写连接。 */
     void refreshAlertRules() throws Exception {
         alertRules = requireDatabase().execute(sql -> {
@@ -621,12 +626,12 @@ final class MonitorRuntime implements AutoCloseable {
             Map<Long, AlertRule> byId = rulesById(current);
             MonitorDatabase.transact(sql, () -> {
                 for (RuleAlertEvents.Event event : RuleAlertEvents.inWorld(sql, worldId, false)) {
-                    if (event.detached) continue;
+                    if (event.detached || event.legacyDelivery()) continue;
                     AlertRule rule = byId.get(event.ruleId);
                     boolean sameScope = rule != null && rule.enabled && sameRecipient(event, rule);
                     boolean cancelQq = event.qqStarted && (!sameScope || !rule.notifyQq || !event.qqMode.equals(rule.qqMode));
                     boolean cancelGame = event.chatStarted && (!sameScope || !rule.notifyGame);
-                    if (cancelQq) qq.removeFault(sql, event.id);
+                    if (cancelQq) qq.removeAlertEvent(sql, event.id);
                     if (cancelGame) {
                         InGameAlerts.cancelRule(sql, event.id);
                         InGameAlerts.removeIncident(sql, event.id);
@@ -654,7 +659,6 @@ final class MonitorRuntime implements AutoCloseable {
                 if (event.incident != null) foldFault(legacy, new FaultObservation(event.machine, 1, 0, now,
                     Change.REMOVED, event.kind, null));
             }
-            Set<Long> linked = new LinkedHashSet<>();
             alertEvaluator.restoreState(legacy, alertRules, live, now, (machine, rule, observation) -> {
                 db.recordCustomAlert(observation, (connection, incident, event) -> {
                     qq.removeFault(connection, incident);
@@ -662,10 +666,9 @@ final class MonitorRuntime implements AutoCloseable {
                 });
             }, (machineId, rule, kind) -> {
                 long incident = RuleAlertEvents.openIncident(sql, machineId, kind);
-                boolean inheritedDelivery = linked.add(incident);
-                long id = inheritedDelivery ? incident : MonitorDatabase.nextAlertEventId(sql);
-                if (!inheritedDelivery) MonitorDatabase.reserveAlertEventId(sql, id);
-                RuleAlertEvents.add(sql, id, rule, machineId, kind, incident, false, inheritedDelivery, inheritedDelivery);
+                long id = MonitorDatabase.nextAlertEventId(sql);
+                MonitorDatabase.reserveAlertEventId(sql, id);
+                RuleAlertEvents.add(sql, id, rule, machineId, kind, incident, false, false, false);
             });
             alertEvaluator.restoreActive(stored, rulesById(alertRules));
             return null;
@@ -933,6 +936,7 @@ final class MonitorRuntime implements AutoCloseable {
                 ruleChatMessage(id, machine, name, rule.name, event, recipient, notice), rule.oneShot,
                 recipient == null ? publicChatOnline : online, event.observedAt);
             if (rule.oneShot && !queuedQq && !queuedChat) return false;
+            db.ensureRuleMachine(machine);
             MonitorDatabase.reserveAlertEventId(sql, id);
             Long incident = null;
             if (!notice) {
@@ -971,7 +975,7 @@ final class MonitorRuntime implements AutoCloseable {
     private void closeRuleEvent(MonitorDatabase db, MachineSnapshot machine, AlertRule rule, FaultObservation event,
         RuleAlertEvents.Event stored) throws Exception {
         boolean closed = db.execute(sql -> MonitorDatabase.transact(sql, () -> {
-            if (!stored.detached) {
+            if (!stored.detached && !stored.legacyDelivery()) {
                 boolean recovered = event.change == Change.RECOVERED && machine != null && rule != null && rule.enabled;
                 boolean sameScope = recovered && sameRecipient(stored, rule);
                 if (stored.qqStarted) {
@@ -979,22 +983,35 @@ final class MonitorRuntime implements AutoCloseable {
                         qq.recordCustomAlert(sql, ruleQqMessage(stored.id, machine, resolveMachineName(machine),
                             null, event), stored.ruleId, stored.player, stored.qqMode, stored.incident == null, false);
                     } else {
-                        qq.removeFault(sql, stored.id);
+                        qq.removeAlertEvent(sql, stored.id);
                     }
                 }
                 if (stored.chatStarted) {
-                    boolean started = !Objects.equals(stored.incident, stored.id) || InGameAlerts.consumeActive(sql, stored.id);
-                    if (started && sameScope && stored.incident != null && rule.notifyGame
+                    if (stored.chatDispatched && sameScope && stored.incident != null && rule.notifyGame
                         && !MonitorHistory.isSilenced(sql, event.machineId, event.kind, event.observedAt)) {
                         InGameAlerts.queueRule(sql, ruleChatMessage(stored.id, machine, resolveMachineName(machine),
                             rule.name, event, stored.player, false), false, online, event.observedAt);
-                    } else if (!recovered) {
+                    } else if (!recovered || stored.incident != null) {
                         InGameAlerts.cancelRule(sql, stored.id);
                     }
                 }
             }
             if (!RuleAlertEvents.end(sql, stored)) return false;
-            db.recordCustomAlert(event, (connection, incident, observation) -> {});
+            db.recordCustomAlert(event, (connection, incident, observation) -> {
+                // 升级前的投递只认共同的故障编号，最后一个匹配规则结束时才收敛。
+                if (observation.change != Change.RECOVERED || machine == null) {
+                    qq.removeAlertEvent(connection, incident);
+                    InGameAlerts.removeIncident(connection, incident);
+                    return;
+                }
+                String name = resolveMachineName(machine);
+                qq.recordFault(connection, ruleQqMessage(incident, machine, name, null, observation));
+                if (InGameAlerts.consumeActive(connection, incident)
+                    && !MonitorHistory.isSilenced(connection, observation.machineId, observation.kind, observation.observedAt)) {
+                    InGameAlerts.queueRule(connection, ruleChatMessage(incident, machine, name, null, observation,
+                        null, false), false, publicChatOnline, observation.observedAt);
+                }
+            });
             return true;
         }));
         if (closed) publishRuleFault(event);

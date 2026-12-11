@@ -1246,6 +1246,17 @@ test('机器详情下拉菜单锚定按钮，支持图标提示和耗能阈值�
   await expect(hide).toHaveText('')
   await hide.hover()
   expect(await hide.evaluate(el => getComputedStyle(el, '::after').content)).toContain('隐藏此机器')
+
+  await page.setViewportSize({ width: 1280, height: 560 })
+  await conditions.click()
+  await expect(options).toBeVisible()
+  await detail.evaluate(el => { el.scrollTop = el.scrollHeight })
+  await expect.poll(() => detail.evaluate(el => {
+    const actions = el.querySelector('.location-card .action-row')
+    return actions != null && actions.getBoundingClientRect().bottom <= el.getBoundingClientRect().top
+  })).toBe(true)
+  await expect(options).toBeHidden()
+
   await page.setViewportSize({ width: 360, height: 740 })
   for (const [buttonName, panelName] of [['更多传送操作', '传送操作'], ['选择提醒触发条件', '触发条件']]) {
     await detail.getByRole('button', { name: buttonName }).click()
@@ -1661,7 +1672,10 @@ test('一键定位附近机器支持 4/8/16/32 格筛选、距离排序、离线
   }
   const far25 = {
     ...machine, machineId: '44444444-4444-4444-8444-000000000003',
-    name: '远处高炉', dimension: 0, x: 125, y: 64, z: 200, availability: 'LOADED', activity: 'RUNNING',
+    metaId: 302, name: '远处高炉', dimension: 0, x: 125, y: 64, z: 200, availability: 'LOADED', activity: 'RUNNING',
+  }
+  const far30 = {
+    ...far25, machineId: '44444444-4444-4444-8444-000000000005', name: '更远高炉', x: 130,
   }
   const otherDim = {
     ...machine, machineId: '44444444-4444-4444-8444-000000000004',
@@ -1671,7 +1685,7 @@ test('一键定位附近机器支持 4/8/16/32 格筛选、距离排序、离线
   let online = false
   let playerX = 100
   await page.route(url => url.pathname === '/api/v1/machines', route =>
-    route.fulfill({ json: { items: [far25, mid10, near3, otherDim] } }))
+    route.fulfill({ json: { items: [far25, mid10, near3, otherDim, far30] } }))
   await page.route('**/api/v1/me/location', route => {
     if (!online) {
       return route.fulfill({ status: 409, json: { code: 'player_offline', message: '当前绑定游戏角色不在线，无法获取位置' } })
@@ -1734,7 +1748,9 @@ test('一键定位附近机器支持 4/8/16/32 格筛选、距离排序、离线
   await page.getByRole('button', { name: '附近机器' }).click()
   await expect(bar).toContainText('主世界')
   await bar.getByRole('button', { name: '32 格', exact: true }).click()
-  await expect(page.locator('.machine-card .card-name')).toHaveText(['近处蒸馏塔', '中距离心机', '远处高炉'])
+  await expect(page.locator('.model-groups > :first-child .card-name')).toHaveText(['近处蒸馏塔', '中距离心机'])
+  await page.getByRole('button', { name: /远处高炉.*2 台/ }).click()
+  await expect(page.locator('.machine-card .card-name')).toHaveText(['近处蒸馏塔', '中距离心机', '远处高炉', '更远高炉'])
 })
 
 test('清除筛选后忽略在途定位，并可以重新查找附近机器', async ({ page }) => {

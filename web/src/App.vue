@@ -533,11 +533,17 @@ const groupedMachines = computed<ModelBucket[]>(() => {
 const groupedRenderSections = computed(() => {
   const all = groupedMachines.value
   if (isDistanceOrder.value) {
-    return [{
-      key: 'distance',
-      groups: all.filter(b => b.items.length > 1),
-      singles: all.filter(b => b.items.length === 1),
-    }]
+    const sections: { key: string; groups: ModelBucket[]; singles: ModelBucket[] }[] = []
+    for (const bucket of all) {
+      if (bucket.items.length > 1) {
+        sections.push({ key: `group:${bucket.key}`, groups: [bucket], singles: [] })
+      } else {
+        const last = sections.at(-1)
+        if (last && !last.groups.length) last.singles.push(bucket)
+        else sections.push({ key: `singles:${bucket.key}`, groups: [], singles: [bucket] })
+      }
+    }
+    return sections
   }
   return [
     {

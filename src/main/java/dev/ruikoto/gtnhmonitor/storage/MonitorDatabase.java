@@ -176,6 +176,17 @@ public final class MonitorDatabase implements AutoCloseable {
         recordSnapshots(Collections.singletonList(snapshot), 5_000L);
     }
 
+    /** 补写已发布但尚未经过常规批次的机器，使规则及故障能在同一事务中引用它。 */
+    public void ensureRuleMachine(MachineSnapshot snapshot) throws SQLException {
+        try (PreparedStatement query = connection.prepareStatement("SELECT 1 FROM machines WHERE machine_id=?")) {
+            query.setString(1, snapshot.machineId.toString());
+            try (ResultSet row = query.executeQuery()) {
+                if (row.next()) return;
+            }
+        }
+        recordSnapshot(snapshot);
+    }
+
     /** 批量保存最新快照、状态变化和可观测时长。仅在存储线程调用。 */
     public void recordSnapshots(List<MachineSnapshot> observations, long maxObservedGapMs) throws SQLException {
         if (maxObservedGapMs < 1 || maxObservedGapMs > 60_000) {

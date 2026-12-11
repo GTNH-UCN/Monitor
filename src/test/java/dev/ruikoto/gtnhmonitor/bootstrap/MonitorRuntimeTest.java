@@ -635,6 +635,80 @@ class MonitorRuntimeTest {
         }
     }
 
+    @Test
+    void modelRuleCanTriggerOnMachinesBeyondTheFirstSnapshotBatch() throws Exception {
+        Path server = Files.createDirectory(base.resolve("new-rule-machine-batch"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runStorageTick(runtime, now);
+            MonitorRuntime.await(runtime.write(sql -> {
+                MonitorHistory.createAlertRule(sql, "待机故障", "MODEL", "meta:301", null, "PROLONGED_IDLE",
+                    0, null, true, false, UUID.randomUUID(), now);
+                runtime.refreshAlertRules();
+                return null;
+            }));
+            int machineCount = 513;
+            for (int i = 0; i < machineCount; i++) {
+                MachineSnapshot machine = machine(world, i, now + 1000);
+                runtime.publish(withActivity(machine, Activity.IDLE, now + 1000, machine.sequence, machine.gameTick));
+            }
+            runStorageTick(runtime, now + 1000);
+            assertEquals(machineCount, runtime.read(sql -> MonitorHistory.activeKinds(sql, world)).size());
+        }
+    }
+
+    @Test
+    void privateGameRecoveryRequiresTheStartToHaveReachedTheGameQueue() throws Exception {
+        Path server = Files.createDirectory(base.resolve("rule-game-recovery"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        UUID owner = UUID.randomUUID();
+        UUID player = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot machine = machine(world, 0, now);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.setOnline(Collections.singleton(UUID.randomUUID()));
+            runtime.publish(machine);
+            runStorageTick(runtime, now);
+            MonitorRuntime.await(runtime.write(sql -> {
+                addRuleCreator(sql, owner, player);
+                MonitorHistory.createAlertRule(sql, "个人停机故障", "MACHINE", Collections.singletonList(
+                    new MonitorHistory.AlertRuleTarget(machine.machineId.toString(), null)), "STOPPED_RUNNING",
+                    0, null, true, new MonitorHistory.AlertDelivery(false, true, "SELF", "PRIVATE_ONLY", "FAULT", false),
+                    owner, now);
+                runtime.refreshAlertRules();
+                return null;
+            }));
+            runtime.publish(withActivity(machine, Activity.IDLE, now + 1000, 2L, 2L));
+            runStorageTick(runtime, now + 1000);
+            assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
+
+            runtime.setOnline(Collections.singleton(player));
+            runtime.publish(withActivity(machine, Activity.RUNNING, now + 2000, 3L, 3L));
+            runStorageTick(runtime, now + 2000);
+            assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
+
+            runtime.publish(withActivity(machine, Activity.IDLE, now + 3000, 4L, 4L));
+            runStorageTick(runtime, now + 3000);
+            java.util.List<InGameAlerts.Alert> started = runtime.inGameAlerts().drainPending();
+            assertEquals(1, started.size());
+            assertEquals(FaultObservation.Change.STARTED, started.get(0).change);
+            runtime.publish(withActivity(machine, Activity.RUNNING, now + 4000, 5L, 5L));
+            runStorageTick(runtime, now + 4000);
+            java.util.List<InGameAlerts.Alert> recovered = runtime.inGameAlerts().drainPending();
+            assertEquals(1, recovered.size());
+            assertEquals(FaultObservation.Change.RECOVERED, recovered.get(0).change);
+        }
+    }
+
     private static void addRuleCreator(Connection connection, UUID account, UUID player) throws Exception {
         try (PreparedStatement insert = connection.prepareStatement(
             "INSERT INTO web_accounts(id,username,password,player_id) VALUES(?,?,'test',?)")) {

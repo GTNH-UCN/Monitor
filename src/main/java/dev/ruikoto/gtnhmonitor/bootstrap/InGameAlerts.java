@@ -169,10 +169,14 @@ final class InGameAlerts {
                         remove.setLong(1, rows.getLong("rowid"));
                         remove.addBatch();
                         if (MonitorHistory.isSilenced(connection, machine, kind, now)) continue;
-                        alerts.add(new Alert(rows.getLong("event_id"), machine, rows.getString("name"),
+                        Alert alert = new Alert(rows.getLong("event_id"), machine, rows.getString("name"),
                             rows.getInt("dimension"), rows.getInt("x"), rows.getInt("y"), rows.getInt("z"), kind,
                             Change.valueOf(rows.getString("change")), rows.getString("detail"),
-                            rows.getLong("observed_at"), recipient, rows.getBoolean("notice")));
+                            rows.getLong("observed_at"), recipient, rows.getBoolean("notice"));
+                        if (!alert.notice && alert.change == Change.STARTED) {
+                            RuleAlertEvents.markChatDispatched(connection, alert.incidentId);
+                        }
+                        alerts.add(alert);
                     }
                 }
                 remove.executeBatch();

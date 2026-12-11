@@ -304,6 +304,54 @@ class QqStoreTest {
     }
 
     @Test
+    void cancellingLegacyRuleEventKeepsOtherRulesQueuedAgainstTheSameFault() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        Set<UUID> offline = Collections.emptySet();
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            // 升级前规则直接用网页故障编号投递，没有独立的规则编号。
+            assertTrue(QqStore.recordFault(c, config, new QqFault(1, MACHINE, "旧规则机器", 0, -1, 62, 13,
+                FaultObservation.Kind.STOPPED_RUNNING, STARTED, START, true), START));
+            assertTrue(recordCustom(c, config, 2, 5, null, "GROUP_ONLY", false, false, offline, "仍启用的规则", START));
+            QqStore.associateCustomFault(c, 2, 1);
+
+            QqStore.removeAlertEvent(c, 1);
+            assertNull(claim(c, config, offline, START + 10000));
+            QqStore.Work remaining = claim(c, config, offline, START + 10001);
+            assertNotNull(remaining);
+            assertTrue(remaining.content.contains("仍启用的规则"));
+            assertFalse(remaining.content.contains("旧规则机器"));
+            QqStore.finish(c, config.appId, remaining, state(SendResult.State.SENT), START + 10002);
+        }
+    }
+
+    @Test
+    void noticeBatchIncludesEveryReminderWithoutReferringToFaultHistory() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        Set<UUID> offline = Collections.emptySet();
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            for (int id = 1; id <= 9; id++) {
+                assertTrue(recordCustom(c, config, id, id, null, "GROUP_ONLY", true, true, offline, "提醒" + id, START));
+            }
+
+            QqStore.Work first = claim(c, config, offline, START + 10000);
+            assertNotNull(first);
+            assertTrue(first.content.contains("机器通知（8 条）"));
+            for (int id = 1; id <= 8; id++) assertTrue(first.content.contains("提醒" + id));
+            assertFalse(first.content.contains("另有"));
+            QqStore.finish(c, config.appId, first, state(SendResult.State.SENT), START + 10001);
+
+            QqStore.Work next = claim(c, config, offline, START + 10002);
+            assertNotNull(next);
+            assertTrue(next.content.contains("提醒9"));
+            assertFalse(next.content.contains("另有"));
+            QqStore.finish(c, config.appId, next, state(SendResult.State.SENT), START + 10003);
+            assertNull(claim(c, config, offline, START + 10004));
+        }
+    }
+
+    @Test
     void expiredUnpreparedBatchReportsExpiryInsteadOfNoTargets() throws Exception {
         try (Connection c = database()) {
             QqConfig config = config(QqConfig.Route.GROUP_ONLY);

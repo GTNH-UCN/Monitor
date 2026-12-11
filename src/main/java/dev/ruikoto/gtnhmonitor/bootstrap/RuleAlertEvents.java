@@ -90,11 +90,21 @@ final class RuleAlertEvents {
 
     static void disableDeliveries(Connection connection, Event event, boolean qq, boolean game) throws SQLException {
         try (PreparedStatement sql = connection.prepareStatement(
-            "UPDATE active_rule_alerts SET qq_started=qq_started AND NOT ?,chat_started=chat_started AND NOT ?"
+            "UPDATE active_rule_alerts SET qq_started=qq_started AND NOT ?,"
+                + " chat_started=CASE WHEN ? THEN 0 ELSE chat_started END"
                 + " WHERE event_id=?")) {
             sql.setBoolean(1, qq);
             sql.setBoolean(2, game);
             sql.setLong(3, event.id);
+            sql.executeUpdate();
+        }
+    }
+
+    /** 标记已从持久队列交给游戏线程的异常。只在这之后生成游戏内恢复通知。 */
+    static void markChatDispatched(Connection connection, long eventId) throws SQLException {
+        try (PreparedStatement sql = connection.prepareStatement("UPDATE active_rule_alerts SET chat_started=2"
+            + " WHERE event_id=? AND chat_started=1 AND incident_id IS NOT NULL AND detached=0")) {
+            sql.setLong(1, eventId);
             sql.executeUpdate();
         }
     }
@@ -128,6 +138,7 @@ final class RuleAlertEvents {
         final UUID player;
         final boolean qqStarted;
         final boolean chatStarted;
+        final boolean chatDispatched;
 
         Event(ResultSet row) throws SQLException {
             id = row.getLong("event_id");
@@ -142,7 +153,13 @@ final class RuleAlertEvents {
             String playerId = row.getString("player_id");
             player = playerId == null ? null : UUID.fromString(playerId);
             qqStarted = row.getBoolean("qq_started");
-            chatStarted = row.getBoolean("chat_started");
+            int chatState = row.getInt("chat_started");
+            chatStarted = chatState > 0;
+            chatDispatched = chatState == 2;
+        }
+
+        boolean legacyDelivery() {
+            return incident != null && incident == id;
         }
 
         private static Long nullableLong(ResultSet row, String name) throws SQLException {

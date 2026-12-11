@@ -271,6 +271,11 @@ public final class QqService implements AutoCloseable {
         QqStore.removeFault(connection, incidentId);
     }
 
+    /** 撤销单条规则事件的发送和恢复，不影响关联同一网页故障的其他规则。 */
+    public void removeAlertEvent(Connection connection, long eventId) throws SQLException {
+        QqStore.removeAlertEvent(connection, eventId);
+    }
+
     public Health health() {
         return health;
     }

@@ -35,6 +35,7 @@ public final class QqStore {
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final long CHALLENGE_MS = 10 * 60000L;
     private static final int MAX_FAULTS_PER_BATCH = 512;
+    private static final int MAX_MESSAGE_LINES = 8;
     private static final int MAX_PRIVATE_TARGETS = 256;
     private static final int MAX_GROUP_TARGETS = 32;
     private static final String TERMINAL_PHASES = "('DONE','CANCELLED','EXPIRED')";
@@ -421,7 +422,7 @@ public final class QqStore {
             + " AND route=? AND personal_player IS ? AND is_notice=? AND send_at>=? AND expires>?"
             + " AND (SELECT COUNT(*) FROM qq_faults f WHERE f.batch=b.id)<?"
             + " ORDER BY id DESC LIMIT 1", config.appId, route, personalPlayer, notice, fault.observedAt, now,
-            MAX_FAULTS_PER_BATCH);
+            notice ? MAX_MESSAGE_LINES : MAX_FAULTS_PER_BATCH);
         if (batch == 0) {
             // 存储不可用或 QQ 长时间离线时限制未发送批次，避免故障风暴占满监控数据库。
             if (number(connection, "SELECT COUNT(*) FROM qq_batches WHERE app=? AND phase NOT IN " + TERMINAL_PHASES,
@@ -445,6 +446,10 @@ public final class QqStore {
     static void removeFault(Connection connection, long incidentId) throws SQLException {
         execute(connection, "UPDATE qq_faults SET removed=1,recovery_allowed=0"
             + " WHERE incident_id=? OR projected_incident=?", incidentId, incidentId);
+    }
+
+    static void removeAlertEvent(Connection connection, long eventId) throws SQLException {
+        execute(connection, "UPDATE qq_faults SET removed=1,recovery_allowed=0 WHERE incident_id=?", eventId);
     }
 
     static void associateCustomFault(Connection connection, long eventId, long incidentId) throws SQLException {
@@ -836,21 +841,23 @@ public final class QqStore {
         List<Incident> result = new ArrayList<>();
         // 待发期间可能已补齐部分工具，领取时以当前故障记录为准。
         try (PreparedStatement query = query(connection, "SELECT f.incident_id,f.machine,f.name,f.dimension,f.x,f.y,f.z,"
-            + " f.kind,coalesce(i.gt_reason,f.detail),f.started,f.recovered,f.alert_rule_id"
+            + " f.kind,coalesce(i.gt_reason,f.detail),f.started,f.recovered,f.alert_rule_id,f.removed"
             + " FROM qq_delivery d JOIN qq_delivery_faults df ON df.delivery=d.id"
             + " JOIN qq_faults f ON f.app=d.app AND f.incident_id=df.incident_id"
             + " LEFT JOIN fault_incidents i ON i.id=f.incident_id AND f.kind='MAINTENANCE_FAILURE'"
-            + " WHERE d.id=? AND df.state NOT IN ('MUTED','PRIVATE_HANDLED')"
-            + " AND (f.alert_rule_id=0 OR f.removed=0) ORDER BY f.incident_id", deliveryId);
+            + " WHERE d.id=? AND df.state NOT IN ('MUTED','PRIVATE_HANDLED') ORDER BY f.incident_id", deliveryId);
             ResultSet rows = query.executeQuery()) {
             while (rows.next()) {
                 String reason = rows.getString(9);
                 Long recovered = rows.getObject(11) == null ? null : rows.getLong(11);
                 long ruleId = rows.getLong(12);
+                FaultObservation.Kind kind = FaultObservation.Kind.valueOf(rows.getString(8));
+                // 旧规则尚无规则编号，但其故障类别与原生故障隔离。
+                if (rows.getBoolean(13) && (ruleId != 0 || kind.isCustomAlert())) continue;
                 String detail = ruleId != 0 || MaintenanceDetail.isToolDetail(reason) ? reason : null;
                 result.add(new Incident(
                     rows.getLong(1), UUID.fromString(rows.getString(2)), rows.getString(3), rows.getInt(4),
-                    rows.getInt(5), rows.getInt(6), rows.getInt(7), FaultObservation.Kind.valueOf(rows.getString(8)),
+                    rows.getInt(5), rows.getInt(6), rows.getInt(7), kind,
                     detail == null ? null : cleanText(detail, 80), rows.getLong(10), recovered, ruleId));
             }
         }
@@ -977,7 +984,7 @@ public final class QqStore {
         else title = recovered == incidents.size() ? "短时故障已恢复" : "机器故障";
         StringBuilder text = new StringBuilder("【").append(cleanText(server, 40)).append("】").append(title);
         if (incidents.size() > 1) text.append("（").append(incidents.size()).append(" 条）");
-        for (int index = 0; index < Math.min(8, incidents.size()); index++) {
+        for (int index = 0; index < Math.min(MAX_MESSAGE_LINES, incidents.size()); index++) {
             Incident incident = incidents.get(index);
             text.append('\n').append(incident.name).append(" · ").append(faultKindLabel(incident.kind));
             if (!recovery && incident.detail != null && !incident.detail.isEmpty()) {
@@ -988,7 +995,9 @@ public final class QqStore {
                 .append(WHEN.format(Instant.ofEpochMilli(recovery ? incident.recovered : incident.started)));
             if (!recovery && incident.recovered != null) text.append(" · 已恢复");
         }
-        if (incidents.size() > 8) text.append("\n另有 ").append(incidents.size() - 8).append(" 条，请查看监控网页");
+        if (incidents.size() > MAX_MESSAGE_LINES) {
+            text.append("\n另有 ").append(incidents.size() - MAX_MESSAGE_LINES).append(" 条，请查看监控网页");
+        }
         return text.toString();
     }
 

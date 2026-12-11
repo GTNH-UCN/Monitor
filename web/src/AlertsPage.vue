@@ -404,7 +404,7 @@ function submit() {
     <div class="page-header">
       <div>
         <h1>通知规则</h1>
-        <p class="page-header-sub">个人规则仅创建者和管理员可管理，全员规则由已绑定游戏账号的成员共同管理。</p>
+        <p class="page-header-sub">完成 Minecraft 和 QQ 绑定后，成员可以共同管理全员规则。个人规则仅创建者和管理员可管理。</p>
       </div>
       <span class="count-chip">{{ rules.length }} 条规则</span>
     </div>
