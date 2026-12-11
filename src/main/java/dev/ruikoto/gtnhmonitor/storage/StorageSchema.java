@@ -7,7 +7,7 @@ import java.sql.Statement;
 
 final class StorageSchema {
 
-    static final int VERSION = 5;
+    static final int VERSION = 6;
 
     private StorageSchema() {}
 
@@ -34,9 +34,24 @@ final class StorageSchema {
                 if (version < 3) versionThree(sql);
                 if (version < 4) versionFour(sql);
                 if (version < 5) versionFive(sql);
+                if (version < 6) versionSix(sql);
                 sql.execute("PRAGMA user_version=" + VERSION);
             });
         }
+    }
+
+    private static void versionSix(Statement sql) throws SQLException {
+        sql.execute("ALTER TABLE alert_rules ADD COLUMN notify_game INTEGER NOT NULL DEFAULT 1");
+        sql.execute("UPDATE alert_rules SET notify_game=notify_qq");
+        sql.execute("ALTER TABLE alert_rules ADD COLUMN recipient_scope TEXT NOT NULL DEFAULT 'ALL'"
+            + " CHECK(recipient_scope IN ('SELF','ALL'))");
+        sql.execute("ALTER TABLE alert_rules ADD COLUMN qq_mode TEXT NOT NULL DEFAULT 'INHERIT'"
+            + " CHECK(qq_mode IN ('INHERIT','PREFER_PRIVATE','PRIVATE_ONLY','GROUP_ONLY'))");
+        sql.execute("ALTER TABLE alert_rules ADD COLUMN category TEXT NOT NULL DEFAULT 'FAULT'"
+            + " CHECK(category IN ('NOTICE','FAULT'))");
+        sql.execute("ALTER TABLE alert_rules ADD COLUMN one_shot INTEGER NOT NULL DEFAULT 0");
+        sql.execute("ALTER TABLE alert_rules ADD COLUMN quick INTEGER NOT NULL DEFAULT 0");
+        sql.execute("ALTER TABLE alert_rules ADD COLUMN armed_at_creation INTEGER NOT NULL DEFAULT 0");
     }
 
     private static void versionFive(Statement sql) throws SQLException {

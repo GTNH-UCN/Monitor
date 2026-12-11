@@ -511,8 +511,8 @@
 }
 
 .machine-collection[data-layout=grid] {
-  grid-template-columns: repeat(auto-fill, minmax(min(264px, 100%), 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
+  padding: 10px;
 }
 
 .machine-card-wrap {
@@ -577,16 +577,19 @@
 
 /* 网格模式内部排版 */
 .machine-collection[data-layout=grid] .machine-card {
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto;
-  padding: 12px 12px 11px 14px;
+  justify-content: stretch;
+  padding: 8px 9px 8px 10px;
+  gap: 7px;
 }
 
 .card-head {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  gap: 12px;
+  gap: 8px;
   align-items: center;
-  padding-right: 26px;
+  padding-right: 25px;
 }
 
 .card-title-group {
@@ -659,18 +662,29 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding-top: 8px;
+  gap: 6px;
+  padding-top: 6px;
   border-top: 1px solid var(--line);
 }
 
 .card-telemetry {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px 6px;
   min-width: 0;
   flex: 1;
+  flex-wrap: wrap;
   justify-content: flex-end;
+}
+
+.card-telemetry .card-energy {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.card-telemetry .card-progress {
+  min-width: 54px;
 }
 
 .card-energy {
@@ -733,6 +747,11 @@
 .machine-collection[data-layout=list] .favorite-btn {
   top: 50%;
   transform: translateY(-50%);
+}
+
+.machine-collection[data-layout=grid] .favorite-btn {
+  top: 6px;
+  right: 5px;
 }
 
 .favorite-btn:hover:not(:disabled) {
@@ -854,12 +873,23 @@
 }
 
 .location-card {
+  position: relative;
   display: grid;
   gap: 10px;
   padding: 11px 12px;
   border-radius: var(--radius-sm);
   background: var(--surface-2);
   border: 1px solid var(--line);
+}
+
+.quick-alert-feedback {
+  font-size: 12px;
+}
+
+.machine-hide-button {
+  width: 34px;
+  min-height: 32px;
+  padding: 0;
 }
 
 .position-line {

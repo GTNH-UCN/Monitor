@@ -299,9 +299,9 @@ final class DashboardApi {
     }
 
     private static boolean etagCacheablePath(String path) {
-        // 仅对非凭据类只读数据接口启用 ETag / 304；/auth/me、/me/location、/admin/sessions 等敏感接口严格保持 no-store。
+        // 含个人规则或账户敏感信息的接口保持 no-store。
         return path.matches("/overview|/statistics|/faults(?:/[^/]+)?|/machines(?:/[^/]+(?:/history)?)?|"
-            + "/groups|/silences|/hidden|/me/favorites|/alert-rules|/admin/health|/admin/coverage");
+            + "/groups|/silences|/hidden|/me/favorites|/admin/health|/admin/coverage");
     }
 
     private static boolean guestRead(String method, String path) {

@@ -14,6 +14,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -129,13 +130,16 @@ public final class QqStore {
             sql.execute("CREATE TABLE IF NOT EXISTS qq_gateway_state (app TEXT PRIMARY KEY,"
                 + " session_id TEXT NOT NULL, sequence INTEGER NOT NULL)");
             sql.execute("CREATE TABLE IF NOT EXISTS qq_batches (id INTEGER PRIMARY KEY, app TEXT NOT NULL,"
-                + " phase TEXT NOT NULL, route TEXT NOT NULL, send_at INTEGER NOT NULL, expires INTEGER NOT NULL)");
+                + " phase TEXT NOT NULL, route TEXT NOT NULL, send_at INTEGER NOT NULL, expires INTEGER NOT NULL,"
+                + " personal_player TEXT, is_notice INTEGER NOT NULL DEFAULT 0)");
             sql.execute("CREATE INDEX IF NOT EXISTS qq_batch_due ON qq_batches(app,phase,send_at,id)");
             sql.execute("CREATE TABLE IF NOT EXISTS qq_faults (incident_id INTEGER NOT NULL, app TEXT NOT NULL,"
                 + " batch INTEGER NOT NULL REFERENCES qq_batches(id), machine TEXT NOT NULL, name TEXT NOT NULL,"
                 + " dimension INTEGER NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL,"
                 + " kind TEXT NOT NULL, detail TEXT, started INTEGER NOT NULL, recovered INTEGER,"
                 + " recovery_allowed INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0,"
+                + " alert_rule_id INTEGER NOT NULL DEFAULT 0, tracks_recovery INTEGER NOT NULL DEFAULT 1,"
+                + " projected_incident INTEGER,"
                 + " PRIMARY KEY(app,incident_id))");
             sql.execute("CREATE INDEX IF NOT EXISTS qq_fault_batch ON qq_faults(batch,incident_id)");
             sql.execute("CREATE INDEX IF NOT EXISTS qq_recoverable ON qq_faults(app,recovered)"
@@ -163,7 +167,16 @@ public final class QqStore {
         ensureColumn(connection, "qq_challenges", "alternate_alias", "TEXT");
         ensureColumn(connection, "qq_faults", "removed", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn(connection, "qq_faults", "detail", "TEXT");
+        ensureColumn(connection, "qq_faults", "alert_rule_id", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn(connection, "qq_faults", "tracks_recovery", "INTEGER NOT NULL DEFAULT 1");
+        ensureColumn(connection, "qq_faults", "projected_incident", "INTEGER");
+        ensureColumn(connection, "qq_batches", "personal_player", "TEXT");
+        ensureColumn(connection, "qq_batches", "is_notice", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn(connection, "qq_dispatch", "reservation", "INTEGER");
+        try (Statement sql = connection.createStatement()) {
+            sql.execute("CREATE INDEX IF NOT EXISTS qq_fault_projection ON qq_faults(projected_incident)"
+                + " WHERE projected_incident IS NOT NULL");
+        }
     }
 
     private static void ensureColumn(Connection connection, String table, String column, String definition)
@@ -368,41 +381,75 @@ public final class QqStore {
     static boolean recordFault(Connection connection, QqConfig config, QqFault fault, long now, boolean allowSending)
         throws SQLException {
         if (fault.change == FaultObservation.Change.RECOVERED) {
-            // 停用或更换账号期间也必须结束原关联，且只为仍启用的当前账号排队恢复。
-            execute(connection, "UPDATE qq_faults SET recovered=?,recovery_allowed=CASE WHEN app=? AND ? THEN 1 ELSE 0 END"
-                + " WHERE incident_id=? AND removed=0 AND recovered IS NULL", fault.observedAt, config.appId,
-                allowSending && config.sendRecovery, fault.incidentId);
+            recordRecovery(connection, config, fault, allowSending);
             return true;
         }
         if (!allowSending) return true;
-        if ((!fault.bypassAllowedFilter && !config.allowedFaultKinds.contains(fault.kind))
-            || number(connection, "SELECT 1 FROM qq_faults WHERE app=? AND incident_id=?", config.appId,
-                fault.incidentId) != 0) return true;
+        if (!fault.bypassAllowedFilter && !config.allowedFaultKinds.contains(fault.kind)) return true;
+        if (fault.observedAt + config.queueMaxAgeMinutes * 60000L <= now) return true;
+        return queueStart(connection, config, fault, now, config.route.name(), null, false, 0, true);
+    }
+
+    static boolean recordCustomAlert(Connection connection, QqConfig config, QqFault event, long now,
+        boolean allowSending, long ruleId, UUID personalPlayer, String qqMode, boolean notice, boolean oneShot,
+        Set<UUID> online) throws SQLException {
+        if (event.change == FaultObservation.Change.RECOVERED) {
+            recordRecovery(connection, config, event, allowSending);
+            return true;
+        }
+        if (!allowSending || event.observedAt + config.queueMaxAgeMinutes * 60000L <= now) return false;
+        String route = "INHERIT".equals(qqMode) ? config.route.name() : "RULE_" + qqMode;
+        if (oneShot && !hasReachableTarget(connection, config.appId, route, personalPlayer, online)) return false;
+        return queueStart(connection, config, event, now, route, personalPlayer, notice, ruleId, !notice && !oneShot);
+    }
+
+    private static void recordRecovery(Connection connection, QqConfig config, QqFault event, boolean allowSending)
+        throws SQLException {
+        // 停用或更换账号期间也结束原关联，仅为仍启用的当前账号排队恢复。
+        execute(connection, "UPDATE qq_faults SET recovered=?,recovery_allowed=CASE WHEN app=? AND ? THEN 1 ELSE 0 END"
+            + " WHERE incident_id=? AND removed=0 AND recovered IS NULL AND tracks_recovery=1",
+            event.observedAt, config.appId, allowSending && config.sendRecovery, event.incidentId);
+    }
+
+    private static boolean queueStart(Connection connection, QqConfig config, QqFault fault, long now, String route,
+        UUID personalPlayer, boolean notice, long ruleId, boolean tracksRecovery) throws SQLException {
+        long existing = number(connection, "SELECT CASE WHEN removed=0 THEN 1 ELSE 2 END FROM qq_faults"
+            + " WHERE app=? AND incident_id=?", config.appId, fault.incidentId);
+        if (existing != 0) return existing == 1 || ruleId == 0;
         long expires = fault.observedAt + config.queueMaxAgeMinutes * 60000L;
-        if (expires <= now) return true;
         long batch = number(connection, "SELECT b.id FROM qq_batches b WHERE app=? AND phase='COLLECTING'"
-            + " AND route=? AND send_at>=? AND expires>? AND (SELECT COUNT(*) FROM qq_faults f WHERE f.batch=b.id)<?"
-            + " ORDER BY id DESC LIMIT 1", config.appId, config.route, fault.observedAt, now, MAX_FAULTS_PER_BATCH);
+            + " AND route=? AND personal_player IS ? AND is_notice=? AND send_at>=? AND expires>?"
+            + " AND (SELECT COUNT(*) FROM qq_faults f WHERE f.batch=b.id)<?"
+            + " ORDER BY id DESC LIMIT 1", config.appId, route, personalPlayer, notice, fault.observedAt, now,
+            MAX_FAULTS_PER_BATCH);
         if (batch == 0) {
             // 存储不可用或 QQ 长时间离线时限制未发送批次，避免故障风暴占满监控数据库。
             if (number(connection, "SELECT COUNT(*) FROM qq_batches WHERE app=? AND phase NOT IN " + TERMINAL_PHASES,
                 config.appId) >= 128) {
                 return false;
             }
-            batch = number(connection, "INSERT INTO qq_batches(app,phase,route,send_at,expires)"
-                + " VALUES(?,'COLLECTING',?,?,?) RETURNING id", config.appId, config.route,
-                fault.observedAt + config.aggregateWindowSeconds * 1000L, expires);
+            batch = number(connection,
+                "INSERT INTO qq_batches(app,phase,route,send_at,expires,personal_player,is_notice)"
+                    + " VALUES(?,'COLLECTING',?,?,?,?,?) RETURNING id", config.appId, route,
+                fault.observedAt + config.aggregateWindowSeconds * 1000L, expires, personalPlayer, notice);
         }
         execute(connection,
-            "INSERT INTO qq_faults(incident_id,app,batch,machine,name,dimension,x,y,z,kind,detail,started)"
-                + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", fault.incidentId, config.appId, batch, fault.machineId,
+            "INSERT INTO qq_faults"
+                + "(incident_id,app,batch,machine,name,dimension,x,y,z,kind,detail,started,alert_rule_id,tracks_recovery)"
+                + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", fault.incidentId, config.appId, batch, fault.machineId,
             cleanText(fault.machineName, 80), fault.dimension, fault.x, fault.y, fault.z, fault.kind,
-            fault.detail == null ? null : cleanText(fault.detail, 80), fault.observedAt);
+            fault.detail == null ? null : cleanText(fault.detail, 80), fault.observedAt, ruleId, tracksRecovery);
         return true;
     }
 
     static void removeFault(Connection connection, long incidentId) throws SQLException {
-        execute(connection, "UPDATE qq_faults SET removed=1,recovery_allowed=0 WHERE incident_id=?", incidentId);
+        execute(connection, "UPDATE qq_faults SET removed=1,recovery_allowed=0"
+            + " WHERE incident_id=? OR projected_incident=?", incidentId, incidentId);
+    }
+
+    static void associateCustomFault(Connection connection, long eventId, long incidentId) throws SQLException {
+        execute(connection, "UPDATE qq_faults SET projected_incident=? WHERE incident_id=? AND alert_rule_id<>0",
+            incidentId, eventId);
     }
 
     static void cancelPending(Connection connection, String app) throws SQLException {
@@ -469,7 +516,8 @@ public final class QqStore {
             + " AND NOT ((app IS ? OR app IS ?) AND state='SENT' AND operation='FAULT' AND EXISTS"
             + " (SELECT 1 FROM qq_delivery_faults df JOIN qq_faults f ON f.app=qq_delivery.app"
             + " AND f.incident_id=df.incident_id WHERE df.delivery=qq_delivery.id AND df.state='INCLUDED'"
-            + " AND f.removed=0 AND (f.recovered IS NULL OR f.recovered>?)))", limit, limit, appliedAccount,
+            + " AND f.removed=0 AND f.tracks_recovery=1 AND (f.recovered IS NULL OR f.recovered>?)))",
+            limit, limit, appliedAccount,
             desiredAccount, now - 7_200_000L);
         execute(connection, "DELETE FROM qq_faults WHERE batch IN (SELECT id FROM qq_batches"
             + " WHERE phase IN " + TERMINAL_PHASES + " AND expires<?)"
@@ -494,36 +542,66 @@ public final class QqStore {
 
     private static void prepareCollecting(Connection connection, String app, Set<UUID> online, long now)
         throws SQLException {
-        long batch = number(connection, "SELECT id FROM qq_batches WHERE app=? AND phase='COLLECTING'"
-            + " AND send_at<=? ORDER BY send_at,id LIMIT 1", app, now);
-        if (batch == 0) return;
-        String route = string(connection, "SELECT route FROM qq_batches WHERE id=?", batch);
-        if ("GROUP_ONLY".equals(route)) {
+        long batch;
+        String route;
+        String personalPlayer;
+        try (PreparedStatement query = query(connection,
+            "SELECT id,route,personal_player FROM qq_batches WHERE app=? AND phase='COLLECTING'"
+                + " AND send_at<=? ORDER BY send_at,id LIMIT 1", app, now); ResultSet row = query.executeQuery()) {
+            if (!row.next()) return;
+            batch = row.getLong(1);
+            route = row.getString(2);
+            personalPlayer = row.getString(3);
+        }
+        if (groupsOnly(route)) {
             addGroups(connection, app, batch, "PENDING", now);
             execute(connection, "UPDATE qq_batches SET phase='GROUP' WHERE id=?", batch);
         } else if ("PRIVATE_AND_GROUP".equals(route)) {
-            addOnlinePlayers(connection, app, batch, online, now);
+            addPrivatePlayers(connection, app, batch, online, now);
             addGroups(connection, app, batch, "PENDING", now);
             execute(connection, "UPDATE qq_batches SET phase='GROUP' WHERE id=?", batch);
         } else {
-            addOnlinePlayers(connection, app, batch, online, now);
-            if ("ONLINE_PRIVATE_FALLBACK_GROUP".equals(route)) addGroups(connection, app, batch, "STANDBY", now);
+            Set<UUID> targets = personalPlayer == null ? online : Collections.singleton(UUID.fromString(personalPlayer));
+            addPrivatePlayers(connection, app, batch, targets, now);
+            if ("RULE_PREFER_PRIVATE".equals(route) || "ONLINE_PRIVATE_FALLBACK_GROUP".equals(route)) {
+                addGroups(connection, app, batch, "STANDBY", now);
+            }
             execute(connection, "UPDATE qq_batches SET phase='PRIVATE' WHERE id=?", batch);
         }
     }
 
-    private static void addOnlinePlayers(Connection connection, String app, long batch, Set<UUID> online, long now)
+    private static boolean hasReachableTarget(Connection connection, String app, String route, UUID personalPlayer,
+        Set<UUID> online) throws SQLException {
+        if (!groupsOnly(route)) {
+            if (personalPlayer != null && privateOpenId(connection, app, personalPlayer) != null) return true;
+            if (personalPlayer == null) {
+                for (UUID player : online) {
+                    if (privateOpenId(connection, app, player) != null) return true;
+                }
+            }
+        }
+        return !"PRIVATE_ONLY".equals(route) && !"RULE_PRIVATE_ONLY".equals(route) && number(connection,
+            "SELECT 1 FROM qq_groups WHERE app=? AND enabled=1 AND available=1 LIMIT 1", app) != 0;
+    }
+
+    private static boolean groupsOnly(String route) {
+        return "GROUP_ONLY".equals(route) || "RULE_GROUP_ONLY".equals(route);
+    }
+
+    private static String privateOpenId(Connection connection, String app, UUID player) throws SQLException {
+        return string(connection, "SELECT openid FROM qq_bindings WHERE app=? AND player=? AND enabled=1 AND available=1",
+            app, player);
+    }
+
+    private static void addPrivatePlayers(Connection connection, String app, long batch, Set<UUID> players, long now)
         throws SQLException {
         int added = 0;
-        for (UUID uuid : online) {
-            try (PreparedStatement query = query(connection,
-                "SELECT openid FROM qq_bindings WHERE app=? AND player=? AND enabled=1 AND available=1", app, uuid);
-                ResultSet row = query.executeQuery()) {
-                if (row.next()) {
-                    addFaultDelivery(connection, app, batch, Target.Kind.PRIVATE, uuid.toString(), row.getString(1),
-                        "QQ 私聊 " + mask(row.getString(1)), "PENDING", now);
-                    if (++added >= MAX_PRIVATE_TARGETS) break;
-                }
+        for (UUID player : players) {
+            String openId = privateOpenId(connection, app, player);
+            if (openId != null) {
+                addFaultDelivery(connection, app, batch, Target.Kind.PRIVATE, player.toString(), openId,
+                    "QQ 私聊 " + mask(openId), "PENDING", now);
+                if (++added >= MAX_PRIVATE_TARGETS) break;
             }
         }
     }
@@ -551,9 +629,11 @@ public final class QqStore {
     }
 
     private static void progressBatches(Connection connection, String app) throws SQLException {
-        // 仅当存在待发、已确认送达或整批被冷却抑制的私聊时免去群聊回退；私聊失败或结果未知（DELIVERY_UNKNOWN）时回退发群，避免漏报。
+        // 旧路由沿用批次级回退。显式优先私聊仅回退明确未被私聊覆盖的事件。
+        prepareCustomFallback(connection, app);
         execute(connection, "UPDATE qq_delivery SET state='PENDING' WHERE app=? AND state='STANDBY' AND batch IN"
-            + " (SELECT b.id FROM qq_batches b WHERE b.app=? AND b.phase='PRIVATE' AND NOT EXISTS"
+            + " (SELECT b.id FROM qq_batches b WHERE b.app=? AND b.phase='PRIVATE'"
+            + " AND b.route='ONLINE_PRIVATE_FALLBACK_GROUP' AND NOT EXISTS"
             + " (SELECT 1 FROM qq_delivery d WHERE d.batch=b.id AND d.target_kind='PRIVATE' AND d.operation='FAULT'"
             + " AND d.state IN ('PENDING','SENDING','SENT','SUPPRESSED')))", app, app);
         execute(connection, "UPDATE qq_batches SET phase='GROUP' WHERE app=? AND phase='PRIVATE' AND EXISTS"
@@ -567,14 +647,34 @@ public final class QqStore {
             app, app);
     }
 
+    private static void prepareCustomFallback(Connection connection, String app) throws SQLException {
+        String settled = " FROM qq_delivery g JOIN qq_batches b ON b.id=g.batch"
+            + " WHERE g.app=? AND b.route='RULE_PREFER_PRIVATE' AND b.phase='PRIVATE' AND g.state='STANDBY'"
+            + " AND NOT EXISTS (SELECT 1 FROM qq_delivery p WHERE p.batch=g.batch AND p.target_kind='PRIVATE'"
+            + " AND p.operation='FAULT' AND p.state IN ('PENDING','SENDING'))";
+        execute(connection, "UPDATE qq_delivery_faults AS group_event SET state='PRIVATE_HANDLED'"
+            + " WHERE group_event.delivery IN (SELECT g.id" + settled + ") AND group_event.state='CANDIDATE'"
+            + " AND EXISTS (SELECT 1 FROM qq_delivery g JOIN qq_delivery p ON p.batch=g.batch"
+            + " JOIN qq_delivery_faults private_event ON private_event.delivery=p.id"
+            + " AND private_event.incident_id=group_event.incident_id AND g.id=group_event.delivery"
+            + " WHERE p.target_kind='PRIVATE' AND p.operation='FAULT'"
+            + " AND (private_event.state='SUPPRESSED' OR (private_event.state='INCLUDED'"
+            + " AND p.state IN ('SENT','DELIVERY_UNKNOWN'))))", app);
+        execute(connection, "UPDATE qq_delivery SET state='PENDING' WHERE id IN (SELECT g.id" + settled
+            + " AND EXISTS (SELECT 1 FROM qq_delivery_faults df JOIN qq_faults f"
+            + " ON f.app=g.app AND f.incident_id=df.incident_id"
+            + " WHERE df.delivery=g.id AND df.state='CANDIDATE' AND f.removed=0))", app);
+    }
+
     private static void prepareRecoveries(Connection connection, QqConfig config, long now) throws SQLException {
         if (!config.sendRecovery) return;
         long queueMaxAgeMs = config.queueMaxAgeMinutes * 60000L;
         long windowMs = config.aggregateWindowSeconds * 1000L;
         Map<String, List<PendingRecovery>> grouped = new LinkedHashMap<>();
         try (PreparedStatement query = query(connection, "SELECT d.id, d.batch, d.target_kind, d.target_id, d.openid,"
-            + " d.label, f.incident_id, f.recovered FROM qq_faults f JOIN qq_delivery_faults df"
+            + " d.label, f.incident_id, f.recovered, b.route, b.personal_player FROM qq_faults f JOIN qq_delivery_faults df"
             + " ON f.incident_id=df.incident_id JOIN qq_delivery d ON df.delivery=d.id AND d.app=f.app AND d.batch=f.batch"
+            + " JOIN qq_batches b ON b.id=d.batch"
             + " WHERE d.app=? AND d.state='SENT' AND d.operation='FAULT' AND df.state='INCLUDED'"
             + " AND df.included_recovery=0 AND f.recovered IS NOT NULL AND f.recovery_allowed=1 AND f.recovered>?"
             + " AND NOT EXISTS(SELECT 1 FROM qq_delivery r JOIN qq_delivery_faults rdf ON rdf.delivery=r.id"
@@ -585,8 +685,10 @@ public final class QqStore {
             while (rows.next()) {
                 PendingRecovery item = new PendingRecovery(
                     rows.getLong(1), rows.getLong(2), rows.getString(3), rows.getString(4),
-                    rows.getString(5), rows.getString(6), rows.getLong(7), rows.getLong(8));
-                String key = item.targetKind + '\0' + item.targetId + '\0' + item.openId;
+                    rows.getString(5), rows.getString(6), rows.getLong(7), rows.getLong(8), rows.getString(9),
+                    rows.getString(10));
+                String key = item.targetKind + '\0' + item.targetId + '\0' + item.openId + '\0' + item.route
+                    + '\0' + item.personalPlayer;
                 grouped.computeIfAbsent(key, ignored -> new ArrayList<>()).add(item);
             }
         }
@@ -621,12 +723,14 @@ public final class QqStore {
 
     private static long findOpenRecoveryDelivery(Connection connection, String app, PendingRecovery head, long now)
         throws SQLException {
-        return number(connection, "SELECT d.id FROM qq_delivery d WHERE d.app=? AND d.operation='RECOVERY'"
+        return number(connection, "SELECT d.id FROM qq_delivery d JOIN qq_batches b ON b.id=d.batch"
+            + " WHERE d.app=? AND d.operation='RECOVERY' AND b.route=? AND b.personal_player IS ?"
             + " AND d.state='PENDING' AND d.attempts=0 AND d.target_kind=? AND d.target_id=? AND d.openid=?"
             + " AND d.next_at>? AND d.expires>? AND d.next_at<d.expires"
             + " AND (SELECT COUNT(*) FROM qq_delivery_faults df WHERE df.delivery=d.id)<?"
             + " ORDER BY d.id DESC LIMIT 1",
-            app, head.targetKind, head.targetId, head.openId, now, now, MAX_FAULTS_PER_BATCH);
+            app, head.route, head.personalPlayer, head.targetKind, head.targetId, head.openId, now, now,
+            MAX_FAULTS_PER_BATCH);
     }
 
     static Work claim(Connection connection, QqConfig config, Set<UUID> online, MuteCheck mute, long now)
@@ -671,7 +775,7 @@ public final class QqStore {
         execute(connection, "UPDATE qq_delivery SET state='SENDING',attempts=attempts+1,attempted_at=? WHERE id=?",
             now, work.id);
         logDispatch(connection, config.appId, work.target, now, work.id);
-        work.content = content(config.serverName, toSend, recovery);
+        work.content = content(config.serverName, toSend, recovery, work.notice);
         return work;
     }
 
@@ -703,12 +807,15 @@ public final class QqStore {
     }
 
     private static Work next(Connection connection, String app, long now) throws SQLException {
-        try (PreparedStatement query = query(connection, "SELECT id,target_kind,target_id,openid,operation,"
-            + " attempts,expires FROM qq_delivery WHERE app=? AND state='PENDING' AND next_at<=? AND expires>?"
-            + " ORDER BY next_at,id LIMIT 1", app, now, now); ResultSet row = query.executeQuery()) {
+        try (PreparedStatement query = query(connection, "SELECT d.id,d.target_kind,d.target_id,d.openid,d.operation,"
+            + " d.attempts,d.expires,b.personal_player,b.is_notice,b.route"
+            + " FROM qq_delivery d JOIN qq_batches b ON b.id=d.batch"
+            + " WHERE d.app=? AND d.state='PENDING' AND d.next_at<=? AND d.expires>?"
+            + " ORDER BY d.next_at,d.id LIMIT 1", app, now, now); ResultSet row = query.executeQuery()) {
             return row.next() ? new Work(
                 row.getLong(1), new Target(Target.Kind.valueOf(row.getString(2)), row.getString(4)), row.getString(3),
-                row.getString(5), row.getInt(6), row.getLong(7)) : null;
+                row.getString(5), row.getInt(6), row.getLong(7), row.getString(8), row.getBoolean(9),
+                row.getString(10).startsWith("RULE_")) : null;
         }
     }
 
@@ -718,7 +825,9 @@ public final class QqStore {
             return number(connection, "SELECT 1 FROM qq_groups WHERE app=? AND id=? AND openid=? AND enabled=1"
                 + " AND available=1", app, work.targetId, work.target.openId) != 0;
         }
-        return (recovery || online.contains(UUID.fromString(work.targetId)))
+        boolean matchesAudience = work.personalPlayer != null ? work.personalPlayer.equals(work.targetId)
+            : (recovery && !work.explicitRuleRoute) || online.contains(UUID.fromString(work.targetId));
+        return matchesAudience
             && number(connection, "SELECT 1 FROM qq_bindings WHERE app=? AND player=? AND openid=? AND enabled=1"
                 + " AND available=1", app, work.targetId, work.target.openId) != 0;
     }
@@ -727,18 +836,22 @@ public final class QqStore {
         List<Incident> result = new ArrayList<>();
         // 待发期间可能已补齐部分工具，领取时以当前故障记录为准。
         try (PreparedStatement query = query(connection, "SELECT f.incident_id,f.machine,f.name,f.dimension,f.x,f.y,f.z,"
-            + " f.kind,coalesce(i.gt_reason,f.detail),f.started,f.recovered"
+            + " f.kind,coalesce(i.gt_reason,f.detail),f.started,f.recovered,f.alert_rule_id"
             + " FROM qq_delivery d JOIN qq_delivery_faults df ON df.delivery=d.id"
             + " JOIN qq_faults f ON f.app=d.app AND f.incident_id=df.incident_id"
             + " LEFT JOIN fault_incidents i ON i.id=f.incident_id AND f.kind='MAINTENANCE_FAILURE'"
-            + " WHERE d.id=? AND df.state<>'MUTED' ORDER BY f.incident_id", deliveryId); ResultSet rows = query.executeQuery()) {
+            + " WHERE d.id=? AND df.state NOT IN ('MUTED','PRIVATE_HANDLED')"
+            + " AND (f.alert_rule_id=0 OR f.removed=0) ORDER BY f.incident_id", deliveryId);
+            ResultSet rows = query.executeQuery()) {
             while (rows.next()) {
                 String reason = rows.getString(9);
                 Long recovered = rows.getObject(11) == null ? null : rows.getLong(11);
+                long ruleId = rows.getLong(12);
+                String detail = ruleId != 0 || MaintenanceDetail.isToolDetail(reason) ? reason : null;
                 result.add(new Incident(
                     rows.getLong(1), UUID.fromString(rows.getString(2)), rows.getString(3), rows.getInt(4),
                     rows.getInt(5), rows.getInt(6), rows.getInt(7), FaultObservation.Kind.valueOf(rows.getString(8)),
-                    MaintenanceDetail.isToolDetail(reason) ? cleanText(reason, 80) : null, rows.getLong(10), recovered));
+                    detail == null ? null : cleanText(detail, 80), rows.getLong(10), recovered, ruleId));
             }
         }
         return result;
@@ -746,12 +859,14 @@ public final class QqStore {
 
     private static boolean reserve(Connection connection, QqConfig config, Work work, Incident incident, long now)
         throws SQLException {
+        // 以规则隔离自定义消息冷却，保留原生故障已有的机器和类别冷却。
+        String cooldownKind = incident.ruleId == 0 ? incident.kind.name() : incident.kind.name() + '/' + incident.ruleId;
         return number(connection, "INSERT INTO qq_cooldowns(app,machine,kind,target_kind,openid,reservation)"
             + " VALUES(?,?,?,?,?,?) ON CONFLICT(app,machine,kind,target_kind,openid) DO UPDATE"
             + " SET reservation=excluded.reservation WHERE (qq_cooldowns.reservation IS NULL"
             + " OR qq_cooldowns.reservation=excluded.reservation) AND"
             + " (committed_at IS NULL OR committed_at<=?) RETURNING reservation", config.appId, incident.machineId,
-            incident.kind, work.target.kind, work.target.openId, work.id, now - config.cooldownSeconds * 1000L) != 0;
+            cooldownKind, work.target.kind, work.target.openId, work.id, now - config.cooldownSeconds * 1000L) != 0;
     }
 
     private static void setIncidentState(Connection connection, long deliveryId, long incidentId, String state,
@@ -800,20 +915,29 @@ public final class QqStore {
     public static List<Delivery> deliveries(Connection connection, long incidentId) throws SQLException {
         List<Delivery> result = new ArrayList<>();
         try (PreparedStatement query = query(connection, "SELECT d.id,d.label,d.operation,d.state,d.platform_code,"
-            + " d.trace_id,d.attempted_at,df.state FROM qq_delivery d JOIN qq_delivery_faults df ON d.id=df.delivery"
-            + " WHERE df.incident_id=? ORDER BY d.id DESC LIMIT 200", incidentId);
+            + " d.trace_id,d.attempted_at,CASE WHEN min(df.state)=max(df.state) THEN min(df.state) END"
+            + " FROM qq_delivery d JOIN qq_delivery_faults df ON d.id=df.delivery"
+            + " WHERE df.incident_id IN (SELECT ? UNION SELECT incident_id FROM qq_faults WHERE projected_incident=?)"
+            + " GROUP BY d.id ORDER BY d.id DESC LIMIT 200", incidentId, incidentId);
             ResultSet rows = query.executeQuery()) {
             while (rows.next()) {
                 String outcome = rows.getString(8);
-                if (!"SUPPRESSED".equals(outcome) && !"MUTED".equals(outcome)) outcome = rows.getString(4);
+                String platformCode = rows.getString(5);
+                if ("PRIVATE_HANDLED".equals(outcome)) {
+                    outcome = "CANCELLED";
+                    platformCode = "fallback_not_needed";
+                } else if (!"SUPPRESSED".equals(outcome) && !"MUTED".equals(outcome)) {
+                    outcome = rows.getString(4);
+                }
                 result.add(new Delivery(
-                    rows.getLong(1), rows.getString(2), rows.getString(3), outcome, rows.getString(5),
+                    rows.getLong(1), rows.getString(2), rows.getString(3), outcome, platformCode,
                     rows.getString(6), rows.getObject(7) == null ? null : rows.getLong(7)));
             }
         }
         if (result.isEmpty()) {
             try (PreparedStatement query = query(connection, "SELECT b.id,b.phase FROM qq_faults f JOIN qq_batches b"
-                + " ON b.id=f.batch WHERE f.incident_id=? ORDER BY b.id DESC LIMIT 1", incidentId);
+                + " ON b.id=f.batch WHERE f.incident_id=? OR f.projected_incident=? ORDER BY b.id DESC LIMIT 1",
+                incidentId, incidentId);
                 ResultSet row = query.executeQuery()) {
                 if (row.next()) {
                     String phase = row.getString(2);
@@ -843,17 +967,19 @@ public final class QqStore {
             state, code, messageId, traceId, id);
     }
 
-    private static String content(String server, List<Incident> incidents, boolean recovery) {
+    private static String content(String server, List<Incident> incidents, boolean recovery, boolean notice) {
         long recovered = incidents.stream().filter(i -> i.recovered != null).count();
         boolean energyOnly = !incidents.isEmpty() && incidents.stream().allMatch(i ->
             i.kind == FaultObservation.Kind.ELECTRIC_POWER_LOSS || i.kind == FaultObservation.Kind.STEAM_SUPPLY_LOSS);
-        String title = recovery ? (energyOnly ? "供能已恢复" : "故障已恢复")
-            : recovered == incidents.size() ? "短时故障已恢复" : "机器故障";
+        String title;
+        if (notice) title = "机器通知";
+        else if (recovery) title = energyOnly ? "供能已恢复" : "故障已恢复";
+        else title = recovered == incidents.size() ? "短时故障已恢复" : "机器故障";
         StringBuilder text = new StringBuilder("【").append(cleanText(server, 40)).append("】").append(title);
         if (incidents.size() > 1) text.append("（").append(incidents.size()).append(" 条）");
         for (int index = 0; index < Math.min(8, incidents.size()); index++) {
             Incident incident = incidents.get(index);
-            text.append('\n').append(incident.name).append(" · ").append(translate(incident.kind));
+            text.append('\n').append(incident.name).append(" · ").append(faultKindLabel(incident.kind));
             if (!recovery && incident.detail != null && !incident.detail.isEmpty()) {
                 text.append("（").append(incident.detail).append("）");
             }
@@ -866,7 +992,8 @@ public final class QqStore {
         return text.toString();
     }
 
-    private static String translate(FaultObservation.Kind kind) {
+    /** 返回故障类别的中文显示名称，供 QQ 通知与游戏内通知共用。 */
+    public static String faultKindLabel(FaultObservation.Kind kind) {
         switch (kind) {
             case ELECTRIC_POWER_LOSS:
                 return "电力不足";
@@ -963,15 +1090,22 @@ public final class QqStore {
         final String operation;
         final int attempts;
         final long expires;
+        final String personalPlayer;
+        final boolean notice;
+        final boolean explicitRuleRoute;
         String content;
 
-        Work(long id, Target target, String targetId, String operation, int attempts, long expires) {
+        Work(long id, Target target, String targetId, String operation, int attempts, long expires, String personalPlayer,
+            boolean notice, boolean explicitRuleRoute) {
             this.id = id;
             this.target = target;
             this.targetId = targetId;
             this.operation = operation;
             this.attempts = attempts;
             this.expires = expires;
+            this.personalPlayer = personalPlayer;
+            this.notice = notice;
+            this.explicitRuleRoute = explicitRuleRoute;
         }
     }
 
@@ -988,9 +1122,10 @@ public final class QqStore {
         final String detail;
         final long started;
         final Long recovered;
+        final long ruleId;
 
         Incident(long id, UUID machineId, String name, int dimension, int x, int y, int z, FaultObservation.Kind kind,
-            String detail, long started, Long recovered) {
+            String detail, long started, Long recovered, long ruleId) {
             this.id = id;
             this.machineId = machineId;
             this.name = name;
@@ -1002,6 +1137,7 @@ public final class QqStore {
             this.detail = detail;
             this.started = started;
             this.recovered = recovered;
+            this.ruleId = ruleId;
         }
     }
 
@@ -1015,9 +1151,11 @@ public final class QqStore {
         final String label;
         final long incidentId;
         final long recovered;
+        final String route;
+        final String personalPlayer;
 
         PendingRecovery(long sourceDelivery, long batch, String targetKind, String targetId, String openId,
-            String label, long incidentId, long recovered) {
+            String label, long incidentId, long recovered, String route, String personalPlayer) {
             this.sourceDelivery = sourceDelivery;
             this.batch = batch;
             this.targetKind = targetKind;
@@ -1026,6 +1164,8 @@ public final class QqStore {
             this.label = label;
             this.incidentId = incidentId;
             this.recovered = recovered;
+            this.route = route;
+            this.personalPlayer = personalPlayer;
         }
     }
 }

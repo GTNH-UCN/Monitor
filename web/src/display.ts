@@ -26,11 +26,11 @@ export const faultKindOptions = Object.entries(faultLabels)
   .map(([kind, label]) => [kind.toUpperCase(), label] as const)
 
 export const alertRuleTypeOptions = [
-  { value: 'STOPPED_RUNNING', label: '停止运行报警', desc: '机器原本正在运行，变为非运行状态并持续超过设定秒数时报警（适合油泵、采矿机等 24 小时设备）' },
-  { value: 'CHUNK_UNLOADED', label: '区块卸载报警', desc: '已加载的机器掉出加载区块并持续超过设定秒数时报警（适合监测常加载锚失效）' },
-  { value: 'PROLONGED_IDLE', label: '长时间待机报警', desc: '机器持续处于待机或阻塞状态超过设定秒数时报警（适合监测产线断料或卡料）' },
-  { value: 'LOW_ENERGY_DRAW', label: '耗能过低报警', desc: '机器运行中但耗能低于设定阈值并持续超过设定秒数时报警（适合监测多方块掉并行）' },
-  { value: 'MACHINE_REMOVED', label: '机器移除报警', desc: '监控中的机器被拆除时立即报警' },
+  { value: 'STOPPED_RUNNING', label: '停止运行', desc: '机器从运行变为停止，并持续达到设定时间时触发。' },
+  { value: 'CHUNK_UNLOADED', label: '区块卸载', desc: '机器所在的区块卸载，并持续达到设定时间时触发。' },
+  { value: 'PROLONGED_IDLE', label: '长时间待机', desc: '机器处于待机或阻塞状态，并持续达到设定时间时触发。' },
+  { value: 'LOW_ENERGY_DRAW', label: '耗能过低', desc: '机器运行时，耗能低于设定值并持续达到设定时间时触发。' },
+  { value: 'MACHINE_REMOVED', label: '机器移除', desc: '机器被拆除时立即触发。' },
 ] as const
 
 export const qqRouteOptions = [

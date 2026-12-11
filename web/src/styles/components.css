@@ -40,6 +40,26 @@ button:hover:not(:disabled) {
   background: var(--surface-3);
 }
 
+button[data-icon-tooltip] {
+  position: relative;
+}
+
+button[data-icon-tooltip]:not([aria-expanded=true]):is(:hover, :focus-visible)::after {
+  content: attr(data-icon-tooltip);
+  position: absolute;
+  inset-block-start: calc(100% + 6px);
+  inset-inline-end: 0;
+  z-index: 20;
+  padding: 4px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-xs);
+  background: var(--surface-3);
+  box-shadow: var(--shadow-sm);
+  color: var(--text);
+  font-size: 12px;
+  pointer-events: none;
+}
+
 button[aria-pressed=true] {
   background: var(--active);
   border-color: var(--accent-border);

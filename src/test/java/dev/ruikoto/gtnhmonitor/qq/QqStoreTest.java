@@ -168,6 +168,142 @@ class QqStoreTest {
     }
 
     @Test
+    void personalAndAllOnlineRoutesKeepOwnersAndCategoriesOutOfEachOthersBatches() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        UUID onlinePlayer = UUID.randomUUID();
+        UUID anotherOfflinePlayer = UUID.randomUUID();
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            bind(c, config.appId, PLAYER, "owner_offline");
+            bind(c, config.appId, onlinePlayer, "online_recipient");
+            bind(c, config.appId, anotherOfflinePlayer, "other_owner");
+            Set<UUID> online = Collections.singleton(onlinePlayer);
+
+            assertTrue(recordCustom(c, config, 1, 1, PLAYER, "PRIVATE_ONLY", true, false, online, "本人的提醒", START));
+            assertTrue(recordCustom(c, config, 2, 2, onlinePlayer, "PRIVATE_ONLY", true, false, online, "另一人的提醒", START));
+            assertTrue(recordCustom(c, config, 3, 3, null, "PRIVATE_ONLY", true, false, online, "在线提醒", START));
+            assertTrue(recordCustom(c, config, 4, 4, null, "PRIVATE_ONLY", false, false, online, "在线故障", START));
+
+            QqStore.Work owner = claim(c, config, online, START + 10000);
+            assertNotNull(owner);
+            assertEquals("owner_offline", owner.target.openId);
+            assertTrue(owner.content.contains("机器通知"));
+            assertTrue(owner.content.contains("本人的提醒"));
+            assertFalse(owner.content.contains("另一人的提醒"));
+            assertFalse(owner.content.contains("在线提醒"));
+            QqStore.finish(c, config.appId, owner, state(SendResult.State.SENT), START + 10001);
+
+            QqStore.Work other = claim(c, config, online, START + 10002);
+            assertNotNull(other);
+            assertEquals("online_recipient", other.target.openId);
+            assertTrue(other.content.contains("另一人的提醒"));
+            assertFalse(other.content.contains("本人的提醒"));
+            assertFalse(other.content.contains("在线提醒"));
+            QqStore.finish(c, config.appId, other, state(SendResult.State.SENT), START + 10003);
+
+            QqStore.Work notice = claim(c, config, online, START + 10004);
+            assertNotNull(notice);
+            assertEquals("online_recipient", notice.target.openId);
+            assertTrue(notice.content.contains("在线提醒"));
+            assertFalse(notice.content.contains("在线故障"));
+            QqStore.finish(c, config.appId, notice, state(SendResult.State.SENT), START + 10005);
+
+            QqStore.Work fault = claim(c, config, online, START + 10006);
+            assertNotNull(fault);
+            assertEquals("online_recipient", fault.target.openId);
+            assertTrue(fault.content.contains("机器故障"));
+            assertTrue(fault.content.contains("在线故障"));
+            assertFalse(fault.content.contains("在线提醒"));
+            QqStore.finish(c, config.appId, fault, state(SendResult.State.SENT), START + 10007);
+            assertNull(claim(c, config, online, START + 10008));
+        }
+    }
+
+    @Test
+    void explicitPrivatePriorityFallsBackOnlyForEventsWithNoPossiblePrivateDelivery() throws Exception {
+        QqConfig config = config(QqConfig.Route.PRIVATE_ONLY);
+        Set<UUID> offline = Collections.emptySet();
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            bind(c, config.appId, PLAYER, "owner_offline");
+
+            assertTrue(recordCustom(c, config, 1, 1, PLAYER, "PREFER_PRIVATE", true, false, offline, "首条", START));
+            QqStore.Work uncertain = claim(c, config, offline, START + 10000);
+            assertNotNull(uncertain);
+            assertEquals(Target.Kind.PRIVATE, uncertain.target.kind);
+            QqStore.finish(c, config.appId, uncertain, state(SendResult.State.DELIVERY_UNKNOWN), START + 10001);
+            assertNull(claim(c, config, offline, START + 10002));
+
+            long later = START + 20000;
+            assertTrue(recordCustom(c, config, 2, 1, PLAYER, "PREFER_PRIVATE", true, false, offline, "冷却中", later));
+            assertTrue(recordCustom(c, config, 3, 2, PLAYER, "PREFER_PRIVATE", true, false, offline, "可回退", later));
+            QqStore.Work attempt = claim(c, config, offline, later + 10000);
+            assertNotNull(attempt);
+            assertEquals(Target.Kind.PRIVATE, attempt.target.kind);
+            assertFalse(attempt.content.contains("冷却中"));
+            assertTrue(attempt.content.contains("可回退"));
+            QqStore.finish(c, config.appId, attempt, state(SendResult.State.REJECTED), later + 10001);
+
+            QqStore.Work fallback = claim(c, config, offline, later + 10002);
+            assertNotNull(fallback);
+            assertEquals(Target.Kind.GROUP, fallback.target.kind);
+            assertFalse(fallback.content.contains("冷却中"));
+            assertTrue(fallback.content.contains("可回退"));
+            QqStore.finish(c, config.appId, fallback, state(SendResult.State.SENT), later + 10003);
+
+            assertTrue(recordCustom(c, config, 4, 3, null, "PREFER_PRIVATE", true, false, offline, "无人在线", later + 20000));
+            QqStore.Work noOnline = claim(c, config, offline, later + 30000);
+            assertNotNull(noOnline);
+            assertEquals(Target.Kind.GROUP, noOnline.target.kind);
+            assertTrue(noOnline.content.contains("无人在线"));
+        }
+    }
+
+    @Test
+    void oneShotRequiresAnEligibleTargetAndItsQueuedEventDoesNotSendRecovery() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        Set<UUID> offline = Collections.emptySet();
+        try (Connection c = database()) {
+            assertFalse(recordCustom(c, config, 1, 1, null, "GROUP_ONLY", false, true, offline, "一次性规则", START));
+            registerGroup(c, config.appId);
+            bind(c, config.appId, PLAYER, "owner_offline");
+            assertFalse(recordCustom(c, config, 1, 1, null, "PRIVATE_ONLY", false, true, offline, "一次性规则", START));
+            assertTrue(recordCustom(c, config, 1, 1, null, "GROUP_ONLY", false, true, offline, "一次性规则", START));
+
+            QqStore.Work fault = claim(c, config, offline, START + 10000);
+            assertNotNull(fault);
+            assertEquals(Target.Kind.GROUP, fault.target.kind);
+            QqStore.finish(c, config.appId, fault, state(SendResult.State.SENT), START + 10001);
+            record(c, config, 1, MACHINE, START + 11000, RECOVERED);
+            assertNull(claim(c, config, offline, START + 21000));
+            QqStore.maintain(c, config.appId, config.appId, START + 31L * 86_400_000);
+            assertTrue(QqStore.deliveries(c, 1).isEmpty());
+        }
+    }
+
+    @Test
+    void faultDetailCombinesIndependentRuleEventsIntoTheSameDeliveryRecord() throws Exception {
+        QqConfig config = config(QqConfig.Route.PRIVATE_ONLY);
+        Set<UUID> offline = Collections.emptySet();
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            assertTrue(recordCustom(c, config, 1, 1, null, "GROUP_ONLY", false, false, offline, "规则一", START));
+            assertTrue(recordCustom(c, config, 2, 2, null, "GROUP_ONLY", false, false, offline, "规则二", START));
+            QqStore.associateCustomFault(c, 1, 3);
+            QqStore.associateCustomFault(c, 2, 3);
+            assertEquals("COLLECTING", QqStore.deliveries(c, 3).get(0).status);
+
+            QqStore.Work work = claim(c, config, offline, START + 10000);
+            assertNotNull(work);
+            assertTrue(work.content.contains("（2 条）"));
+            QqStore.finish(c, config.appId, work, state(SendResult.State.SENT), START + 10001);
+            List<QqStore.Delivery> deliveries = QqStore.deliveries(c, 3);
+            assertEquals(1, deliveries.size());
+            assertEquals("SENT", deliveries.get(0).status);
+        }
+    }
+
+    @Test
     void expiredUnpreparedBatchReportsExpiryInsteadOfNoTargets() throws Exception {
         try (Connection c = database()) {
             QqConfig config = config(QqConfig.Route.GROUP_ONLY);
@@ -653,6 +789,14 @@ class QqStoreTest {
                 change, at), at);
             return null;
         });
+    }
+
+    private static boolean recordCustom(Connection c, QqConfig config, long id, long ruleId, UUID owner, String mode,
+        boolean notice, boolean oneShot, Set<UUID> online, String ruleName, long at) throws Exception {
+        return QqStore.inTransaction(c, tx -> QqStore.recordCustomAlert(tx, config,
+            new QqFault(id, MACHINE, "研磨机", 0, -1, 62, 13, FaultObservation.Kind.STOPPED_RUNNING, STARTED, at,
+                true, ruleName),
+            at, true, ruleId, owner, mode, notice, oneShot, online));
     }
 
     private static QqStore.Work claim(Connection c, QqConfig config, Set<UUID> online, long now) throws Exception {

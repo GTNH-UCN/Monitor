@@ -229,6 +229,8 @@ final class RuntimeDashboard implements DashboardBackend {
             return error(401, "login_required", "会话已失效，请重新登录");
         } catch (BindingRequired ex) {
             return error(403, "account_binding_required", ex.getMessage());
+        } catch (RuleOwnerRequired ex) {
+            return error(403, "rule_owner_required", "仅规则创建者或管理员可以将全员规则改为个人规则");
         } catch (AdminRequired | SecurityException ex) {
             return error(403, "admin_required", "需要独立监控管理员权限");
         } catch (IllegalArgumentException ex) {
@@ -574,14 +576,18 @@ final class RuntimeDashboard implements DashboardBackend {
             if (request.method.equals("GET")) {
                 return Response.ok(runtime.read(sql -> {
                     requireBoundAccount(sql, request);
-                    return MonitorHistory.alertRules(sql);
+                    boolean admin = adminAuthorized(request);
+                    List<JsonObject> rules = new ArrayList<>();
+                    for (MonitorHistory.AlertRule rule : MonitorHistory.alertRules(sql)) {
+                        if (canViewRule(rule, actor, admin)) rules.add(alertRuleView(rule, actor, admin));
+                    }
+                    return rules;
                 }));
             }
             if (request.method.equals("POST")) {
-                MonitorHistory.AlertRule created = sharedWrite(request, sql -> {
-                    requireBoundAccount(sql, request);
-                    return MonitorHistory.createAlertRule(
-                        sql,
+                MonitorHistory.AlertRule created = alertRuleWrite(request, sql -> {
+                    MonitorHistory.AlertDelivery delivery = parseAlertDelivery(request.body, null);
+                    return MonitorHistory.createAlertRule(sql,
                         string(request.body, "name", ""),
                         string(request.body, "scope", ""),
                         parseAlertTargets(request.body, null),
@@ -589,52 +595,136 @@ final class RuntimeDashboard implements DashboardBackend {
                         optionalInt(request.body, "graceSeconds", 15),
                         optionalLong(request.body, "threshold"),
                         optionalBool(request.body, "enabled", true),
-                        optionalBool(request.body, "notifyQq", true),
-                        actor, now);
+                        delivery, actor, now);
                 });
-                return new Response(201, created);
+                return new Response(201, alertRuleView(created, actor, false));
             }
             return method("GET, POST");
+        }
+        if (request.path.equals("/alert-rules/quick")) {
+            if (!request.method.equals("POST")) return method("POST");
+            MonitorHistory.AlertRule rule = alertRuleWrite(request, sql -> createQuickAlertRule(sql, request, now));
+            return new Response(201, alertRuleView(rule, actor, false));
         }
         if (request.path.matches("/alert-rules/[^/]+")) {
             long id = numberPart(request, 2);
             if (request.method.equals("PATCH")) {
-                MonitorHistory.AlertRule updated = sharedWrite(request, sql -> {
-                    requireBoundAccount(sql, request);
+                JsonObject updated = alertRuleWrite(request, sql -> {
+                    boolean admin = adminAuthorized(request);
                     MonitorHistory.AlertRule existing = MonitorHistory.alertRule(sql, id);
-                    if (existing == null) return null;
-                    String nextName = request.body.has("name") ? string(request.body, "name", "") : existing.name;
-                    String nextScope = request.body.has("scope") ? string(request.body, "scope", "") : existing.scope;
-                    List<MonitorHistory.AlertRuleTarget> nextTargets =
-                        (request.body.has("targets") || request.body.has("targetKey"))
-                            ? parseAlertTargets(request.body, existing) : existing.targets;
-                    String nextRuleType = request.body.has("ruleType")
-                        ? string(request.body, "ruleType", "") : existing.ruleType;
-                    int nextGrace = request.body.has("graceSeconds")
-                        ? optionalInt(request.body, "graceSeconds", existing.graceSeconds) : existing.graceSeconds;
-                    Long nextThreshold = request.body.has("threshold")
-                        ? optionalLong(request.body, "threshold") : existing.threshold;
-                    boolean nextEnabled = request.body.has("enabled")
-                        ? optionalBool(request.body, "enabled", existing.enabled) : existing.enabled;
-                    boolean nextNotifyQq = request.body.has("notifyQq")
-                        ? optionalBool(request.body, "notifyQq", existing.notifyQq) : existing.notifyQq;
-                    return MonitorHistory.updateAlertRule(
-                        sql, id, nextName, nextScope, nextTargets, nextRuleType,
-                        nextGrace, nextThreshold, nextEnabled, nextNotifyQq, actor, now);
+                    if (existing == null || !canViewRule(existing, actor, admin)) return null;
+                    return alertRuleView(updateAlertRule(sql, request, existing, admin, now), actor, admin);
                 });
-                if (updated == null) return error(404, "not_found", "报警规则不存在");
+                if (updated == null) return error(404, "not_found", "通知规则不存在");
                 return Response.ok(updated);
             }
             if (request.method.equals("DELETE")) {
-                boolean removed = sharedWrite(request, sql -> {
-                    requireBoundAccount(sql, request);
-                    return MonitorHistory.deleteAlertRule(sql, id, actor, now);
+                boolean removed = alertRuleWrite(request, sql -> {
+                    MonitorHistory.AlertRule existing = MonitorHistory.alertRule(sql, id);
+                    return existing != null && canViewRule(existing, actor, adminAuthorized(request))
+                        && MonitorHistory.deleteAlertRule(sql, id, actor, now);
                 });
                 return found(removed);
             }
             return method("PATCH, DELETE");
         }
         return error(404, "not_found", "接口不存在");
+    }
+
+    private MonitorHistory.AlertRule updateAlertRule(java.sql.Connection sql, Request request,
+        MonitorHistory.AlertRule existing, boolean admin, long now) throws Exception {
+        JsonObject body = request.body;
+        UUID actor = request.player.accountId;
+        MonitorHistory.AlertDelivery delivery = parseAlertDelivery(body, existing);
+        boolean makePersonal = delivery.recipientScope.equals("SELF") && !existing.recipientScope.equals("SELF");
+        if (makePersonal && !canMakeRulePersonal(existing, actor, admin)) throw new RuleOwnerRequired();
+        if (makePersonal && existing.creatorPlayerId == null) {
+            throw new IllegalArgumentException("规则创建者没有绑定的 Minecraft 游戏账号");
+        }
+        List<MonitorHistory.AlertRuleTarget> targets = body.has("targets") || body.has("targetKey")
+            ? parseAlertTargets(body, existing) : existing.targets;
+        return MonitorHistory.updateAlertRule(sql, existing.id,
+            string(body, "name", existing.name),
+            string(body, "scope", existing.scope),
+            targets,
+            string(body, "ruleType", existing.ruleType),
+            optionalInt(body, "graceSeconds", existing.graceSeconds),
+            body.has("threshold") ? optionalLong(body, "threshold") : existing.threshold,
+            optionalBool(body, "enabled", existing.enabled), delivery, actor, now);
+    }
+
+    private MonitorHistory.AlertRule createQuickAlertRule(java.sql.Connection sql, Request request, long now)
+        throws Exception {
+        String machineId = string(request.body, "machineId", "").trim();
+        UUID id;
+        try {
+            if (machineId.length() != 36) throw new IllegalArgumentException();
+            id = UUID.fromString(machineId);
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException("机器标识无效");
+        }
+        MachineSnapshot machine = runtime.live().get(id);
+        if (machine == null || machine.availability == MachineSnapshot.Availability.REMOVED) {
+            throw new IllegalArgumentException("目标机器不存在或已被移除");
+        }
+        String type = string(request.body, "ruleType", "").trim().toUpperCase(Locale.ROOT);
+        String condition;
+        switch (type) {
+            case "STOPPED_RUNNING": condition = "停止运行"; break;
+            case "CHUNK_UNLOADED": condition = "区块卸载"; break;
+            case "PROLONGED_IDLE": condition = "长时间待机"; break;
+            case "LOW_ENERGY_DRAW": condition = "耗能过低"; break;
+            case "MACHINE_REMOVED": condition = "机器移除"; break;
+            default: throw new IllegalArgumentException("不支持的通知规则触发条件");
+        }
+        String label = runtime.resolveMachineName(machine).replaceAll("[\\p{Cc}]", " ").trim();
+        if (label.isEmpty()) label = id.toString();
+        String suffix = " " + condition + "提醒";
+        String name = trimRuleLabel(label, 80 - suffix.length()) + suffix;
+        boolean alreadyRunning = machine.availability == MachineSnapshot.Availability.LOADED
+            && machine.activity == MachineSnapshot.Activity.RUNNING;
+        return MonitorHistory.createQuickAlertRule(sql, name,
+            new MonitorHistory.AlertRuleTarget(id.toString(), trimRuleLabel(label, 128)), type,
+            optionalLong(request.body, "threshold"), true, alreadyRunning,
+            request.player.accountId, now);
+    }
+
+    private static String trimRuleLabel(String value, int maxCodePoints) {
+        int length = value.codePointCount(0, value.length());
+        return value.substring(0, value.offsetByCodePoints(0, Math.min(maxCodePoints, length))).trim();
+    }
+
+    private static MonitorHistory.AlertDelivery parseAlertDelivery(JsonObject body, MonitorHistory.AlertRule existing) {
+        if (existing == null && !body.has("notifyGame") && !body.has("recipientScope")
+            && !body.has("qqMode") && !body.has("category") && !body.has("oneShot")) {
+            return MonitorHistory.AlertDelivery.legacy(optionalBool(body, "notifyQq", true));
+        }
+        String scope = string(body, "recipientScope", existing == null ? "SELF" : existing.recipientScope);
+        String qqMode = string(body, "qqMode", existing == null ? "PRIVATE_ONLY" : existing.qqMode);
+        if ("INHERIT".equals(qqMode) && (existing == null || !"INHERIT".equals(existing.qqMode))) {
+            throw new IllegalArgumentException("沿用服务器设置仅适用于旧规则");
+        }
+        return new MonitorHistory.AlertDelivery(
+            optionalBool(body, "notifyQq", existing != null && existing.notifyQq),
+            optionalBool(body, "notifyGame", existing == null || existing.notifyGame),
+            scope,
+            qqMode,
+            string(body, "category", existing == null ? "NOTICE" : existing.category),
+            optionalBool(body, "oneShot", existing != null && existing.oneShot));
+    }
+
+    private static boolean canViewRule(MonitorHistory.AlertRule rule, UUID actor, boolean admin) {
+        return "ALL".equals(rule.recipientScope) || canMakeRulePersonal(rule, actor, admin);
+    }
+
+    private static boolean canMakeRulePersonal(MonitorHistory.AlertRule rule, UUID actor, boolean admin) {
+        return admin || actor.equals(rule.creatorAccountId);
+    }
+
+    private static JsonObject alertRuleView(MonitorHistory.AlertRule rule, UUID actor, boolean admin) {
+        JsonObject result = JSON.toJsonTree(rule).getAsJsonObject();
+        result.addProperty("canMakePersonal", canMakeRulePersonal(rule, actor, admin));
+        return result;
     }
 
     private static List<MonitorHistory.AlertRuleTarget> parseAlertTargets(JsonObject body, MonitorHistory.AlertRule existing) {
@@ -776,6 +866,13 @@ final class RuntimeDashboard implements DashboardBackend {
         }));
     }
 
+    private <T> T alertRuleWrite(Request request, MonitorDatabase.SqlQuery<T> job) throws Exception {
+        return sharedWrite(request, sql -> {
+            requireBoundAccount(sql, request);
+            return job.run(sql);
+        });
+    }
+
     private void requireBoundAccount(java.sql.Connection sql, Request request) throws Exception {
         if (request.player == null || request.player.playerId == null) {
             throw new BindingRequired("请先在设置中绑定 Minecraft 游戏账号和 QQ 账号");
@@ -908,6 +1005,8 @@ final class RuntimeDashboard implements DashboardBackend {
     }
 
     private static final class AdminRequired extends Exception {}
+
+    private static final class RuleOwnerRequired extends Exception {}
 
     private static final class BindingRequired extends Exception {
         BindingRequired(String message) {

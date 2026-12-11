@@ -1034,7 +1034,7 @@ onBeforeUnmount(() => {
             <UiIcon name="alert" :size="15" />
             <div class="callout-body">
               <strong>当前全服推送路由已设为「停用推送」</strong>
-              <p>即使下方群组显示「已启用」或测试可送达，实际故障与自定义报警都不会向 QQ 推送。</p>
+              <p>停用推送后，故障和通知规则均不会向 QQ 发送消息。</p>
               <div class="action-row" style="margin-top: 6px">
                 <button
                   type="button"
@@ -1152,12 +1152,12 @@ onBeforeUnmount(() => {
           <div v-if="alerts.route === 'disabled'" class="callout-banner accent">
             <UiIcon name="alert" :size="14" />
             <div class="callout-body">
-              <p>当前选择为「停用推送」，所有内置故障和自定义报警的 QQ 推送均会暂停；切换策略后请点击下方「保存告警设置」。</p>
+              <p>保存「停用推送」后，内置故障和通知规则的 QQ 推送均会暂停。</p>
             </div>
           </div>
 
           <form class="form-stack" @submit.prevent="saveAlerts">
-            <label v-if="alerts.route">推送路由策略
+            <label v-if="alerts.route">默认 QQ 发送方式
               <select v-model="alerts.route">
                 <option v-for="opt in qqRouteOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
               </select>
@@ -1176,7 +1176,7 @@ onBeforeUnmount(() => {
               </label>
             </fieldset>
             <p class="muted" style="font-size: 12px; margin-top: -6px">
-              仅控制上述内置 GT 故障类型；自定义报警规则的 QQ 推送由「报警规则」页各自开关控制。
+              以上类型同时控制内置 GT 故障的 QQ 与游戏内通知。自定义规则的渠道与发送方式在「通知规则」页设置。
             </p>
             <div class="action-row">
               <button type="submit" class="primary small" :disabled="!validAlerts">保存告警设置</button>

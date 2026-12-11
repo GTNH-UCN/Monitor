@@ -79,6 +79,79 @@ class MonitorHistoryTest {
     }
 
     @Test
+    void versionFiveRulesKeepBothChannelsAndTheOriginalCreator() throws Exception {
+        Path file = base.resolve("v5-rules.db");
+        UUID account = UUID.randomUUID();
+        try (Connection connection = new JDBC().connect("jdbc:sqlite:" + file, new java.util.Properties());
+            Statement sql = connection.createStatement()) {
+            sql.execute("CREATE TABLE web_accounts(id TEXT PRIMARY KEY,username TEXT,player_id TEXT)");
+            sql.execute("INSERT INTO web_accounts VALUES('" + account + "','Alice','" + player + "')");
+            sql.execute("CREATE TABLE alert_rules(id INTEGER PRIMARY KEY,name TEXT,scope TEXT,target_key TEXT,"
+                + "target_label TEXT,rule_type TEXT,grace_seconds INTEGER,threshold INTEGER,enabled INTEGER,"
+                + "notify_qq INTEGER,created_by TEXT,updated_by TEXT,updated_at INTEGER)");
+            sql.execute("CREATE TABLE alert_rule_targets(rule_id INTEGER,target_key TEXT,target_label TEXT)");
+            sql.execute("INSERT INTO alert_rules VALUES(1,'已启用通知','MACHINE','" + machine
+                + "','研磨机','STOPPED_RUNNING',15,NULL,1,1,'" + account + "','" + player + "',10)");
+            sql.execute("INSERT INTO alert_rules VALUES(2,'只记录','MODEL','meta:43',NULL,'STOPPED_RUNNING',15,"
+                + "NULL,1,0,'" + account + "','" + player + "',20)");
+            sql.execute("INSERT INTO alert_rule_targets VALUES(1,'" + machine + "','研磨机')");
+            sql.execute("PRAGMA user_version=5");
+
+            StorageSchema.migrate(connection);
+
+            MonitorHistory.AlertRule sending = MonitorHistory.alertRule(connection, 1);
+            MonitorHistory.AlertRule quiet = MonitorHistory.alertRule(connection, 2);
+            assertTrue(sending.notifyQq);
+            assertTrue(sending.notifyGame);
+            assertEquals("ALL", sending.recipientScope);
+            assertEquals("INHERIT", sending.qqMode);
+            assertEquals("FAULT", sending.category);
+            assertFalse(sending.oneShot);
+            assertEquals("Alice", sending.creatorName);
+            assertEquals(player, sending.creatorPlayerId);
+            assertEquals(account, sending.creatorAccountId);
+            assertEquals(machine.toString(), sending.targets.get(0).targetKey);
+            assertFalse(quiet.notifyQq);
+            assertFalse(quiet.notifyGame);
+        }
+    }
+
+    @Test
+    void quickRuleReuseArmingAndConsumptionAreTransactional() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("quick-rules.db"), 0)) {
+            db.recordSnapshot(snapshot(1, 1_000, IDLE, null));
+            db.execute(connection -> {
+                MonitorHistory.AlertRuleTarget target = new MonitorHistory.AlertRuleTarget(machine.toString(), "研磨机");
+                MonitorHistory.AlertRule rule = MonitorHistory.createQuickAlertRule(connection, "研磨机停止提醒", target,
+                    "STOPPED_RUNNING", null, false, false, player, 1_100);
+                assertFalse(rule.notifyQq);
+                assertTrue(rule.notifyGame);
+                assertTrue(rule.oneShot);
+                assertFalse(rule.armedAtCreation);
+                assertEquals(rule.id, MonitorHistory.createQuickAlertRule(connection, "重复点击", target,
+                    "STOPPED_RUNNING", null, false, false, player, 1_200).id);
+                assertTrue(MonitorHistory.armQuickAlertRule(connection, rule.id));
+                MonitorHistory.AlertRule armed = MonitorHistory.alertRule(connection, rule.id);
+                assertTrue(armed.armedAtCreation);
+                assertEquals(rule.updatedAt, armed.updatedAt);
+                assertThrows(SQLException.class, () -> MonitorDatabase.transact(connection, () -> {
+                    assertTrue(MonitorHistory.consumeAlertRule(connection, armed, 1_300));
+                    throw new SQLException("模拟发送任务事务失败");
+                }));
+                assertNotNull(MonitorHistory.alertRule(connection, rule.id));
+                assertTrue(MonitorHistory.consumeAlertRule(connection, armed, 1_400));
+                assertFalse(MonitorHistory.consumeAlertRule(connection, armed, 1_500));
+                assertNull(MonitorHistory.alertRule(connection, rule.id));
+                assertEquals(1, ActivityLog.list(connection, "personal", player, null, 0, 2_000,
+                    "consume_alert_rule", null, null, 10).items.size());
+                assertTrue(ActivityLog.list(connection, "shared", null, null, 0, 2_000,
+                    "consume_alert_rule", null, null, 10).items.isEmpty());
+                return null;
+            });
+        }
+    }
+
+    @Test
     void protectsNewStorageAndRejectsAnotherApplicationsDatabase() throws Exception {
         Path privateDirectory = base.resolve("new-data");
         Path privateDatabase = privateDirectory.resolve("monitor.db");

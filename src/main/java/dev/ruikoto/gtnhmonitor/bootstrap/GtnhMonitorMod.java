@@ -95,6 +95,7 @@ public final class GtnhMonitorMod {
         if (event.phase != TickEvent.Phase.END || runtime == null) return;
         commands.sendReplies();
         teleports.tick(runtime);
+        runtime.inGameAlerts().broadcastPending(server);
         MonitorConfig next = runtime.config();
         if (machines != null && next != null && next != appliedConfig) {
             machines.setBudget(next.samplingIntervalMs, next.maxMachinesPerTick, next.samplingBudgetMs);
@@ -102,17 +103,20 @@ public final class GtnhMonitorMod {
         }
         if (++tick % 10 == 0) {
             Set<UUID> current = new HashSet<>();
+            Set<UUID> gameChat = new HashSet<>();
             Map<UUID, MonitorRuntime.PlayerLocation> locations = new HashMap<>();
-            if (server.isServerInOnlineMode()) {
-                long observedAt = System.currentTimeMillis();
-                for (EntityPlayerMP player : server.getConfigurationManager().playerEntityList) {
-                    UUID id = player.getUniqueID();
+            boolean verified = server.isServerInOnlineMode();
+            long observedAt = System.currentTimeMillis();
+            for (EntityPlayerMP player : server.getConfigurationManager().playerEntityList) {
+                UUID id = player.getUniqueID();
+                gameChat.add(id);
+                if (verified) {
                     current.add(id);
                     locations.put(id, new MonitorRuntime.PlayerLocation(
                         player.dimension, player.posX, player.posY, player.posZ, observedAt));
                 }
             }
-            runtime.setOnline(current);
+            runtime.setOnline(current, gameChat);
             runtime.setOnlineLocations(locations);
             if (machines != null) runtime.setSamplingStats(machines.stats());
         }

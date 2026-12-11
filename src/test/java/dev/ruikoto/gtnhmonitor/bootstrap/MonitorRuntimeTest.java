@@ -18,8 +18,10 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -390,6 +392,266 @@ class MonitorRuntimeTest {
         assertEquals("石油蒸馏 (进阶蒸馏室)", MonitorRuntime.formatMachineName("石油蒸馏 (进阶蒸馏室)", "进阶蒸馏室"));
         assertEquals("石油蒸馏（进阶蒸馏室）", MonitorRuntime.formatMachineName("石油蒸馏（进阶蒸馏室）", "进阶蒸馏室"));
         assertEquals("自定义台", MonitorRuntime.formatMachineName("自定义台", null));
+    }
+
+    @Test
+    void broadcastsEachMachinesFaultAndRecoveryWithoutCoalescingEvenWithQqDisabled() throws Exception {
+        Path server = Files.createDirectory(base.resolve("ingame-native"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, ("{\"web\":{\"enabled\":false},\"qq\":{\"enabled\":false,\"route\":\"disabled\","
+            + "\"aggregateWindowSeconds\":120,\"cooldownSeconds\":3600}}").getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot m1 = machine(world, 1, now);
+        MachineSnapshot m2 = machine(world, 2, now);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.publish(m1);
+            runtime.publish(m2);
+            runtime.fault(m1, new FaultObservation(m1.machineId, 2, 2, now, FaultObservation.Change.STARTED,
+                FaultObservation.Kind.ELECTRIC_POWER_LOSS, "power_loss"));
+            runtime.fault(m2, new FaultObservation(m2.machineId, 2, 2, now, FaultObservation.Change.STARTED,
+                FaultObservation.Kind.STEAM_SUPPLY_LOSS, "steam_loss"));
+            runStorageTick(runtime, now + 100);
+
+            java.util.List<InGameAlerts.Alert> started = runtime.inGameAlerts().drainPending();
+            assertEquals(2, started.size());
+            assertTrue(started.stream().allMatch(a -> a.change == FaultObservation.Change.STARTED));
+
+            runtime.fault(m1, new FaultObservation(m1.machineId, 3, 3, now + 500, FaultObservation.Change.RECOVERED,
+                null, null));
+            runtime.fault(m2, new FaultObservation(m2.machineId, 3, 3, now + 500, FaultObservation.Change.RECOVERED,
+                null, null));
+            runStorageTick(runtime, now + 600);
+
+            java.util.List<InGameAlerts.Alert> recovered = runtime.inGameAlerts().drainPending();
+            assertEquals(2, recovered.size());
+            assertTrue(recovered.stream().allMatch(a -> a.change == FaultObservation.Change.RECOVERED));
+
+            // 不受冷却抑制：紧接着再次故障仍立即播报
+            runtime.fault(m1, new FaultObservation(m1.machineId, 4, 4, now + 1000, FaultObservation.Change.STARTED,
+                FaultObservation.Kind.ELECTRIC_POWER_LOSS, "power_loss"));
+            runStorageTick(runtime, now + 1100);
+            java.util.List<InGameAlerts.Alert> repeated = runtime.inGameAlerts().drainPending();
+            assertEquals(1, repeated.size());
+            assertEquals(m1.machineId, repeated.get(0).machineId);
+            assertEquals(FaultObservation.Change.STARTED, repeated.get(0).change);
+        }
+    }
+
+    @Test
+    void customAlertTransitionsEnqueueInGameAlertsBasedOnRuleNotifySettingAndSkipRolledBackWrites() throws Exception {
+        Path server = Files.createDirectory(base.resolve("ingame-custom"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot mNotify = new MachineSnapshot(UUID.randomUUID(), world, 0, 10, 64, 0, 301, "油泵甲",
+            "fixture.BasicMachine", Availability.LOADED, Activity.RUNNING, true, null, EnergyKind.EU, now,
+            1L, 1L, 0, 0, 0L, null);
+        MachineSnapshot mSilent = new MachineSnapshot(UUID.randomUUID(), world, 0, 20, 64, 0, 301, "油泵乙",
+            "fixture.BasicMachine", Availability.LOADED, Activity.RUNNING, true, null, EnergyKind.EU, now,
+            1L, 1L, 0, 0, 0L, null);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.setOnline(Collections.singleton(UUID.randomUUID()));
+            runtime.publish(mNotify);
+            runtime.publish(mSilent);
+            runStorageTick(runtime, now);
+            MonitorRuntime.await(runtime.write(sql -> {
+                MonitorHistory.createAlertRule(sql, "停机推送", "MACHINE", mNotify.machineId.toString(), "油泵甲",
+                    "STOPPED_RUNNING", 0, null, true, true, UUID.randomUUID(), now);
+                MonitorHistory.createAlertRule(sql, "停机静默", "MACHINE", mSilent.machineId.toString(), "油泵乙",
+                    "STOPPED_RUNNING", 0, null, true, false, UUID.randomUUID(), now);
+                runtime.refreshAlertRules();
+                return null;
+            }));
+
+            runtime.publish(withActivity(mNotify, Activity.IDLE, now + 1000, 2L, 20L));
+            runtime.publish(withActivity(mSilent, Activity.IDLE, now + 1000, 2L, 20L));
+            runStorageTick(runtime, now + 1000);
+
+            java.util.List<InGameAlerts.Alert> started = runtime.inGameAlerts().drainPending();
+            assertEquals(1, started.size());
+            assertEquals(mNotify.machineId, started.get(0).machineId);
+            assertEquals(FaultObservation.Change.STARTED, started.get(0).change);
+            assertEquals("停机推送", started.get(0).detail);
+
+            runtime.publish(withActivity(mNotify, Activity.RUNNING, now + 2000, 3L, 40L));
+            runtime.publish(withActivity(mSilent, Activity.RUNNING, now + 2000, 3L, 40L));
+            runStorageTick(runtime, now + 2000);
+
+            java.util.List<InGameAlerts.Alert> recovered = runtime.inGameAlerts().drainPending();
+            assertEquals(1, recovered.size());
+            assertEquals(mNotify.machineId, recovered.get(0).machineId);
+            assertEquals(FaultObservation.Change.RECOVERED, recovered.get(0).change);
+
+            // 验证事务异常回滚时不会入队幽灵通知（即使 fault_incidents 已尝试打开并在后续失败）
+            MonitorRuntime.await(runtime.write(sql -> {
+                MonitorDatabase.transact(sql, () -> {
+                    sql.createStatement().execute("DROP TABLE chat_alert_incidents");
+                    return null;
+                });
+                return null;
+            }));
+            runtime.fault(mNotify, new FaultObservation(mNotify.machineId, 4, 5, now + 3000,
+                FaultObservation.Change.STARTED, FaultObservation.Kind.ELECTRIC_POWER_LOSS, "power_loss"));
+            runStorageTick(runtime, now + 3000);
+            assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
+            // 恢复表结构并确认自定义报警的独立事务回滚也不入队
+            MonitorRuntime.await(runtime.write(sql -> {
+                MonitorDatabase.transact(sql, () -> {
+                    InGameAlerts.initialize(sql);
+                    sql.createStatement().execute("CREATE TRIGGER abort_chat_alert AFTER INSERT ON chat_rule_outbox"
+                        + " BEGIN SELECT RAISE(ABORT, 'simulated_rollback'); END");
+                    return null;
+                });
+                return null;
+            }));
+            runtime.publish(withActivity(mNotify, Activity.IDLE, now + 4000, 5L, 60L));
+            runStorageTick(runtime, now + 4000);
+            assertTrue(runtime.inGameAlerts().drainPending().stream()
+                .noneMatch(alert -> alert.kind == FaultObservation.Kind.STOPPED_RUNNING));
+            assertFalse(runtime.openKinds(mNotify.machineId).contains(FaultObservation.Kind.STOPPED_RUNNING));
+        }
+    }
+
+    @Test
+    void quickNoticeWaitsForNewRunAndAnOnlineOwnerAfterSilence() throws Exception {
+        Path server = Files.createDirectory(base.resolve("quick-notice"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        UUID creator = UUID.randomUUID();
+        UUID player = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot machine = machine(world, 0, now);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.publish(machine);
+            runStorageTick(runtime, now);
+            runtime.publish(withActivity(machine, Activity.IDLE, now + 1000, 2L, 2L));
+            runStorageTick(runtime, now + 1000);
+            long id = MonitorRuntime.await(runtime.write(sql -> {
+                addRuleCreator(sql, creator, player);
+                MonitorHistory.AlertRule rule = MonitorHistory.createQuickAlertRule(sql, "等机器完成",
+                    new MonitorHistory.AlertRuleTarget(machine.machineId.toString(), null), "STOPPED_RUNNING",
+                    null, false, false, creator, now + 2000);
+                runtime.refreshAlertRules();
+                return rule.id;
+            }));
+            runtime.setOnline(Collections.singleton(player));
+            runStorageTick(runtime, now + 3000);
+            runStorageTick(runtime, now + 18000);
+            assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
+            assertNotNull(runtime.read(sql -> MonitorHistory.alertRule(sql, id)));
+
+            runtime.publish(withActivity(machine, Activity.RUNNING, now + 19000, 3L, 3L));
+            runtime.publish(withActivity(machine, Activity.IDLE, now + 20000, 4L, 4L));
+            runStorageTick(runtime, now + 20000);
+            assertTrue(runtime.read(sql -> MonitorHistory.alertRule(sql, id)).armedAtCreation);
+            MonitorRuntime.await(runtime.write(sql -> MonitorHistory.setSilence(sql, machine.machineId, null,
+                now + 36000, creator, now + 21000)));
+            runStorageTick(runtime, now + 35000);
+            assertNotNull(runtime.read(sql -> MonitorHistory.alertRule(sql, id)));
+            assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
+
+            runtime.setOnline(Collections.singleton(UUID.randomUUID()));
+            runStorageTick(runtime, now + 37000);
+            assertNotNull(runtime.read(sql -> MonitorHistory.alertRule(sql, id)));
+            assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
+
+            runtime.setOnline(Collections.singleton(player));
+            runStorageTick(runtime, now + 38000);
+            java.util.List<InGameAlerts.Alert> reminders = runtime.inGameAlerts().drainPending();
+            assertEquals(1, reminders.size());
+            assertEquals(player, reminders.get(0).recipient);
+            assertTrue(reminders.get(0).notice);
+            assertNull(runtime.read(sql -> MonitorHistory.alertRule(sql, id)));
+            assertTrue(runtime.openKinds(machine.machineId).isEmpty());
+            assertTrue(runtime.read(sql -> MonitorHistory.activeKinds(sql, world)).isEmpty());
+            runStorageTick(runtime, now + 39000);
+            assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
+        }
+    }
+
+    @Test
+    void overlappingFaultRulesNotifyTheirOwnPlayersAndRetainOneFaultAcrossRestart() throws Exception {
+        Path server = Files.createDirectory(base.resolve("overlapping-rules"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        UUID firstOwner = UUID.randomUUID();
+        UUID secondOwner = UUID.randomUUID();
+        UUID firstPlayer = UUID.randomUUID();
+        UUID secondPlayer = UUID.randomUUID();
+        Set<UUID> online = new HashSet<>(java.util.Arrays.asList(firstPlayer, secondPlayer));
+        long now = System.currentTimeMillis();
+        MachineSnapshot machine = machine(world, 0, now);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.setOnline(online);
+            runtime.publish(machine);
+            runStorageTick(runtime, now);
+            MonitorRuntime.await(runtime.write(sql -> {
+                addRuleCreator(sql, firstOwner, firstPlayer);
+                addRuleCreator(sql, secondOwner, secondPlayer);
+                for (UUID owner : new UUID[] { firstOwner, secondOwner }) {
+                    MonitorHistory.createAlertRule(sql, "个人故障", "MACHINE", Collections.singletonList(
+                        new MonitorHistory.AlertRuleTarget(machine.machineId.toString(), null)), "STOPPED_RUNNING",
+                        0, null, true, new MonitorHistory.AlertDelivery(false, true, "SELF", "PRIVATE_ONLY",
+                            "FAULT", owner.equals(firstOwner)), owner, now);
+                }
+                runtime.refreshAlertRules();
+                return null;
+            }));
+            runtime.publish(withActivity(machine, Activity.IDLE, now + 1000, 2L, 2L));
+            runStorageTick(runtime, now + 1000);
+            java.util.List<InGameAlerts.Alert> started = runtime.inGameAlerts().drainPending();
+            assertEquals(2, started.size());
+            assertEquals(online, started.stream().map(alert -> alert.recipient)
+                .collect(java.util.stream.Collectors.toSet()));
+            assertEquals(1, runtime.alertRules().size());
+            assertEquals(Collections.singleton(FaultObservation.Kind.STOPPED_RUNNING), runtime.openKinds(machine.machineId));
+        }
+        try (MonitorRuntime restarted = new MonitorRuntime(config, server)) {
+            restarted.setWorldId(world);
+            MonitorRuntime.await(restarted.reload());
+            restarted.setOnline(online);
+            runStorageTick(restarted, now + 3000);
+            assertTrue(restarted.inGameAlerts().drainPending().isEmpty());
+            assertEquals(Collections.singleton(FaultObservation.Kind.STOPPED_RUNNING), restarted.openKinds(machine.machineId));
+            restarted.publish(withActivity(machine, Activity.RUNNING, now + 4000, 3L, 3L));
+            runStorageTick(restarted, now + 4000);
+            assertTrue(restarted.openKinds(machine.machineId).isEmpty());
+            java.util.List<InGameAlerts.Alert> recovered = restarted.inGameAlerts().drainPending();
+            assertEquals(1, recovered.size());
+            assertEquals(secondPlayer, recovered.get(0).recipient);
+            assertEquals(FaultObservation.Change.RECOVERED, recovered.get(0).change);
+        }
+    }
+
+    private static void addRuleCreator(Connection connection, UUID account, UUID player) throws Exception {
+        try (PreparedStatement insert = connection.prepareStatement(
+            "INSERT INTO web_accounts(id,username,password,player_id) VALUES(?,?,'test',?)")) {
+            insert.setString(1, account.toString());
+            insert.setString(2, account.toString());
+            insert.setString(3, player.toString());
+            insert.executeUpdate();
+        }
+    }
+
+    private static MachineSnapshot withActivity(MachineSnapshot baseSnapshot, Activity next, long time,
+        long nextSequence, long tick) {
+        return new MachineSnapshot(baseSnapshot.machineId, baseSnapshot.worldId, baseSnapshot.dimension, baseSnapshot.x,
+            baseSnapshot.y, baseSnapshot.z, baseSnapshot.metaId, baseSnapshot.name, baseSnapshot.machineClass,
+            baseSnapshot.availability, next, baseSnapshot.enabled, baseSnapshot.formed, baseSnapshot.energyKind,
+            time, nextSequence, tick, baseSnapshot.progress, baseSnapshot.maxProgress, baseSnapshot.energyPerTick,
+            baseSnapshot.recipe);
     }
 
     private static MachineSnapshot machine(UUID world, int position, long now) {

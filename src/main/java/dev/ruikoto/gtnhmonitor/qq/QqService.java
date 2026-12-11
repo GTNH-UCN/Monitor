@@ -226,6 +226,46 @@ public final class QqService implements AutoCloseable {
         }
     }
 
+    /**
+     * 在调用者的写事务内登记自定义规则的 QQ 事件，保留同一事件的原始投递目标以便发送恢复通知。
+     *
+     * @param connection 监控数据库的单写连接
+     * @param event 使用全局事件编号的规则触发或恢复
+     * @param ruleId 对应规则的编号，用于隔离投递冷却
+     * @param personalPlayer 个人规则创建者绑定的 Minecraft UUID，全员规则传 null
+     * @param qqMode 规则的 QQ 发送方式，旧规则可用 INHERIT 沿用服务器设置
+     * @param notice 是否为中性通知
+     * @param oneShot 是否要求存在可接收目标才接受发送任务，且不跟踪恢复
+     * @return 触发已进入待发送队列或恢复已处理时返回 true
+     * @throws SQLException 读取目标、写入投递或处理恢复失败
+     */
+    public boolean recordCustomAlert(Connection connection, QqFault event, long ruleId, UUID personalPlayer,
+        String qqMode, boolean notice, boolean oneShot) throws SQLException {
+        QqConfig current;
+        boolean allowSending;
+        synchronized (configurationLock) {
+            current = config;
+            allowSending = faultSendingEnabled;
+        }
+        Set<UUID> online = oneShot && allowSending ? onlinePlayers.get() : Collections.emptySet();
+        boolean accepted = QqStore.recordCustomAlert(connection, current, event, time.getAsLong(), allowSending,
+            ruleId, personalPlayer, qqMode, notice, oneShot, online);
+        if (!accepted && allowSending && !oneShot) droppedFaults.incrementAndGet();
+        return accepted;
+    }
+
+    /**
+     * 将独立的自定义 QQ 事件关联到网页故障，在故障详情中查看投递结果。
+     *
+     * @param connection 当前故障写入事务的连接
+     * @param eventId 规则触发的事件编号
+     * @param incidentId 网页故障编号，同机同类规则可以共用
+     * @throws SQLException 关联写入失败
+     */
+    public void associateCustomFault(Connection connection, long eventId, long incidentId) throws SQLException {
+        QqStore.associateCustomFault(connection, eventId, incidentId);
+    }
+
     /** 使被拆除机器的历史故障结束，不生成恢复通知。 */
     public void removeFault(Connection connection, long incidentId) throws SQLException {
         QqStore.removeFault(connection, incidentId);

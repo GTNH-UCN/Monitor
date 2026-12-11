@@ -640,45 +640,37 @@ public final class MonitorHistory {
 
     private static final int MAX_RULE_TARGETS = 100;
 
+    private static final String RULE_QUERY = "SELECT r.*,a.username AS creator_name,a.player_id AS creator_player"
+        + " FROM alert_rules r LEFT JOIN web_accounts a ON a.id=r.created_by";
+
+    /** 读取评估器使用的规则，包含个人规则和创建者的游戏身份。 */
     public static List<AlertRule> alertRules(Connection connection) throws SQLException {
         List<AlertRuleRow> rowsList = new ArrayList<>();
         try (Statement sql = connection.createStatement();
-            ResultSet rows = sql.executeQuery(
-                "SELECT id,name,scope,target_key,target_label,rule_type,grace_seconds,threshold,enabled,notify_qq,"
-                    + "updated_at FROM alert_rules ORDER BY enabled DESC,id DESC LIMIT 500")) {
+            ResultSet rows = sql.executeQuery(RULE_QUERY + " ORDER BY r.enabled DESC,r.id DESC LIMIT 500")) {
             while (rows.next()) rowsList.add(new AlertRuleRow(rows));
         }
         if (rowsList.isEmpty()) return Collections.emptyList();
         Map<Long, List<AlertRuleTarget>> targetMap = loadAlertRuleTargets(connection);
         List<AlertRule> result = new ArrayList<>(rowsList.size());
-        for (AlertRuleRow row : rowsList) {
-            List<AlertRuleTarget> targets = targetMap.get(row.id);
-            if (targets == null || targets.isEmpty()) {
-                targets = Collections.singletonList(new AlertRuleTarget(row.targetKey, row.targetLabel));
-            }
-            result.add(new AlertRule(row, targets));
-        }
+        for (AlertRuleRow row : rowsList) result.add(new AlertRule(row, targetMap.get(row.id)));
         return result;
     }
 
+    /** 按编号读取规则及创建者，调用者负责检查访问权限。 */
     public static AlertRule alertRule(Connection connection, long id) throws SQLException {
         AlertRuleRow rowData;
-        try (PreparedStatement sql = connection.prepareStatement(
-            "SELECT id,name,scope,target_key,target_label,rule_type,grace_seconds,threshold,enabled,notify_qq,"
-                + "updated_at FROM alert_rules WHERE id=?")) {
+        try (PreparedStatement sql = connection.prepareStatement(RULE_QUERY + " WHERE r.id=?")) {
             sql.setLong(1, id);
             try (ResultSet row = sql.executeQuery()) {
                 if (!row.next()) return null;
                 rowData = new AlertRuleRow(row);
             }
         }
-        List<AlertRuleTarget> targets = loadAlertRuleTargets(connection, id);
-        if (targets.isEmpty()) {
-            targets = Collections.singletonList(new AlertRuleTarget(rowData.targetKey, rowData.targetLabel));
-        }
-        return new AlertRule(rowData, targets);
+        return new AlertRule(rowData, loadAlertRuleTargets(connection, id));
     }
 
+    /** 使用旧版的双渠道开关创建持续故障规则。 */
     public static AlertRule createAlertRule(Connection connection, String name, String scope, String targetKey,
         String targetLabel, String ruleType, int graceSeconds, Long threshold, boolean enabled, boolean notifyQq,
         UUID actor, long now) throws SQLException {
@@ -687,55 +679,100 @@ public final class MonitorHistory {
             ruleType, graceSeconds, threshold, enabled, notifyQq, actor, now);
     }
 
+    /** 使用旧版的双渠道开关创建持续故障规则。 */
     public static AlertRule createAlertRule(Connection connection, String name, String scope,
         List<AlertRuleTarget> targets, String ruleType, int graceSeconds, Long threshold, boolean enabled,
         boolean notifyQq, UUID actor, long now) throws SQLException {
+        return createAlertRule(connection, name, scope, targets, ruleType, graceSeconds, threshold, enabled,
+            AlertDelivery.legacy(notifyQq), actor, now);
+    }
+
+    /** 创建常规规则。创建者身份随规则保存，后续编辑不会改变创建者。 */
+    public static AlertRule createAlertRule(Connection connection, String name, String scope,
+        List<AlertRuleTarget> targets, String ruleType, int graceSeconds, Long threshold, boolean enabled,
+        AlertDelivery delivery, UUID actor, long now) throws SQLException {
+        return createAlertRule(connection, name, scope, targets, ruleType, graceSeconds, threshold, enabled,
+            delivery, false, false, actor, now);
+    }
+
+    /** 创建或复用尚未生效的同款单机快捷提醒。 */
+    public static AlertRule createQuickAlertRule(Connection connection, String name, AlertRuleTarget target,
+        String ruleType, Long threshold, boolean notifyQq, boolean armedAtCreation, UUID actor, long now)
+        throws SQLException {
+        String type = cleanRuleType(ruleType);
+        String targetKey = cleanMachineKey(target.targetKey);
+        int grace = "MACHINE_REMOVED".equals(type) ? 0 : 15;
+        validateRuleParams(type, grace, threshold);
+        if (!"LOW_ENERGY_DRAW".equals(type) && threshold != null) {
+            throw new IllegalArgumentException("仅耗能过低条件使用耗能下限阈值");
+        }
+        return MonitorDatabase.transact(connection, () -> {
+            try (PreparedStatement query = connection.prepareStatement(
+                "SELECT id FROM alert_rules WHERE quick=1 AND enabled=1 AND created_by=? AND scope='MACHINE'"
+                    + " AND target_key=? AND rule_type=? AND threshold IS ? AND grace_seconds=?"
+                    + " AND notify_qq=? AND notify_game=1 AND category='NOTICE' AND one_shot=1"
+                    + " AND recipient_scope='SELF' AND qq_mode='PREFER_PRIVATE'"
+                    + " AND (SELECT count(*) FROM alert_rule_targets t WHERE t.rule_id=alert_rules.id)=1"
+                    + " ORDER BY id DESC LIMIT 1")) {
+                query.setString(1, actor.toString());
+                query.setString(2, targetKey);
+                query.setString(3, type);
+                SnapshotHistory.setLong(query, 4, threshold);
+                query.setInt(5, grace);
+                query.setBoolean(6, notifyQq);
+                Long id;
+                try (ResultSet row = query.executeQuery()) {
+                    id = row.next() ? row.getLong(1) : null;
+                }
+                if (id != null) return alertRule(connection, id);
+            }
+            AlertDelivery delivery = new AlertDelivery(notifyQq, true, "SELF", "PREFER_PRIVATE", "NOTICE", true);
+            return createAlertRule(connection, name, "MACHINE", Collections.singletonList(target), type, grace,
+                threshold, true, delivery, true, "STOPPED_RUNNING".equals(type) && armedAtCreation, actor, now);
+        });
+    }
+
+    private static AlertRule createAlertRule(Connection connection, String name, String scope,
+        List<AlertRuleTarget> targets, String ruleType, int graceSeconds, Long threshold, boolean enabled,
+        AlertDelivery delivery, boolean quick, boolean armedAtCreation, UUID actor, long now) throws SQLException {
         String cleanName = cleanText(name, 80, true);
         String cleanScope = cleanScope(scope);
         List<AlertRuleTarget> cleanTargets = cleanAlertTargets(cleanScope, targets);
         String cleanType = cleanRuleType(ruleType);
         int effectiveGrace = "MACHINE_REMOVED".equals(cleanType) ? 0 : graceSeconds;
         validateRuleParams(cleanType, effectiveGrace, threshold);
-        String primaryKey = cleanTargets.get(0).targetKey;
-        String summaryLabel = summarizeTargets(cleanTargets);
-        AlertRule[] created = new AlertRule[1];
-        MonitorDatabase.transaction(connection, () -> {
+        return MonitorDatabase.transact(connection, () -> {
             if ("MACHINE".equals(cleanScope)) {
                 for (AlertRuleTarget target : cleanTargets) requireMachineExists(connection, target.targetKey);
             }
             if (countRows(connection, "SELECT COUNT(*) FROM alert_rules", null) >= 500) {
-                throw new IllegalArgumentException("自定义报警规则最多创建 500 条");
+                throw new IllegalArgumentException("通知规则最多创建 500 条");
             }
-            AlertRuleRow inserted;
+            long id;
             try (PreparedStatement sql = connection.prepareStatement(
                 "INSERT INTO alert_rules(name,scope,target_key,target_label,rule_type,grace_seconds,threshold,"
-                    + "enabled,notify_qq,created_by,updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
-                    + " RETURNING id,name,scope,target_key,target_label,rule_type,grace_seconds,threshold,enabled,"
-                    + "notify_qq,updated_at")) {
-                sql.setString(1, cleanName);
-                sql.setString(2, cleanScope);
-                sql.setString(3, primaryKey);
-                sql.setString(4, summaryLabel);
-                sql.setString(5, cleanType);
-                sql.setInt(6, effectiveGrace);
-                SnapshotHistory.setLong(sql, 7, "LOW_ENERGY_DRAW".equals(cleanType) ? threshold : null);
-                sql.setBoolean(8, enabled);
-                sql.setBoolean(9, notifyQq);
-                sql.setString(10, actor.toString());
-                sql.setString(11, actor.toString());
-                sql.setLong(12, now);
+                    + "enabled,notify_qq,notify_game,recipient_scope,qq_mode,category,one_shot,"
+                    + "created_by,updated_by,updated_at,quick,armed_at_creation)"
+                    + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id")) {
+                writeAlertRule(sql, cleanName, cleanScope, cleanTargets, cleanType, effectiveGrace, threshold, enabled,
+                    delivery);
+                sql.setString(15, actor.toString());
+                sql.setString(16, actor.toString());
+                sql.setLong(17, now);
+                sql.setBoolean(18, quick);
+                sql.setBoolean(19, armedAtCreation);
                 try (ResultSet row = sql.executeQuery()) {
-                    if (!row.next()) throw new SQLException("无法创建报警规则");
-                    inserted = new AlertRuleRow(row);
+                    if (!row.next()) throw new SQLException("无法创建通知规则");
+                    id = row.getLong(1);
                 }
             }
-            replaceAlertRuleTargets(connection, inserted.id, cleanTargets);
-            created[0] = new AlertRule(inserted, cleanTargets);
-            audit(connection, actor, now, "create_alert_rule", cleanName);
+            replaceAlertRuleTargets(connection, id, cleanTargets);
+            auditAlertRule(connection, delivery.recipientScope, actor, now, "create_alert_rule", cleanName);
+            return alertRule(connection, id);
         });
-        return created[0];
     }
 
+    /** 通过旧版参数更新持续故障规则。 */
     public static AlertRule updateAlertRule(Connection connection, long id, String name, String scope, String targetKey,
         String targetLabel, String ruleType, int graceSeconds, Long threshold, boolean enabled, boolean notifyQq,
         UUID actor, long now) throws SQLException {
@@ -744,62 +781,117 @@ public final class MonitorHistory {
             ruleType, graceSeconds, threshold, enabled, notifyQq, actor, now);
     }
 
+    /** 通过旧版参数更新持续故障规则。 */
     public static AlertRule updateAlertRule(Connection connection, long id, String name, String scope,
         List<AlertRuleTarget> targets, String ruleType, int graceSeconds, Long threshold, boolean enabled,
         boolean notifyQq, UUID actor, long now) throws SQLException {
+        return updateAlertRule(connection, id, name, scope, targets, ruleType, graceSeconds, threshold, enabled,
+            AlertDelivery.legacy(notifyQq), actor, now);
+    }
+
+    /** 更新规则内容，保留创建者和仍匹配原快捷目标时的停止运行基线。 */
+    public static AlertRule updateAlertRule(Connection connection, long id, String name, String scope,
+        List<AlertRuleTarget> targets, String ruleType, int graceSeconds, Long threshold, boolean enabled,
+        AlertDelivery delivery, UUID actor, long now) throws SQLException {
         String cleanName = cleanText(name, 80, true);
         String cleanScope = cleanScope(scope);
         List<AlertRuleTarget> cleanTargets = cleanAlertTargets(cleanScope, targets);
         String cleanType = cleanRuleType(ruleType);
         int effectiveGrace = "MACHINE_REMOVED".equals(cleanType) ? 0 : graceSeconds;
         validateRuleParams(cleanType, effectiveGrace, threshold);
-        String primaryKey = cleanTargets.get(0).targetKey;
-        String summaryLabel = summarizeTargets(cleanTargets);
-        AlertRule[] updated = new AlertRule[1];
-        MonitorDatabase.transaction(connection, () -> {
+        return MonitorDatabase.transact(connection, () -> {
             AlertRule existing = alertRule(connection, id);
-            if (existing == null) return;
+            if (existing == null) return null;
             if ("MACHINE".equals(cleanScope)) {
                 Set<String> alreadyBound = "MACHINE".equals(existing.scope) ? existing.targetKeys : Collections.emptySet();
                 for (AlertRuleTarget target : cleanTargets) {
-                    if (!alreadyBound.contains(target.targetKey)) {
-                        requireMachineExists(connection, target.targetKey);
-                    }
+                    if (!alreadyBound.contains(target.targetKey)) requireMachineExists(connection, target.targetKey);
                 }
             }
-            AlertRuleRow saved;
+            boolean keepQuick = existing.quick && cleanScope.equals(existing.scope) && cleanTargets.size() == 1
+                && cleanTargets.get(0).targetKey.equals(existing.targetKey) && cleanType.equals(existing.ruleType);
             try (PreparedStatement sql = connection.prepareStatement(
                 "UPDATE alert_rules SET name=?,scope=?,target_key=?,target_label=?,rule_type=?,grace_seconds=?,"
-                    + "threshold=?,enabled=?,notify_qq=?,updated_by=?,updated_at=? WHERE id=?"
-                    + " RETURNING id,name,scope,target_key,target_label,rule_type,grace_seconds,threshold,enabled,"
-                    + "notify_qq,updated_at")) {
-                sql.setString(1, cleanName);
-                sql.setString(2, cleanScope);
-                sql.setString(3, primaryKey);
-                sql.setString(4, summaryLabel);
-                sql.setString(5, cleanType);
-                sql.setInt(6, effectiveGrace);
-                SnapshotHistory.setLong(sql, 7, "LOW_ENERGY_DRAW".equals(cleanType) ? threshold : null);
-                sql.setBoolean(8, enabled);
-                sql.setBoolean(9, notifyQq);
-                sql.setString(10, actor.toString());
-                sql.setLong(11, now);
-                sql.setLong(12, id);
-                try (ResultSet row = sql.executeQuery()) {
-                    if (!row.next()) return;
-                    saved = new AlertRuleRow(row);
-                }
+                    + "threshold=?,enabled=?,notify_qq=?,notify_game=?,recipient_scope=?,qq_mode=?,category=?,"
+                    + "one_shot=?,updated_by=?,updated_at=?,quick=?,armed_at_creation=? WHERE id=?")) {
+                writeAlertRule(sql, cleanName, cleanScope, cleanTargets, cleanType, effectiveGrace, threshold, enabled,
+                    delivery);
+                sql.setString(15, actor.toString());
+                sql.setLong(16, now);
+                sql.setBoolean(17, keepQuick);
+                sql.setBoolean(18, keepQuick && existing.armedAtCreation);
+                sql.setLong(19, id);
+                if (sql.executeUpdate() != 1) return null;
             }
             replaceAlertRuleTargets(connection, id, cleanTargets);
-            updated[0] = new AlertRule(saved, cleanTargets);
-            audit(connection, actor, now, "update_alert_rule", cleanName);
+            auditAlertRule(connection, delivery.recipientScope, actor, now, "update_alert_rule", cleanName);
+            return alertRule(connection, id);
         });
-        return updated[0];
     }
 
+    private static void writeAlertRule(PreparedStatement sql, String name, String scope,
+        List<AlertRuleTarget> targets, String ruleType, int grace, Long threshold, boolean enabled,
+        AlertDelivery delivery) throws SQLException {
+        sql.setString(1, name);
+        sql.setString(2, scope);
+        sql.setString(3, targets.get(0).targetKey);
+        sql.setString(4, summarizeTargets(targets));
+        sql.setString(5, ruleType);
+        sql.setInt(6, grace);
+        SnapshotHistory.setLong(sql, 7, "LOW_ENERGY_DRAW".equals(ruleType) ? threshold : null);
+        sql.setBoolean(8, enabled);
+        sql.setBoolean(9, delivery.notifyQq);
+        sql.setBoolean(10, delivery.notifyGame);
+        sql.setString(11, delivery.recipientScope);
+        sql.setString(12, delivery.qqMode);
+        sql.setString(13, delivery.category);
+        sql.setBoolean(14, delivery.oneShot);
+    }
+
+    /** 删除规则与目标，并按接收范围写入可见的操作日志。 */
     public static boolean deleteAlertRule(Connection connection, long id, UUID actor, long now) throws SQLException {
-        return deleteAndAudit(connection, "DELETE FROM alert_rules WHERE id=? RETURNING name", id, actor, now,
-            "delete_alert_rule");
+        return removeAlertRule(connection, id, actor, now, false);
+    }
+
+    /** 在发送任务的同一事务中消耗一次性规则，调用者负责处理未删除的情况。 */
+    public static boolean consumeAlertRule(Connection connection, AlertRule rule, long now) throws SQLException {
+        return removeAlertRule(connection, rule.id, rule.creatorAccountId, now, true);
+    }
+
+    /** 记录快捷停止运行提醒已观察到运行，重启后仍可捕捉随后的停机。 */
+    public static boolean armQuickAlertRule(Connection connection, long id) throws SQLException {
+        try (PreparedStatement sql = connection.prepareStatement(
+            "UPDATE alert_rules SET armed_at_creation=1 WHERE id=? AND quick=1 AND armed_at_creation=0")) {
+            sql.setLong(1, id);
+            return sql.executeUpdate() == 1;
+        }
+    }
+
+    private static boolean removeAlertRule(Connection connection, long id, UUID actor, long now, boolean consumed)
+        throws SQLException {
+        return MonitorDatabase.transact(connection, () -> {
+            String name;
+            String recipientScope;
+            try (PreparedStatement sql = connection.prepareStatement(
+                "DELETE FROM alert_rules WHERE id=?" + (consumed ? " AND enabled=1 AND one_shot=1" : "")
+                    + " RETURNING name,recipient_scope")) {
+                sql.setLong(1, id);
+                try (ResultSet row = sql.executeQuery()) {
+                    if (!row.next()) return false;
+                    name = row.getString(1);
+                    recipientScope = row.getString(2);
+                }
+            }
+            auditAlertRule(connection, recipientScope, actor, now,
+                consumed ? "consume_alert_rule" : "delete_alert_rule", name);
+            return true;
+        });
+    }
+
+    private static void auditAlertRule(Connection connection, String recipientScope, UUID actor, long now,
+        String action, String name) throws SQLException {
+        ActivityLog.record(connection, actor, null, now, "SELF".equals(recipientScope) ? "personal" : "shared",
+            action, name, "done");
     }
 
     private static List<AlertRuleTarget> cleanAlertTargets(String scope, List<AlertRuleTarget> rawTargets) {
@@ -939,7 +1031,7 @@ public final class MonitorHistory {
         String value = type == null ? "" : type.trim().toUpperCase(java.util.Locale.ROOT);
         if (!"STOPPED_RUNNING".equals(value) && !"CHUNK_UNLOADED".equals(value) && !"PROLONGED_IDLE".equals(value)
             && !"LOW_ENERGY_DRAW".equals(value) && !"MACHINE_REMOVED".equals(value)) {
-            throw new IllegalArgumentException("不支持的报警规则类型");
+            throw new IllegalArgumentException("不支持的通知规则触发条件");
         }
         return value;
     }
@@ -949,7 +1041,7 @@ public final class MonitorHistory {
             throw new IllegalArgumentException("持续时间必须在 0 到 86400 秒之间");
         }
         if ("LOW_ENERGY_DRAW".equals(ruleType) && (threshold == null || threshold < 1 || threshold > 1_000_000_000L)) {
-            throw new IllegalArgumentException("低耗能报警需要有效的正整数耗能阈值");
+            throw new IllegalArgumentException("耗能过低条件需要有效的正整数耗能阈值");
         }
     }
 
@@ -1330,8 +1422,46 @@ public final class MonitorHistory {
         }
     }
 
-    private static final class AlertRuleRow {
+    /** 自定义规则的消息分发设定。 */
+    public static final class AlertDelivery {
+        public final boolean notifyQq;
+        public final boolean notifyGame;
+        public final String recipientScope;
+        public final String qqMode;
+        public final String category;
+        public final boolean oneShot;
 
+        /** 创建经约束校验的分发设定。 */
+        public AlertDelivery(boolean notifyQq, boolean notifyGame, String recipientScope, String qqMode,
+            String category, boolean oneShot) {
+            if (!"SELF".equals(recipientScope) && !"ALL".equals(recipientScope)) {
+                throw new IllegalArgumentException("接收范围必须为仅本人或所有人");
+            }
+            if (!"PREFER_PRIVATE".equals(qqMode) && !"PRIVATE_ONLY".equals(qqMode)
+                && !("ALL".equals(recipientScope) && ("GROUP_ONLY".equals(qqMode) || "INHERIT".equals(qqMode)))) {
+                throw new IllegalArgumentException("所选接收范围不支持此 QQ 发送方式");
+            }
+            if (!"NOTICE".equals(category) && !"FAULT".equals(category)) {
+                throw new IllegalArgumentException("规则类别必须为通知或故障");
+            }
+            if ((oneShot || "NOTICE".equals(category)) && !notifyQq && !notifyGame) {
+                throw new IllegalArgumentException("至少开启 QQ 通知或游戏内通知");
+            }
+            this.notifyQq = notifyQq;
+            this.notifyGame = notifyGame;
+            this.recipientScope = recipientScope;
+            this.qqMode = qqMode;
+            this.category = category;
+            this.oneShot = oneShot;
+        }
+
+        /** 将旧版联动开关映射为原有全员故障推送行为。 */
+        public static AlertDelivery legacy(boolean notifyQq) {
+            return new AlertDelivery(notifyQq, notifyQq, "ALL", "INHERIT", "FAULT", false);
+        }
+    }
+
+    private static final class AlertRuleRow {
         final long id;
         final String name;
         final String scope;
@@ -1341,8 +1471,13 @@ public final class MonitorHistory {
         final int graceSeconds;
         final Long threshold;
         final boolean enabled;
-        final boolean notifyQq;
+        final AlertDelivery delivery;
         final long updatedAt;
+        final UUID creatorAccountId;
+        final UUID creatorPlayerId;
+        final String creatorName;
+        final boolean quick;
+        final boolean armedAtCreation;
 
         AlertRuleRow(ResultSet row) throws SQLException {
             id = row.getLong("id");
@@ -1354,13 +1489,22 @@ public final class MonitorHistory {
             graceSeconds = row.getInt("grace_seconds");
             threshold = SnapshotHistory.getLong(row, "threshold");
             enabled = row.getBoolean("enabled");
-            notifyQq = row.getBoolean("notify_qq");
+            delivery = new AlertDelivery(row.getBoolean("notify_qq"), row.getBoolean("notify_game"),
+                row.getString("recipient_scope"), row.getString("qq_mode"), row.getString("category"),
+                row.getBoolean("one_shot"));
             updatedAt = row.getLong("updated_at");
+            creatorAccountId = UUID.fromString(row.getString("created_by"));
+            String playerId = row.getString("creator_player");
+            creatorPlayerId = playerId == null ? null : UUID.fromString(playerId);
+            String username = row.getString("creator_name");
+            creatorName = username == null ? "已删除账号" : username;
+            quick = row.getBoolean("quick");
+            armedAtCreation = row.getBoolean("armed_at_creation");
         }
     }
 
+    /** 已保存规则及其用于评估与消息路由的创建者身份。 */
     public static final class AlertRule {
-
         public final long id;
         public final String name;
         public final String scope;
@@ -1372,27 +1516,50 @@ public final class MonitorHistory {
         public final Long threshold;
         public final boolean enabled;
         public final boolean notifyQq;
+        public final boolean notifyGame;
+        public final String recipientScope;
+        public final String qqMode;
+        public final String category;
+        public final boolean oneShot;
         public final long updatedAt;
+        public final String creatorName;
+        public final transient UUID creatorAccountId;
+        public final transient UUID creatorPlayerId;
+        public final transient boolean quick;
+        public final transient boolean armedAtCreation;
         private final transient Set<String> targetKeys;
 
         private AlertRule(AlertRuleRow row, List<AlertRuleTarget> targets) {
             this.id = row.id;
             this.name = row.name;
             this.scope = row.scope;
-            this.targets = Collections.unmodifiableList(new ArrayList<>(targets));
-            this.targetKey = this.targets.isEmpty() ? row.targetKey : this.targets.get(0).targetKey;
+            this.targets = targets == null || targets.isEmpty()
+                ? Collections.singletonList(new AlertRuleTarget(row.targetKey, row.targetLabel))
+                : Collections.unmodifiableList(new ArrayList<>(targets));
+            this.targetKey = this.targets.get(0).targetKey;
             this.targetLabel = row.targetLabel;
             this.ruleType = row.ruleType;
             this.graceSeconds = row.graceSeconds;
             this.threshold = row.threshold;
             this.enabled = row.enabled;
-            this.notifyQq = row.notifyQq;
+            this.notifyQq = row.delivery.notifyQq;
+            this.notifyGame = row.delivery.notifyGame;
+            this.recipientScope = row.delivery.recipientScope;
+            this.qqMode = row.delivery.qqMode;
+            this.category = row.delivery.category;
+            this.oneShot = row.delivery.oneShot;
             this.updatedAt = row.updatedAt;
+            this.creatorName = row.creatorName;
+            this.creatorAccountId = row.creatorAccountId;
+            this.creatorPlayerId = row.creatorPlayerId;
+            this.quick = row.quick;
+            this.armedAtCreation = row.armedAtCreation;
             Set<String> keys = new HashSet<>(this.targets.size() * 2);
             for (AlertRuleTarget item : this.targets) keys.add(item.targetKey);
             this.targetKeys = Collections.unmodifiableSet(keys);
         }
 
+        /** 检查规则是否包含指定机器或型号标识。 */
         public boolean hasTargetKey(String key) {
             return key != null && targetKeys.contains(key);
         }

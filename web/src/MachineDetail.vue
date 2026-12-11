@@ -2,7 +2,7 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import {
   isUnauthorized, message, request, type ChartPoint, type Fault, type Group, type History,
-  type IconPack, type Machine, type TeleportDestination, type User,
+  type AlertRule, type IconPack, type Machine, type QuickAlertRequest, type TeleportDestination, type User,
 } from './api'
 import {
   coordinates, dimensionName, duration, faultEndLabel, faultId, faultKindName, faultName, isAccountBound,
@@ -11,7 +11,9 @@ import {
 } from './display'
 import AssetIcon from './components/AssetIcon.vue'
 import MachineHistoryModal from './components/MachineHistoryModal.vue'
+import QuickAlertButton from './components/QuickAlertButton.vue'
 import SearchableSelect, { type SelectOption } from './components/SearchableSelect.vue'
+import SplitActionButton from './components/SplitActionButton.vue'
 import TimeRangeBar, { type TimeRange } from './components/TimeRangeBar.vue'
 import UiIcon from './components/UiIcon.vue'
 import ResourceRows from './ResourceRows.vue'
@@ -44,6 +46,7 @@ const props = defineProps<{
   hiddenReason?: string
   now: number
   saveLabels: (labels: MachineLabels) => Promise<boolean>
+  createQuickAlert: (data: QuickAlertRequest) => Promise<AlertRule | null>
 }>()
 
 const emit = defineEmits<{
@@ -64,6 +67,7 @@ const savingLabels = ref(false)
 const draft = ref({ alias: '', groupId: '', notes: '' })
 const positionStatus = ref('')
 const positionError = ref('')
+const quickAlertFeedback = ref({ text: '', error: false })
 const copyFallback = ref('')
 const teleporting = ref(false)
 let active = true
@@ -75,6 +79,7 @@ const historyModalOpen = ref(false)
 watch(() => props.machine.machineId, () => {
   editingLabels.value = false
   historyModalOpen.value = false
+  quickAlertFeedback.value = { text: '', error: false }
   clearPositionFeedback()
 })
 onBeforeUnmount(() => { active = false })
@@ -97,6 +102,7 @@ const groupOptions = computed<SelectOption[]>(() => [
   ...props.groups.map(g => ({ value: String(g.id), label: g.name })),
 ])
 const hiddenByRule = computed(() => Boolean(props.hiddenReason) && props.personalHiddenId == null)
+const hideLabel = computed(() => props.personalHiddenId != null ? '取消个人隐藏' : '隐藏此机器')
 const progress = computed(() => progressPercent(props.machine))
 const energyKind = computed(() => lower(props.machine.energyKind))
 
@@ -305,33 +311,42 @@ async function teleport() {
           <UiIcon name="copy" :size="13" />
           复制坐标
         </button>
-        <button type="button" class="small subtle-btn" @click="copy(teleportCommand(machine), '传送指令')">
-          <UiIcon name="terminal" :size="13" />
-          复制传送指令
-        </button>
-        <button type="button" class="small primary" :disabled="teleporting" @click="teleport">
-          <UiIcon name="teleport" :size="13" />
-          {{ teleporting ? '正在传送…' : '传送过去' }}
-        </button>
+        <SplitActionButton group-label="传送" menu-label="更多传送操作" panel-label="传送操作" :menu-width="156" :busy="teleporting" accent @action="teleport">
+          <template #primary>
+            <UiIcon name="teleport" :size="13" />
+            {{ teleporting ? '正在传送…' : '传送' }}
+          </template>
+          <template #default="{ close }">
+            <button type="button" class="small quiet split-action-option" @click="close(true); copy(teleportCommand(machine), '传送指令')">
+              <UiIcon name="terminal" :size="13" />
+              复制传送指令
+            </button>
+          </template>
+        </SplitActionButton>
+        <QuickAlertButton
+          v-if="user && lower(machine.availability) !== 'removed'"
+          :machine-id="machine.machineId"
+          :create-rule="createQuickAlert"
+          @customize="$emit('createAlert', machine)"
+          @feedback="(text, error = false) => quickAlertFeedback = { text, error }"
+        />
         <button
           v-if="user && lower(machine.availability) !== 'removed' && !hiddenByRule"
           type="button"
-          class="small quiet"
+          class="small subtle-btn machine-hide-button"
+          :aria-label="hideLabel"
+          :data-icon-tooltip="hideLabel"
           @click="$emit('toggleHide', machine)"
         >
           <UiIcon :name="personalHiddenId != null ? 'eye' : 'eye-off'" :size="13" />
-          {{ personalHiddenId != null ? '取消个人隐藏' : '隐藏此机器' }}
-        </button>
-        <button
-          v-if="user && lower(machine.availability) !== 'removed'"
-          type="button"
-          class="small quiet"
-          @click="$emit('createAlert', machine)"
-        >
-          <UiIcon name="bell" :size="13" />
-          配置报警
         </button>
       </div>
+      <p
+        v-if="quickAlertFeedback.text"
+        class="quick-alert-feedback"
+        :class="quickAlertFeedback.error ? 'inline-warning' : 'good-text'"
+        :role="quickAlertFeedback.error ? 'alert' : 'status'"
+      >{{ quickAlertFeedback.text }}</p>
       <p v-if="removedRemaining" class="inline-warning" style="font-size: 12px">
         该机器已移除并自动隐藏，预计 {{ removedRemaining }} 后永久清理。
       </p>

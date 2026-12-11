@@ -325,6 +325,25 @@ public final class MonitorDatabase implements AutoCloseable {
         }
     }
 
+    /** 在单写事务中预留通知流水号。调用方在收件渠道接受任务后，用同一事务确认该编号。 */
+    public static long nextAlertEventId(Connection connection) throws SQLException {
+        try (Statement query = connection.createStatement();
+            ResultSet row = query.executeQuery("SELECT last_id+1 FROM fault_ids WHERE id=1")) {
+            if (!row.next()) throw new SQLException("无法分配通知事件编号");
+            return row.getLong(1);
+        }
+    }
+
+    /** 通知事件与故障记录共享编号空间，旧的投递记录仍可按原编号查找。 */
+    public static void reserveAlertEventId(Connection connection, long id) throws SQLException {
+        try (PreparedStatement update = connection.prepareStatement(
+            "UPDATE fault_ids SET last_id=? WHERE id=1 AND last_id=?")) {
+            update.setLong(1, id);
+            update.setLong(2, id - 1);
+            if (update.executeUpdate() != 1) throw new SQLException("通知事件编号已经变更");
+        }
+    }
+
     private void countFault(FaultObservation observation) throws SQLException {
         try (PreparedStatement count = connection.prepareStatement(
             "INSERT INTO daily_rollups(machine_id,started_at,fault_count) VALUES(?,?,1)"

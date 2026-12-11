@@ -87,6 +87,7 @@ async function mockMonitor(page: Page, initiallySignedIn = true, role: 'viewer' 
   return {
     confirmGameAccount() { confirmed = true },
     confirmQqAccount() { qqBound = true },
+    unlinkQqAccount() { qqBound = false },
     revokeWhileProfileResponds() { mixedRevocation = true },
     nextLoginAsAnotherAccount() { mixedRevocation = false; signedIn = false; secondAccount = true },
   }
@@ -172,12 +173,17 @@ test('复制坐标和安全传送指令，并用本人的会话完成网页传�
   await page.getByRole('button', { name: /大型蒸汽研磨机.*运行中/ }).click()
   await page.getByRole('button', { name: '复制坐标', exact: true }).click()
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('-948, 64, -1038')
+  const more = page.getByRole('button', { name: '更多传送操作', exact: true })
+  await expect(page.getByRole('button', { name: '复制传送指令', exact: true })).toBeHidden()
+  await more.click()
   await page.getByRole('button', { name: '复制传送指令', exact: true }).click()
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('/gtmon tp ' + machine.machineId)
-  await page.getByRole('button', { name: '传送过去', exact: true }).click()
+  await expect(more).toBeFocused()
+  await expect(page.getByRole('group', { name: '传送操作', exact: true })).toBeHidden()
+  await page.getByRole('button', { name: '传送', exact: true }).click()
   await expect(page.getByRole('alert')).toHaveText('机器附近没有安全落脚点')
   allow = true
-  await page.getByRole('button', { name: '传送过去', exact: true }).click()
+  await page.getByRole('button', { name: '传送', exact: true }).click()
   await expect(page.getByRole('status')).toHaveText('已传送至下界 · -946.5, 64, -1037.5')
 })
 
@@ -964,14 +970,8 @@ test('大尺寸机器图标自动裁去透明边距，并支持按型号聚合�
   }))
 
   await page.goto('/')
-  const firstCard = page.getByRole('button', { name: /基础半流质发电机.*运行中/ }).first()
-  await expect(firstCard).toBeVisible()
-  const iconBox = firstCard.locator('.asset-icon')
-  const box = await iconBox.boundingBox()
-  expect(box?.width).toBeGreaterThanOrEqual(52)
-  await expect.poll(async () => firstCard.locator('img').evaluate(el => getComputedStyle(el).transform)).not.toBe('none')
-
-  await page.getByRole('button', { name: '按型号聚合' }).click()
+  const grouping = page.getByRole('button', { name: '按型号聚合' })
+  await expect(grouping).toHaveAttribute('aria-pressed', 'true')
   const groupHeader = page.getByRole('button', { name: /基础半流质发电机.*4 台/ })
   await expect(groupHeader).toBeVisible()
   await expect(groupHeader).toContainText('3 运行')
@@ -980,6 +980,14 @@ test('大尺寸机器图标自动裁去透明边距，并支持按型号聚合�
   await expect(page.getByRole('button', { name: /基础半流质发电机.*运行中/ })).toHaveCount(0)
   await groupHeader.click()
   await expect(page.getByRole('button', { name: /基础半流质发电机.*运行中/ })).toHaveCount(3)
+  const firstCard = page.getByRole('button', { name: /基础半流质发电机.*运行中/ }).first()
+  const box = await firstCard.locator('.asset-icon').boundingBox()
+  expect(box?.width).toBeGreaterThanOrEqual(52)
+  await expect.poll(async () => firstCard.locator('img').evaluate(el => getComputedStyle(el).transform)).not.toBe('none')
+  await grouping.click()
+  await page.reload()
+  await expect(grouping).toHaveAttribute('aria-pressed', 'false')
+  await expect(firstCard).toBeVisible()
 })
 
 test('列表仅显示维度不显示坐标，隐藏与已移除机器默认隐藏，点击显示所有可查看', async ({ page }) => {
@@ -1009,7 +1017,7 @@ test('列表仅显示维度不显示坐标，隐藏与已移除机器默认隐�
   await expect(page.getByRole('region', { name: '机器详情' }).getByText('-111, 64, -222')).toBeVisible()
 })
 
-test('普通用户可管理自定义报警规则，且从当前和历史故障跳转机器始终精确命中', async ({ page }) => {
+test('普通用户可管理自定义通知规则，且从当前和历史故障跳转机器始终精确命中', async ({ page }) => {
   await mockMonitor(page, true, 'viewer')
   const machineA = { ...machine, machineId: 'aaaaaaaa-aaaa-4aaa-8aaa-000000000001', metaId: 201, name: '一号电弧炉', x: 10, y: 64, z: 10 }
   const machineB = { ...machine, machineId: 'bbbbbbbb-bbbb-4bbb-8bbb-000000000002', metaId: 202, name: '大型蒸汽研磨机', x: 99, y: 64, z: 99 }
@@ -1024,7 +1032,7 @@ test('普通用户可管理自定义报警规则，且从当前和历史故障�
   await page.route('**/api/v1/faults/88', route => route.fulfill({ json: faultB }))
   await page.route('**/api/v1/alert-rules', route => {
     if (route.request().method() === 'POST') {
-      const created = { id: 1, ...route.request().postDataJSON() }
+      const created = { id: 1, creatorName: 'Alisa', canMakePersonal: true, ...route.request().postDataJSON() }
       rules = [created]
       return route.fulfill({ json: created, status: 201 })
     }
@@ -1054,13 +1062,17 @@ test('普通用户可管理自定义报警规则，且从当前和历史故障�
   await expect(detail.getByRole('heading', { name: '大型蒸汽研磨机' })).toBeVisible()
   await expect(detail.getByText('99, 64, 99')).toBeVisible()
 
-  // 普通用户可在「报警规则」创建、停用并删除规则
-  await page.getByRole('navigation').getByRole('button', { name: '报警规则' }).click()
+  // 普通用户可在「通知规则」创建、停用并删除规则
+  await page.getByRole('navigation').getByRole('button', { name: '通知规则' }).click()
   await page.getByRole('combobox', { name: '目标机器' }).click()
   await page.getByRole('option', { name: /大型蒸汽研磨机/ }).click()
   await page.keyboard.press('Escape')
-  await page.getByRole('button', { name: '添加报警规则' }).click()
-  await expect(page.getByText('大型蒸汽研磨机 停止运行报警')).toBeVisible()
+  await page.getByRole('button', { name: '添加通知规则' }).click()
+  await expect(page.getByText('大型蒸汽研磨机 停止运行')).toBeVisible()
+  await expect(page.getByText('创建者：Alisa')).toBeVisible()
+  expect(rules[0]).toMatchObject({
+    notifyQq: true, notifyGame: true, recipientScope: 'SELF', qqMode: 'PRIVATE_ONLY', category: 'NOTICE', oneShot: false,
+  })
   rules = [{ ...rules[0], graceSeconds: 45, notifyQq: false }]
   const enableRule = page.getByRole('checkbox', { name: /启用规则 大型蒸汽研磨机/ })
   await expect(enableRule).toBeChecked()
@@ -1069,10 +1081,10 @@ test('普通用户可管理自定义报警规则，且从当前和历史故障�
   expect(rules[0]).toMatchObject({ graceSeconds: 45, notifyQq: false, enabled: false })
   page.once('dialog', dialog => dialog.accept())
   await page.getByRole('button', { name: '删除', exact: true }).click()
-  await expect(page.getByText('大型蒸汽研磨机 停止运行报警')).toBeHidden()
+  await expect(page.getByText('大型蒸汽研磨机 停止运行')).toBeHidden()
 })
 
-test('未同时绑定游戏账号和 QQ 的登录用户无法使用登录后功能，完成双重绑定后解锁', async ({ page }) => {
+test('通知规则和快捷提醒都要求绑定游戏账号及 QQ', async ({ page }) => {
   const account = await mockMonitor(page, false)
   await page.goto('/')
   await page.getByRole('button', { name: '登录', exact: true }).click()
@@ -1083,23 +1095,208 @@ test('未同时绑定游戏账号和 QQ 的登录用户无法使用登录后功�
   await dialog.getByRole('button', { name: '注册' }).click()
   await expect(dialog).toBeHidden()
 
-  // 未绑定游戏和 QQ 时：顶部显示绑定提示，导航无「报警规则」，点收藏引导去设置
+  // 未绑定游戏和 QQ 时：顶部显示绑定提示，导航无「通知规则」，点收藏引导去设置
   await expect(page.getByText(/请先绑定.*Minecraft 游戏账号 和 QQ 账号/)).toBeVisible()
-  await expect(page.getByRole('navigation').getByRole('button', { name: '报警规则' })).toBeHidden()
+  await expect(page.getByRole('navigation').getByRole('button', { name: '通知规则' })).toBeHidden()
   await page.getByRole('button', { name: '收藏 大型蒸汽研磨机', exact: true }).click()
   await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible()
 
-  // 仅绑定游戏账号后，仍提示绑定 QQ
+  // 只有游戏绑定时，规则页仍未解锁，铃铛引导完成绑定。
   await page.getByRole('button', { name: '绑定游戏 ID' }).click()
   account.confirmGameAccount()
   await expect(page.getByText('游戏 ID：AlisaMC')).toBeVisible()
   await expect(page.getByText(/请先绑定.*QQ 账号/)).toBeVisible()
-  await expect(page.getByRole('navigation').getByRole('button', { name: '报警规则' })).toBeHidden()
+  const rulesPage = page.getByRole('navigation').getByRole('button', { name: '通知规则' })
+  await expect(rulesPage).toBeHidden()
+  let quickRequests = 0
+  await page.route('**/api/v1/alert-rules/quick', route => {
+    quickRequests++
+    return route.abort()
+  })
+  await page.getByRole('navigation').getByRole('button', { name: '机器', exact: true }).click()
+  await page.locator('.machine-card').click()
+  await page.getByRole('button', { name: '创建停止运行提醒' }).click()
+  await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible()
+  expect(quickRequests).toBe(0)
 
-  // 完成 QQ 绑定后立即解锁「报警规则」
+  // 完成 QQ 绑定后可以独立开启 QQ 通知。
   account.confirmQqAccount()
   await page.getByRole('button', { name: '刷新', exact: true }).click()
-  await expect(page.getByRole('navigation').getByRole('button', { name: '报警规则' })).toBeVisible()
+  await rulesPage.click()
+  await expect(page.getByRole('checkbox', { name: 'QQ 通知', exact: true })).toBeEnabled()
+  await page.getByRole('checkbox', { name: 'QQ 通知', exact: true }).uncheck()
+  await expect(page.getByRole('checkbox', { name: '游戏内通知', exact: true })).toBeChecked()
+})
+
+test('通知规则按接收范围筛选 QQ 方式，提示可用键盘打开且能回显独立开关', async ({ page }) => {
+  await mockMonitor(page)
+  const rules: Record<string, unknown>[] = []
+  await page.route('**/api/v1/alert-rules', route => {
+    if (route.request().method() === 'POST') {
+      const created = { id: 1, creatorName: 'Alisa', canMakePersonal: true, ...route.request().postDataJSON() }
+      rules.push(created)
+      return route.fulfill({ json: created, status: 201 })
+    }
+    return route.fulfill({ json: rules })
+  })
+  await page.goto('/')
+  await page.locator('.machine-card').click()
+  await page.getByRole('button', { name: '选择提醒触发条件' }).click()
+  await page.getByRole('group', { name: '触发条件' }).getByRole('button', { name: '自定义', exact: true }).click()
+
+  const recipients = page.getByLabel('接收范围', { exact: true })
+  const qqMode = page.getByLabel('QQ 发送方式', { exact: true })
+  const groupOnly = qqMode.getByRole('option', { name: '仅群聊' })
+  await expect(groupOnly).toHaveCount(0)
+  await recipients.selectOption('ALL')
+  await expect(groupOnly).toHaveCount(1)
+  await qqMode.selectOption('GROUP_ONLY')
+  await recipients.selectOption('SELF')
+  await expect(qqMode).toHaveValue('PRIVATE_ONLY')
+  await qqMode.selectOption('PREFER_PRIVATE')
+  await expect(page.getByText('私聊发不出去时，群成员可能看到这条提醒。')).toBeVisible()
+
+  const category = page.getByRole('group', { name: '规则类别' })
+  await category.getByRole('button', { name: '故障' }).click()
+  const [recipientBox, qqBox, onceBox, enabledBox] = await Promise.all([
+    recipients.boundingBox(), qqMode.boundingBox(),
+    page.getByRole('checkbox', { name: '一次性', exact: true }).boundingBox(),
+    page.getByRole('checkbox', { name: '立即启用此规则' }).boundingBox(),
+  ])
+  if (!recipientBox || !qqBox || !onceBox || !enabledBox) throw new Error('通知选项未显示')
+  expect(Math.abs(recipientBox.y - qqBox.y)).toBeLessThan(1)
+  expect(Math.abs(recipientBox.height - qqBox.height)).toBeLessThan(1)
+  expect(Math.abs(onceBox.y - enabledBox.y)).toBeLessThan(1)
+  expect(enabledBox.x - onceBox.x).toBeGreaterThan(150)
+  expect(await category.evaluate(element => {
+    const lastButton = element.lastElementChild
+    return lastButton ? element.getBoundingClientRect().right - lastButton.getBoundingClientRect().right : Infinity
+  })).toBeLessThan(8)
+
+  const recipientsHelp = page.getByRole('button', { name: '了解接收范围' })
+  await recipientsHelp.focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('tooltip')).toContainText('规则创建者没上线也能收到 QQ 私聊。')
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('tooltip')).toHaveCount(0)
+
+  await page.getByRole('checkbox', { name: '游戏内通知', exact: true }).uncheck()
+  await page.getByRole('checkbox', { name: '一次性', exact: true }).check()
+  await page.getByRole('button', { name: '添加通知规则' }).click()
+  await expect(page.getByText('仅通知本人 · QQ 优先私聊')).toBeVisible()
+  expect(rules[0]).toMatchObject({ recipientScope: 'SELF', qqMode: 'PREFER_PRIVATE', oneShot: true, notifyGame: false, notifyQq: true })
+  await page.getByRole('button', { name: '编辑', exact: true }).click()
+  await expect(page.getByRole('checkbox', { name: '游戏内通知', exact: true })).not.toBeChecked()
+  await expect(page.getByRole('checkbox', { name: '一次性', exact: true })).toBeChecked()
+  await expect(qqMode).toHaveValue('PREFER_PRIVATE')
+  await page.getByRole('checkbox', { name: 'QQ 通知', exact: true }).uncheck()
+  await expect(page.getByText('请选择至少一个通知渠道。')).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存修改' })).toBeDisabled()
+
+  await page.getByRole('checkbox', { name: 'QQ 通知', exact: true }).check()
+  await page.setViewportSize({ width: 320, height: 760 })
+  const [narrowRecipientBox, narrowQqBox] = await Promise.all([recipients.boundingBox(), qqMode.boundingBox()])
+  if (!narrowRecipientBox || !narrowQqBox) throw new Error('窄屏通知选项未显示')
+  expect(narrowQqBox.y).toBeGreaterThan(narrowRecipientBox.y + narrowRecipientBox.height)
+  expect(narrowQqBox.x + narrowQqBox.width).toBeLessThanOrEqual(320)
+})
+
+test('机器详情下拉菜单锚定按钮，支持图标提示和耗能阈值输入', async ({ page }) => {
+  await mockMonitor(page)
+  const payloads: Record<string, unknown>[] = []
+  await page.route('**/api/v1/alert-rules/quick', route => {
+    expect(route.request().headers()['x-csrf-token']).toBe('fixture-token')
+    const payload = route.request().postDataJSON()
+    payloads.push(payload)
+    return route.fulfill({ status: 201, json: { ...payload, id: payloads.length, notifyQq: true } })
+  })
+  await page.goto('/')
+  await page.locator('.machine-card').click()
+  const detail = page.getByRole('region', { name: '机器详情' })
+  await detail.getByRole('button', { name: '创建停止运行提醒' }).click()
+  await expect(detail.getByRole('status')).toHaveText('已设置「停止运行」一次性提醒。')
+  expect(payloads).toEqual([{ machineId: machine.machineId, ruleType: 'STOPPED_RUNNING' }])
+
+  const conditions = detail.getByRole('button', { name: '选择提醒触发条件' })
+  await conditions.focus()
+  await page.keyboard.press('ArrowDown')
+  const options = detail.getByRole('group', { name: '触发条件', exact: true })
+  await expect(options.getByRole('button')).toHaveCount(6)
+  await expect(options.getByRole('button').last()).toHaveText('自定义')
+  await expect(options.getByRole('button', { name: '停止运行' })).toBeFocused()
+  const anchor = detail.getByRole('group', { name: '一次性提醒' })
+  const [anchorBox, panelBox] = await Promise.all([anchor.boundingBox(), options.boundingBox()])
+  if (!anchorBox || !panelBox) throw new Error('提醒按钮或菜单未显示')
+  expect(Math.abs(panelBox.x - anchorBox.x)).toBeLessThan(2)
+  expect(Math.abs(panelBox.y - anchorBox.y - anchorBox.height - 6)).toBeLessThan(2)
+  await page.keyboard.press('Escape')
+  await expect(conditions).toBeFocused()
+  await expect(options).toBeHidden()
+
+  await conditions.click()
+  await options.getByRole('button', { name: '耗能过低' }).click()
+  const threshold = detail.getByRole('spinbutton', { name: /耗能下限/ })
+  await expect(threshold).toBeFocused()
+  await threshold.fill('825')
+  await detail.getByRole('button', { name: '创建提醒' }).click()
+  await expect(detail.getByRole('status')).toContainText('已设置「耗能过低」一次性提醒')
+  expect(payloads[1]).toEqual({ machineId: machine.machineId, ruleType: 'LOW_ENERGY_DRAW', threshold: 825 })
+
+  const hide = detail.getByRole('button', { name: '隐藏此机器' })
+  await expect(hide).toHaveText('')
+  await hide.hover()
+  expect(await hide.evaluate(el => getComputedStyle(el, '::after').content)).toContain('隐藏此机器')
+  await page.setViewportSize({ width: 360, height: 740 })
+  for (const [buttonName, panelName] of [['更多传送操作', '传送操作'], ['选择提醒触发条件', '触发条件']]) {
+    await detail.getByRole('button', { name: buttonName }).click()
+    const popup = detail.getByRole('group', { name: panelName, exact: true })
+    const box = await popup.boundingBox()
+    if (!box) throw new Error('窄屏菜单未显示')
+    expect(box.x).toBeGreaterThanOrEqual(0)
+    expect(box.x + box.width).toBeLessThanOrEqual(360)
+    await page.keyboard.press('Escape')
+  }
+})
+
+test('普通和分组机器网格在桌面同排展示三台并保留 56 像素图标，手机保持可操作', async ({ page }) => {
+  await mockMonitor(page)
+  await page.setViewportSize({ width: 1340, height: 920 })
+  const fleet = Array.from({ length: 3 }, (_, i) => ({
+    ...machine,
+    machineId: `b07466aa-e565-4964-8fb7-7603de4a25b${i}`,
+    metaId: 102,
+    alias: `机器${i + 1}：带有较长别名的测试机台`,
+    energyPerTick: '150000',
+  }))
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: fleet } }))
+  for (const entry of fleet) await page.route('**/api/v1/machines/' + entry.machineId, route => route.fulfill({ json: entry }))
+  await page.route('**/api/v1/machines/*/history*', route => route.fulfill({ json: { buckets: [] } }))
+  const cards = page.locator('.machine-card')
+  const coords = () => cards.evaluateAll(items => items.map(card => {
+    const icon = card.querySelector('.asset-icon')!.getBoundingClientRect()
+    const cardRect = card.getBoundingClientRect()
+    return { top: cardRect.top, left: icon.left - cardRect.left, iconWidth: icon.width }
+  }))
+  await page.goto('/')
+  await page.getByRole('button', { name: '按型号聚合' }).click()
+  await expect(cards).toHaveCount(3)
+  expect(new Set((await coords()).map(card => card.top)).size).toBe(1)
+  for (const card of await coords()) {
+    expect(card.iconWidth).toBe(56)
+    expect(card.left).toBeLessThan(14)
+  }
+
+  await page.getByRole('button', { name: '按型号聚合' }).click()
+  await page.locator('.model-group-header').click()
+  await expect(cards).toHaveCount(3)
+  expect(new Set((await coords()).map(card => card.top)).size).toBe(1)
+
+  await page.setViewportSize({ width: 390, height: 850 })
+  expect(new Set((await coords()).map(card => card.top)).size).toBe(3)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+  await cards.first().click()
+  await expect(page.getByRole('region', { name: '机器详情' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '创建停止运行提醒' })).toBeVisible()
 })
 
 test('KPI 区块未加载不含状态未知机器，自定义故障筛选准确', async ({ page }) => {
@@ -1139,7 +1336,7 @@ test('KPI 区块未加载不含状态未知机器，自定义故障筛选准确'
   await expect(listRegion.getByRole('button', { name: /远端采矿机.*区块未加载/ })).toBeHidden()
 })
 
-test('报警规则支持拼音筛选、键盘全选和清空，以及多型号编辑回显', async ({ page }) => {
+test('通知规则支持拼音筛选、键盘全选和清空，以及多型号编辑回显', async ({ page }) => {
   await mockMonitor(page, true, 'viewer')
   const pumps = [
     { ...machine, machineId: '11111111-1111-4111-8111-000000000101', metaId: 1140, name: 'LV 电动泵' },
@@ -1162,7 +1359,7 @@ test('报警规则支持拼音筛选、键盘全选和清空，以及多型号�
   })
 
   await page.goto('/')
-  await page.getByRole('navigation').getByRole('button', { name: '报警规则' }).click()
+  await page.getByRole('navigation').getByRole('button', { name: '通知规则' }).click()
   await page.getByRole('button', { name: /同型号机器/ }).click()
   const targets = page.getByRole('combobox', { name: '目标机器型号' })
   await targets.click()
@@ -1191,7 +1388,7 @@ test('报警规则支持拼音筛选、键盘全选和清空，以及多型号�
   await expect(selectAll).toBeFocused()
   await page.keyboard.press('Enter')
   await page.keyboard.press('Escape')
-  await page.getByRole('button', { name: '添加报警规则' }).click()
+  await page.getByRole('button', { name: '添加通知规则' }).click()
   await expect(page.getByText('共匹配 3 台')).toBeVisible()
   await expect(page.getByText('LV 电动泵', { exact: true })).toBeVisible()
   await expect(page.getByText('MV 电动泵', { exact: true })).toBeVisible()
@@ -1263,7 +1460,7 @@ test('设置页瀑布流隐藏下拉过滤已隐藏项，且 QQ 路由停用时�
 
   // 路由停用时告警群组展示明确警示；修改下拉草稿后点测试不会覆盖草稿且提示真实回执
   await expect(page.getByText('当前全服推送路由已设为「停用推送」')).toBeVisible()
-  await page.getByLabel('推送路由策略').selectOption('group_only')
+  await page.getByLabel('默认 QQ 发送方式').selectOption('group_only')
   await expect(page.getByText('有未保存更改')).toBeVisible()
   const groupRow = (name: string) => page.getByRole('listitem').filter({ hasText: name })
   await expect(groupRow('暂停群')).toContainText('已停用')
@@ -1272,7 +1469,7 @@ test('设置页瀑布流隐藏下拉过滤已隐藏项，且 QQ 路由停用时�
   await expect(groupRow('失联群').getByRole('button', { name: '测试', exact: true })).toBeDisabled()
   await groupRow('GTNH').getByRole('button', { name: '测试', exact: true }).click()
   await expect(page.getByText(/测试消息已送达「GTNH」.*停用/)).toBeVisible()
-  await expect(page.getByLabel('推送路由策略')).toHaveValue('group_only')
+  await expect(page.getByLabel('默认 QQ 发送方式')).toHaveValue('group_only')
 
   // 点击一键启用推荐推送路由立即生效并消除警示
   const aggregateWindow = page.getByLabel('消息聚合窗口（秒）')
@@ -1281,7 +1478,7 @@ test('设置页瀑布流隐藏下拉过滤已隐藏项，且 QQ 路由停用时�
   await expect(page.getByText('当前全服推送路由已设为「停用推送」')).toBeHidden()
   expect(qqConfig.route).toBe('online_private_fallback_group')
   expect(qqConfig.aggregateWindowSeconds).toBe(10)
-  await expect(page.getByLabel('推送路由策略')).toHaveValue('online_private_fallback_group')
+  await expect(page.getByLabel('默认 QQ 发送方式')).toHaveValue('online_private_fallback_group')
   await expect(aggregateWindow).toHaveValue('20')
 })
 
@@ -1483,6 +1680,7 @@ test('一键定位附近机器支持 4/8/16/32 格筛选、距离排序、离线
   })
 
   await page.goto('/')
+  await page.getByRole('button', { name: '按型号聚合' }).click()
   const card = (name: string) => page.locator('.machine-card', { hasText: name })
   await expect(card('下界抽油机')).toBeVisible()
 
@@ -1596,7 +1794,7 @@ test('外层 Cloudflare Access 授权过期时保留提示，已发出的旧轮�
   const refresh = page.getByRole('button', { name: '刷新', exact: true })
   await refresh.click()
   await refreshRequested
-  await page.getByRole('button', { name: '传送过去' }).click()
+  await page.getByRole('button', { name: '传送', exact: true }).click()
 
   const alert = page.locator('.warning.binding-banner[role="alert"]')
   await expect(alert).toContainText('外层访问授权已过期')
@@ -1699,6 +1897,7 @@ test('收藏机器在常规、按型号聚合模式下靠前排列，附近模�
 
   await page.goto('/')
   // 常规视图：已收藏的 Z 石油蒸馏排在最前面
+  await page.getByRole('button', { name: '按型号聚合' }).click()
   await expect(page.locator('.machine-card .card-name').first()).toHaveText('Z 石油蒸馏 (进阶蒸馏室)')
 
   // 按型号聚合模式：含收藏的「进阶蒸馏室」组靠前排，且组内收藏的 Z 石油蒸馏排在 A 蒸馏前面

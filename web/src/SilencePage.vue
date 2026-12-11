@@ -33,7 +33,7 @@ const minutes = ref(30)
 const machineLabels = computed(() => new Map(props.machines.map(machine => [machine.machineId, machineOptionLabel(machine)])))
 
 const scopeOptions = computed<SelectOption[]>(() => [
-  { value: '', label: '全服（所有机器）', sublabel: '对全服匹配故障暂停 QQ 推送', badge: '全服' },
+  { value: '', label: '全服（所有机器）', sublabel: '对全服匹配故障暂停通知推送', badge: '全服' },
   ...props.machines
     .filter(m => lower(m.availability) !== 'removed')
     .sort((a, b) => machineName(a).localeCompare(machineName(b), 'zh-CN'))
@@ -47,7 +47,7 @@ const scopeOptions = computed<SelectOption[]>(() => [
 ])
 
 const kindOptions = computed<SelectOption[]>(() => [
-  { value: '', label: '所有故障类型', sublabel: '包含内置 GT 故障与自定义报警' },
+  { value: '', label: '所有触发类型', sublabel: '包含内置 GT 故障与通知规则' },
   ...faultKindOptions.map(([value, name]) => ({ value, label: name, searchText: `${name} ${value}` })),
 ])
 
@@ -68,7 +68,7 @@ watch(() => props.resetToken, (next, prev) => {
 
 function create() {
   if (!validDuration.value || !props.canWrite || props.pending) return
-  if (!machineId.value && !window.confirm('为全服设置「' + label(kind.value) + '」的 QQ 推送静音？')) return
+  if (!machineId.value && !window.confirm('为全服设置「' + label(kind.value) + '」的通知静音？')) return
   emit('create', { machineId: machineId.value || null, kind: kind.value || null, until: Date.now() + minutes.value * 60000 })
 }
 
@@ -85,7 +85,7 @@ function removeSilence(row: Silence) {
     <div class="page-header">
       <div>
         <h1>静音规则</h1>
-        <p class="page-header-sub">静音仅暂停匹配的 QQ 告警推送，网页端仍实时保留故障记录。</p>
+        <p class="page-header-sub">静音仅暂停匹配的 QQ 与游戏内告警推送，网页端仍实时保留故障记录。</p>
       </div>
       <span class="count-chip">{{ active.length }} 条生效中</span>
     </div>
@@ -140,7 +140,7 @@ function removeSilence(row: Silence) {
             <h2>添加静音</h2>
           </div>
         </div>
-        <p class="muted" style="font-size: 12.5px">匹配的 QQ 推送暂停，网页继续显示故障。</p>
+        <p class="muted" style="font-size: 12.5px">匹配的 QQ 与游戏内通知暂停，网页继续显示故障。</p>
 
         <form v-if="canWrite" class="form-stack" @submit.prevent="create">
           <div class="form-field">

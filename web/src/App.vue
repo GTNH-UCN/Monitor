@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import {
   ApiError, clearApiCache, isAccessExpired, isUnauthorized, items, message, request, setAccessExpiredHandler,
   type AlertRule, type Fault, type Group, type HiddenConfig, type History, type IconPack, type Machine,
-  type Overview, type Page, type PlayerLocation, type User,
+  type Overview, type Page, type PlayerLocation, type QuickAlertRequest, type User,
 } from './api'
 import {
   coordinates, dimensionName, faultId, faultName, isAccountBound, lightSurface, lower,
@@ -33,7 +33,7 @@ type Statistics = { from: number; to: number; days?: { startedAt: number; faultC
 
 const utcDayMs = 86400000
 const titles: Record<Tab, string> = {
-  machines: '机器', faults: '当前故障', alerts: '报警规则', history: '历史与统计', silences: '静音规则', settings: '设置', audit: '操作日志',
+  machines: '机器', faults: '当前故障', alerts: '通知规则', history: '历史与统计', silences: '静音规则', settings: '设置', audit: '操作日志',
 }
 const tabIcons: Record<Tab, IconName> = {
   machines: 'cpu', faults: 'alert', alerts: 'bell', history: 'chart', silences: 'bell-off', audit: 'audit', settings: 'settings',
@@ -75,7 +75,7 @@ const themeStyle = computed(() => theme.value === 'custom' ? {
 } : {})
 
 const density = ref<'grid' | 'list'>(saved('layout') === 'list' ? 'list' : 'grid')
-const groupByModel = ref(saved('groupByModel') === '1')
+const groupByModel = ref(saved('groupByModel') !== '0')
 const expandedModels = ref(new Set<string>())
 const iconPack = ref<IconPack>(saved('iconPack') === 'modernity' ? 'modernity' : 'vanilla')
 const split = ref(Math.max(40, Math.min(70, Number(saved('split') ?? 58) || 58)))
@@ -722,7 +722,7 @@ function unauthorized(ex: unknown) {
 function updateUser(next: User | null) {
   const previous = user.value
   const changedAccount = previous?.csrfToken !== next?.csrfToken || previous?.accountId !== next?.accountId
-  const changedBinding = isAccountBound(previous) !== isAccountBound(next)
+  const changedBinding = isAccountBound(previous) !== isAccountBound(next) || previous?.playerId !== next?.playerId
   if (changedAccount) {
     clearApiCache()
     lastMetaRefreshAt = 0
@@ -737,9 +737,11 @@ function updateUser(next: User | null) {
     hiddenConfig.value = { globalModels: hiddenConfig.value.globalModels, personal: [] }
   }
   if (!isAccountBound(next)) {
+    alertRules.value = []
+    alertDraftSeed.value = null
     if (tab.value === 'alerts') tab.value = lastMonitorTab
-    if (tab.value === 'audit' && next?.role !== 'admin') tab.value = lastMonitorTab
   }
+  if (!isAccountBound(next) && tab.value === 'audit' && next?.role !== 'admin') tab.value = lastMonitorTab
   if (changedAccount || previous?.role !== next?.role) {
     faultEpoch++
     faultDetailLoading.value = false
@@ -792,6 +794,7 @@ async function refresh(forceMeta = true) {
   const startingBound = isAccountBound(startingUser)
   const nowMs = Date.now()
   const fetchMeta = forceMeta || !lastMetaRefreshAt || (nowMs - lastMetaRefreshAt >= META_POLL_MS)
+  const fetchAlertRules = page === 'alerts' && startingBound
   const fetchIdentity = fetchMeta || !sessionChecked || page === 'settings' || (Boolean(startingUser) && !startingBound)
   let metaOk = true
   let identityConfirmed = false
@@ -826,11 +829,11 @@ async function refresh(forceMeta = true) {
       metaOk = false
     }
   })
-  const identityCheck = (fetchIdentity || fetchMeta)
+  const identityCheck = (fetchIdentity || fetchMeta || fetchAlertRules)
     ? Promise.allSettled([
         fetchIdentity && (startingUser || !sessionChecked) ? request<User>('/auth/me') : Promise.resolve(null),
         fetchMeta && page === 'machines' && startingBound ? request<string[] | Page<string>>('/me/favorites') : Promise.resolve(null),
-        fetchMeta && page === 'alerts' && startingBound ? request<AlertRule[] | Page<AlertRule>>('/alert-rules') : Promise.resolve(null),
+        fetchAlertRules ? request<AlertRule[] | Page<AlertRule>>('/alert-rules') : Promise.resolve(null),
       ] as const).then(([identity, favoriteResult, alertRuleResult]) => {
         if (epoch !== refreshEpoch) return false
         let nextUser = startingUser
@@ -859,7 +862,9 @@ async function refresh(forceMeta = true) {
             metaOk = false
             recordCycleFailure(favoriteResult.reason)
           }
-          if (alertRuleResult.status === 'fulfilled' && alertRuleResult.value) alertRules.value = items(alertRuleResult.value)
+          if (alertRuleResult.status === 'fulfilled' && alertRuleResult.value && isAccountBound(nextUser)) {
+            alertRules.value = items(alertRuleResult.value)
+          }
           if (alertRuleResult.status === 'rejected' && !unauthorized(alertRuleResult.reason)
             && !(alertRuleResult.reason instanceof ApiError && alertRuleResult.reason.code === 'account_binding_required')) {
             metaOk = false
@@ -1082,6 +1087,24 @@ async function changeAlertRule(path: string, method: string, data?: unknown, res
     const ok = await mutation(path, method, data)
     if (ok && resetOnSuccess) alertResetToken.value++
   } finally { alertRulePending.value = false }
+}
+
+async function createQuickAlert(data: QuickAlertRequest): Promise<AlertRule | null> {
+  if (!ensureBoundAccount()) return null
+  const token = user.value?.csrfToken
+  if (!token) return null
+  try {
+    const rule = await request<AlertRule>('/alert-rules/quick', 'POST', token, data)
+    return user.value?.csrfToken === token ? rule : null
+  } catch (ex) {
+    if (user.value?.csrfToken !== token) return null
+    if (unauthorized(ex)) {
+      signedOut()
+      return null
+    }
+    if (isAccessExpired(ex)) return null
+    throw ex
+  }
 }
 
 async function loadFault(id: string) {
@@ -1368,7 +1391,7 @@ onBeforeUnmount(() => {
 
       <div v-if="user && !accountBound" class="warning binding-banner" role="status">
         <span>
-          已登录账号「{{ user.username }}」，请先绑定 <strong>{{ missingBindingsText(user) }}</strong> 后再使用收藏、隐藏、自定义报警规则、静音、故障确认与传送等登录功能。
+          已登录账号「{{ user.username }}」，请先绑定 <strong>{{ missingBindingsText(user) }}</strong> 后再使用收藏、隐藏、通知规则、静音、故障确认与传送等登录功能。
         </span>
         <button v-if="tab !== 'settings'" type="button" class="small primary" @click="go('settings')">前往完成绑定</button>
       </div>
@@ -1711,6 +1734,7 @@ onBeforeUnmount(() => {
               @expired="loginAfterExpiry"
               @account="go('settings')"
               :save-labels="labels => mutation('/machines/' + selectedId + '/labels', 'PATCH', labels)"
+              :create-quick-alert="createQuickAlert"
               @apply-range="applyRange"
               @update:editing-range="editingRange = $event"
               @update:custom-from="customFrom = $event"

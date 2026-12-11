@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import type { AlertRule, AlertRuleTarget, AlertRuleType, Machine } from './api'
+import { computed, ref, useId, watch } from 'vue'
+import type { AlertCategory, AlertQqMode, AlertRecipientScope, AlertRule, AlertRuleTarget, AlertRuleType, Machine } from './api'
 import {
   alertRuleTypeOptions, coordinates, dimensionName, duration, lower, machineModelKey,
   machineModelOptions, machineName, machineOptionLabel,
 } from './display'
 import SearchableSelect, { type SelectOption } from './components/SearchableSelect.vue'
+import FieldHelp from './components/FieldHelp.vue'
 import UiIcon from './components/UiIcon.vue'
 
 export interface AlertDraftSeed {
@@ -14,7 +15,7 @@ export interface AlertDraftSeed {
   targetLabel: string
 }
 
-type AlertRuleDraft = Omit<AlertRule, 'id' | 'updatedAt'>
+type AlertRuleDraft = Omit<AlertRule, 'id' | 'updatedAt' | 'creatorName' | 'canMakePersonal'>
 
 const props = defineProps<{
   rules: AlertRule[]
@@ -48,8 +49,46 @@ const ruleType = ref<AlertRuleType>('STOPPED_RUNNING')
 const graceSeconds = ref(15)
 const threshold = ref<number>(100)
 const enabled = ref(true)
+const category = ref<AlertCategory>('NOTICE')
 const notifyQq = ref(true)
+const notifyGame = ref(true)
+const recipientScope = ref<AlertRecipientScope>('SELF')
+const qqMode = ref<AlertQqMode>('PRIVATE_ONLY')
+const oneShot = ref(false)
 const editingNotice = ref('')
+const recipientId = useId()
+const qqModeId = useId()
+
+const qqModeLabels: Record<AlertQqMode, string> = {
+  PREFER_PRIVATE: '优先私聊', PRIVATE_ONLY: '仅私聊', GROUP_ONLY: '仅群聊', INHERIT: '沿用服务器设置',
+}
+const editingRule = computed(() => props.rules.find(rule => rule.id === editingId.value))
+const qqModes = computed<AlertQqMode[]>(() => [
+  'PREFER_PRIVATE', 'PRIVATE_ONLY',
+  ...(recipientScope.value === 'ALL' ? ['GROUP_ONLY' as const] : []),
+  ...(recipientScope.value === 'ALL' && editingRule.value?.qqMode === 'INHERIT' ? ['INHERIT' as const] : []),
+])
+const hasChannel = computed(() => notifyQq.value || notifyGame.value)
+const requiresChannel = computed(() => category.value === 'NOTICE' || oneShot.value)
+const recipientExplanation = computed(() => {
+  const details: string[] = []
+  if (recipientScope.value === 'SELF') {
+    if (notifyQq.value) details.push('规则创建者没上线也能收到 QQ 私聊。')
+    if (notifyGame.value) details.push('游戏内消息只私发给在线的创建者。')
+  } else {
+    if (notifyQq.value && qqMode.value === 'GROUP_ONLY') details.push('QQ 消息发到群里，和游戏是否在线无关。')
+    else if (notifyQq.value) details.push('QQ 私聊只发给游戏在线且开启 QQ 私聊接收的玩家。')
+    if (notifyGame.value) details.push('游戏内消息发到公共聊天。')
+  }
+  return details.join('')
+})
+const qqExplanation = computed(() => {
+  if (qqMode.value === 'GROUP_ONLY') return '只发到管理员登记并启用的 QQ 群。'
+  if (qqMode.value === 'INHERIT') return '按照服务器的 QQ 推送设置发送。'
+  const target = recipientScope.value === 'SELF' ? '只尝试私聊规则创建者。' : '私聊发给游戏在线、已开启 QQ 私聊接收的玩家。'
+  if (qqMode.value === 'PRIVATE_ONLY') return target
+  return `${target} 如果没有人可以私聊，或私聊全都明确失败，才发到登记并启用的 QQ 群。`
+})
 
 const machineMap = computed(() => new Map(props.machines.map(m => [m.machineId, m])))
 
@@ -200,6 +239,7 @@ const selectedModelTotalMachines = computed(() => {
 const valid = computed(() =>
   selectedTargets.value.length > 0
   && selectedTargets.value.length <= 100
+  && (!requiresChannel.value || hasChannel.value)
   && (ruleType.value === 'MACHINE_REMOVED'
     || (Number.isInteger(graceSeconds.value) && graceSeconds.value >= 0 && graceSeconds.value <= 86400))
   && (ruleType.value !== 'LOW_ENERGY_DRAW'
@@ -208,16 +248,11 @@ const valid = computed(() =>
 
 watch(() => props.seed, seed => {
   if (!seed) return
-  editingId.value = null
-  editingNotice.value = ''
+  resetForm()
   editingTargetLabels.value = { [seed.targetKey]: seed.targetLabel }
   scope.value = seed.scope
   selectedTargets.value = [seed.targetKey]
-  ruleType.value = 'STOPPED_RUNNING'
-  graceSeconds.value = 15
-  enabled.value = true
-  notifyQq.value = true
-  name.value = `${seed.targetLabel} 停止运行报警`
+  name.value = buildAutoRuleName(seed.targetLabel, currentTypeInfo.value.label)
   emit('consumeSeed')
 }, { immediate: true })
 
@@ -229,16 +264,21 @@ watch(() => props.resetToken, (next, prev) => {
 watch(() => props.rules, rules => {
   if (editingId.value != null && !rules.some(r => r.id === editingId.value)) {
     resetForm()
-    editingNotice.value = '原编辑的报警规则已被删除，已重置表单。'
+    editingNotice.value = '这条规则已移除，已退出编辑。'
   }
 })
 
-// 切换触发条件离开「机器移除报警」时，若防抖仍为 0 秒则恢复更安全的 15 秒默认防抖
+// 从立即触发的机器移除切到有防抖的条件时，恢复默认 15 秒。
 watch(ruleType, (next, prev) => {
   if (prev === 'MACHINE_REMOVED' && next !== 'MACHINE_REMOVED' && graceSeconds.value === 0) {
     graceSeconds.value = 15
   }
 })
+
+function changeRecipient(event: Event) {
+  recipientScope.value = (event.target as HTMLSelectElement).value as AlertRecipientScope
+  if (!qqModes.value.includes(qqMode.value)) qqMode.value = 'PRIVATE_ONLY'
+}
 
 function changeScope(next: 'MACHINE' | 'MODEL') {
   if (scope.value === next) return
@@ -258,6 +298,14 @@ function describeRule(rule: AlertRule) {
   return base + extra + grace
 }
 
+function describeDelivery(rule: AlertRule) {
+  if (!rule.notifyQq && !rule.notifyGame) return '仅网页记录'
+  const channels = [rule.recipientScope === 'SELF' ? '仅通知本人' : '通知所有人']
+  if (rule.notifyQq) channels.push(`QQ ${qqModeLabels[rule.qqMode]}`)
+  if (rule.notifyGame) channels.push('游戏内')
+  return channels.join(' · ')
+}
+
 function startEdit(rule: AlertRule) {
   editingNotice.value = ''
   editingId.value = rule.id
@@ -275,6 +323,11 @@ function startEdit(rule: AlertRule) {
   threshold.value = rule.threshold ?? 100
   enabled.value = rule.enabled
   notifyQq.value = rule.notifyQq
+  notifyGame.value = rule.notifyGame
+  category.value = rule.category
+  recipientScope.value = rule.recipientScope
+  qqMode.value = rule.qqMode
+  oneShot.value = rule.oneShot
 }
 
 function resetForm() {
@@ -288,12 +341,17 @@ function resetForm() {
   graceSeconds.value = 15
   threshold.value = 100
   enabled.value = true
+  category.value = 'NOTICE'
   notifyQq.value = true
+  notifyGame.value = true
+  recipientScope.value = 'SELF'
+  qqMode.value = 'PRIVATE_ONLY'
+  oneShot.value = false
 }
 
 function removeRule(rule: AlertRule) {
   if (props.pending) return
-  if (!window.confirm(`确定删除报警规则「${rule.name}」？`)) return
+  if (!window.confirm(`确定删除通知规则「${rule.name}」？`)) return
   if (editingId.value === rule.id) resetForm()
   emit('remove', rule.id)
 }
@@ -327,6 +385,11 @@ function submit() {
     threshold: ruleType.value === 'LOW_ENERGY_DRAW' ? threshold.value : null,
     enabled: enabled.value,
     notifyQq: notifyQq.value,
+    notifyGame: notifyGame.value,
+    category: category.value,
+    recipientScope: recipientScope.value,
+    qqMode: qqMode.value,
+    oneShot: oneShot.value,
   }
   if (editingId.value != null) {
     emit('update', editingId.value, payload, true)
@@ -337,11 +400,11 @@ function submit() {
 </script>
 
 <template>
-  <section class="settings-page" aria-label="报警规则">
+  <section class="settings-page" aria-label="通知规则">
     <div class="page-header">
       <div>
-        <h1>自定义报警规则</h1>
-        <p class="page-header-sub">完成 Minecraft 游戏账号与 QQ 双重绑定的成员均可查看和编辑。每条规则支持同时选择多个机器实例或多个机器型号。</p>
+        <h1>通知规则</h1>
+        <p class="page-header-sub">个人规则仅创建者和管理员可管理，全员规则由已绑定游戏账号的成员共同管理。</p>
       </div>
       <span class="count-chip">{{ rules.length }} 条规则</span>
     </div>
@@ -360,8 +423,7 @@ function submit() {
 
         <div v-if="!rules.length" class="empty">
           <UiIcon name="bell" :size="26" />
-          <p>当前还没有自定义报警规则。</p>
-          <span class="empty-sub">可以在右侧将 LV / MV / HV 电动泵等多个型号或指定多台设备加入同一条规则进行监测。</span>
+          <p>当前还没有通知规则。</p>
         </div>
 
         <ul v-else class="silence-cards">
@@ -378,8 +440,8 @@ function submit() {
                 </span>
                 <strong>{{ rule.name }}</strong>
                 <span v-if="editingId === rule.id" class="tag-chip accent">编辑中</span>
-                <span v-if="rule.notifyQq" class="tag-chip good">QQ 推送</span>
-                <span v-else class="tag-chip">仅网页记录</span>
+                <span class="tag-chip" :class="{ fault: rule.category === 'FAULT' }">{{ rule.category === 'FAULT' ? '故障' : '通知' }}</span>
+                <span v-if="rule.oneShot" class="tag-chip">一次性</span>
               </div>
 
               <div class="rule-targets-row">
@@ -405,6 +467,8 @@ function submit() {
 
               <div class="silence-time">
                 <span>{{ describeRule(rule) }}</span>
+                <span>{{ describeDelivery(rule) }}</span>
+                <span>创建者：{{ rule.creatorName || '已删除账号' }}</span>
               </div>
             </div>
             <div class="action-row" style="flex: none">
@@ -428,7 +492,7 @@ function submit() {
         <div class="settings-card-head">
           <div class="settings-card-title">
             <UiIcon :name="editingId != null ? 'edit' : 'plus'" :size="15" />
-            <h2>{{ editingId != null ? '编辑报警规则' : '新建报警规则' }}</h2>
+            <h2>{{ editingId != null ? '编辑通知规则' : '新建通知规则' }}</h2>
           </div>
           <button v-if="editingId != null" type="button" class="small quiet" @click="resetForm">取消编辑</button>
         </div>
@@ -447,7 +511,7 @@ function submit() {
           </div>
 
           <div v-if="scope === 'MACHINE'" class="form-field">
-            <span class="form-field-label">目标机器（可多选；也可在机器详情页直接点击「配置报警」）</span>
+            <span class="form-field-label">目标机器（可多选）</span>
             <SearchableSelect
               v-model="selectedTargets"
               multiple
@@ -508,18 +572,74 @@ function submit() {
             </div>
           </template>
 
-          <label class="switch-line">
-            <input v-model="notifyQq" type="checkbox">
-            <span>触发与恢复时推送 QQ 通知</span>
-          </label>
-          <label class="switch-line">
-            <input v-model="enabled" type="checkbox">
-            <span>立即启用此规则</span>
-          </label>
+          <div class="form-field">
+            <span class="form-field-label">规则类别</span>
+            <div class="segmented rule-category-control" role="group" aria-label="规则类别">
+              <button type="button" :aria-pressed="category === 'NOTICE'" @click="category = 'NOTICE'">通知</button>
+              <button type="button" :aria-pressed="category === 'FAULT'" @click="category = 'FAULT'">故障</button>
+            </div>
+            <p class="rule-help-text">{{ category === 'NOTICE' ? '触发时提醒，不计入故障。' : '触发后记入网页故障，可确认和跟踪恢复。' }}</p>
+          </div>
+
+          <section class="form-stack rule-delivery" aria-label="推送设置">
+            <div class="rule-channel-switches">
+              <label class="switch-line">
+                <input v-model="notifyQq" type="checkbox">
+                <span>QQ 通知</span>
+              </label>
+              <label class="switch-line">
+                <input v-model="notifyGame" type="checkbox">
+                <span>游戏内通知</span>
+              </label>
+            </div>
+            <div v-if="hasChannel" class="rule-delivery-options">
+              <div class="form-field">
+                <div class="rule-setting-line">
+                  <label :for="recipientId">接收范围</label>
+                  <FieldHelp label="了解接收范围">{{ recipientExplanation }}</FieldHelp>
+                </div>
+                <select :id="recipientId" :value="recipientScope" @change="changeRecipient">
+                  <option value="SELF" :disabled="editingRule?.canMakePersonal === false">仅通知本人</option>
+                  <option value="ALL">通知所有人</option>
+                </select>
+                <p v-if="editingRule?.canMakePersonal === false" class="rule-help-text">创建者或管理员可以改为个人规则。</p>
+              </div>
+              <div v-if="notifyQq" class="form-field">
+                <div class="rule-setting-line">
+                  <label :for="qqModeId">QQ 发送方式</label>
+                  <FieldHelp label="了解 QQ 发送方式">{{ qqExplanation }}</FieldHelp>
+                </div>
+                <select :id="qqModeId" v-model="qqMode">
+                  <option v-for="mode in qqModes" :key="mode" :value="mode">{{ qqModeLabels[mode] }}</option>
+                </select>
+                <p v-if="recipientScope === 'SELF' && qqMode === 'PREFER_PRIVATE'" class="rule-help-text accent-text">
+                  私聊发不出去时，群成员可能看到这条提醒。
+                </p>
+              </div>
+            </div>
+
+            <p v-if="requiresChannel && !hasChannel" class="inline-warning" role="status">请选择至少一个通知渠道。</p>
+          </section>
+
+          <div class="rule-lifecycle">
+            <div class="rule-setting-line">
+              <label class="switch-line">
+                <input v-model="oneShot" type="checkbox">
+                <span>一次性</span>
+              </label>
+              <FieldHelp label="了解一次性规则">
+                有一个渠道接下发送任务后，这条规则就会自动删除。静音或暂时没人可发时，规则会保留。
+              </FieldHelp>
+            </div>
+            <label class="switch-line">
+              <input v-model="enabled" type="checkbox">
+              <span>立即启用此规则</span>
+            </label>
+          </div>
 
           <div class="action-row" style="padding-top: 4px">
             <button type="submit" class="primary" :disabled="!valid || pending">
-              {{ editingId != null ? '保存修改' : '添加报警规则' }}
+              {{ editingId != null ? '保存修改' : '添加通知规则' }}
             </button>
           </div>
         </form>
@@ -527,3 +647,77 @@ function submit() {
     </div>
   </section>
 </template>
+
+<style scoped>
+.form-stack label.switch-line {
+  display: inline-flex;
+  gap: 8px;
+}
+
+.rule-category-control {
+  justify-self: start;
+}
+
+.rule-delivery {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.rule-setting-line,
+.rule-channel-switches {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.rule-channel-switches {
+  gap: 8px 18px;
+}
+
+.rule-delivery-options,
+.rule-lifecycle {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 12px 14px;
+}
+
+.rule-delivery-options {
+  align-items: start;
+}
+
+.rule-lifecycle {
+  align-items: center;
+  justify-items: start;
+  padding: 4px 12px;
+}
+
+.rule-delivery-options .form-field {
+  position: relative;
+}
+
+.rule-delivery-options :deep(.field-help) {
+  position: static;
+}
+
+.rule-delivery-options :deep(.field-help-tooltip) {
+  top: 24px;
+  width: max(100%, min(218px, 55vw));
+}
+
+.rule-delivery-options .form-field:nth-child(2) :deep(.field-help-tooltip) {
+  right: 0;
+  left: auto;
+}
+
+.rule-help-text {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.rule-help-text.accent-text {
+  color: var(--accent);
+}
+</style>

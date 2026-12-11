@@ -162,6 +162,9 @@ export interface HiddenConfig {
 }
 
 export type AlertRuleType = 'STOPPED_RUNNING' | 'CHUNK_UNLOADED' | 'PROLONGED_IDLE' | 'LOW_ENERGY_DRAW' | 'MACHINE_REMOVED'
+export type AlertRecipientScope = 'SELF' | 'ALL'
+export type AlertQqMode = 'PREFER_PRIVATE' | 'PRIVATE_ONLY' | 'GROUP_ONLY' | 'INHERIT'
+export type AlertCategory = 'NOTICE' | 'FAULT'
 
 export interface AlertRuleTarget {
   targetKey: string
@@ -180,7 +183,20 @@ export interface AlertRule {
   threshold?: number | null
   enabled: boolean
   notifyQq: boolean
+  notifyGame: boolean
+  recipientScope: AlertRecipientScope
+  qqMode: AlertQqMode
+  category: AlertCategory
+  oneShot: boolean
+  creatorName: string
+  canMakePersonal: boolean
   updatedAt?: number
+}
+
+export interface QuickAlertRequest {
+  machineId: string
+  ruleType: AlertRuleType
+  threshold?: number
 }
 export interface ChartPoint {
   id?: number

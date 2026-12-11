@@ -1,11 +1,13 @@
 package dev.ruikoto.gtnhmonitor.bootstrap;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -26,6 +28,21 @@ final class CustomAlertEvaluator {
         void accept(MachineSnapshot snapshot, AlertRule rule, FaultObservation observation) throws Exception;
     }
 
+    @FunctionalInterface
+    interface RuleTransitionHandler {
+        boolean accept(MachineSnapshot snapshot, long ruleId, AlertRule rule, FaultObservation observation) throws Exception;
+    }
+
+    @FunctionalInterface
+    interface QuickArmer {
+        void arm(long ruleId) throws Exception;
+    }
+
+    @FunctionalInterface
+    interface LegacyRuleLinker {
+        void link(UUID machineId, AlertRule rule, Kind kind) throws Exception;
+    }
+
     private final Map<UUID, MachineTrack> tracks = new HashMap<>();
     private final Map<BindingKey, RuleBinding> bindings = new HashMap<>();
     private final ConcurrentHashMap<UUID, SampleBaseline> pendingBaselines = new ConcurrentHashMap<>();
@@ -37,7 +54,8 @@ final class CustomAlertEvaluator {
         } else if (snapshot.availability == Availability.LOADED) {
             boolean running = snapshot.activity == Activity.RUNNING;
             pendingBaselines.compute(snapshot.machineId, (id, previous) ->
-                previous == null || (running && !previous.running) ? new SampleBaseline(snapshot.sequence, running) : previous);
+                previous == null || (running && snapshot.sequence > previous.sequence)
+                    ? new SampleBaseline(snapshot.sequence, running, snapshot.observedAt) : previous);
         }
     }
 
@@ -55,6 +73,12 @@ final class CustomAlertEvaluator {
     /** 启动恢复：重建重启前未结自定义告警的绑定，并对已无匹配规则的孤儿告警执行静默关闭。 */
     void restoreState(Map<UUID, Set<Kind>> openFaults, List<AlertRule> rules, Map<UUID, MachineSnapshot> live,
         long now, TransitionHandler handler) throws Exception {
+        restoreState(openFaults, rules, live, now, handler, (machine, rule, kind) -> {});
+    }
+
+    void restoreState(Map<UUID, Set<Kind>> openFaults, List<AlertRule> rules, Map<UUID, MachineSnapshot> live,
+        long now, TransitionHandler orphan, LegacyRuleLinker matchedRule) throws Exception {
+        bindings.clear();
         for (MachineSnapshot snapshot : live.values()) {
             MachineTrack track = tracks.computeIfAbsent(snapshot.machineId, ignored -> new MachineTrack());
             if (snapshot.availability == Availability.LOADED) {
@@ -62,6 +86,7 @@ final class CustomAlertEvaluator {
             }
             if (snapshot.activity == Activity.RUNNING && snapshot.availability != Availability.REMOVED) {
                 track.wasRunning = true;
+                track.lastRunningAt = Math.max(track.lastRunningAt, snapshot.observedAt);
             }
         }
         List<AlertRule> enabled = sortedEnabledRules(rules);
@@ -73,26 +98,46 @@ final class CustomAlertEvaluator {
                 boolean matched = false;
                 if (snapshot != null) {
                     for (AlertRule rule : enabled) {
-                        if (kindOf(rule.ruleType) == kind && matches(rule, snapshot)) {
+                        if (kindOf(rule.ruleType) == kind && matches(rule, snapshot) && "FAULT".equals(rule.category)) {
                             BindingKey key = new BindingKey(rule.id, machineId);
                             RuleBinding binding = bindings.computeIfAbsent(key, ignored -> new RuleBinding(rule, kind));
                             binding.lastRule = rule;
                             binding.active = true;
+                            matchedRule.link(machineId, rule, kind);
                             matched = true;
                         }
                     }
                 }
                 if (!matched) {
                     long tick = snapshot == null ? 0L : snapshot.gameTick;
-                    handler.accept(snapshot, null, new FaultObservation(
+                    orphan.accept(snapshot, null, new FaultObservation(
                         machineId, 1, tick, now, Change.REMOVED, kind, null, false));
                 }
             }
         }
     }
 
+    /** 重建已登记事件，不重发仍在持续的通知。规则已删除时在下一轮收敛对应事件。 */
+    void restoreActive(List<RuleAlertEvents.Event> events, Map<Long, AlertRule> rules) {
+        for (RuleAlertEvents.Event event : events) {
+            if (event.detached) continue;
+            AlertRule rule = rules.get(event.ruleId);
+            RuleBinding binding = new RuleBinding(rule, event.kind, event.threshold, event.incident != null);
+            binding.active = true;
+            bindings.put(new BindingKey(event.ruleId, event.machine), binding);
+        }
+    }
+
     void evaluate(List<AlertRule> rules, Map<UUID, MachineSnapshot> live, long now, TransitionHandler handler)
         throws Exception {
+        evaluate(rules, live, now, (machine, id, rule, event) -> {
+            handler.accept(machine, rule, event);
+            return true;
+        }, id -> {});
+    }
+
+    void evaluate(List<AlertRule> rules, Map<UUID, MachineSnapshot> live, long now, RuleTransitionHandler handler,
+        QuickArmer armer) throws Exception {
         List<AlertRule> orderedEnabled = sortedEnabledRules(rules);
         Map<Long, AlertRule> enabledRules = new HashMap<>();
         for (AlertRule rule : orderedEnabled) {
@@ -105,16 +150,16 @@ final class CustomAlertEvaluator {
             BindingKey key = entry.getKey();
             AlertRule rule = enabledRules.get(key.ruleId);
             MachineSnapshot machine = live.get(key.machineId);
-            if (rule == null || machine == null || !matches(rule, machine) || !rule.ruleType.equals(entry.getValue().ruleType)) {
+            if (rule == null || machine == null || !matches(rule, machine) || !entry.getValue().appliesTo(rule)) {
                 staleKeys.add(key);
             }
         }
         for (BindingKey stale : staleKeys) {
             RuleBinding existing = bindings.get(stale);
-            if (existing != null && existing.active && !hasOtherActiveKind(stale.machineId, existing.kind, stale.ruleId)) {
+            if (existing != null && existing.active) {
                 MachineSnapshot snapshot = live.get(stale.machineId);
                 long tick = snapshot == null ? 0L : snapshot.gameTick;
-                handler.accept(snapshot, existing.lastRule, new FaultObservation(
+                handler.accept(snapshot, stale.ruleId, existing.lastRule, new FaultObservation(
                     stale.machineId, 1, tick, now, Change.REMOVED, existing.kind, null, false));
             }
             bindings.remove(stale);
@@ -127,7 +172,14 @@ final class CustomAlertEvaluator {
         }
 
         // 评估所有当前机器快照（非 MACHINE_REMOVED 规则先于 MACHINE_REMOVED 执行，避免移除收敛误伤新告警）
-        for (MachineSnapshot machine : live.values()) {
+        Iterable<MachineSnapshot> machines = live.values();
+        if (orderedEnabled.stream().anyMatch(rule -> rule.oneShot)) {
+            List<MachineSnapshot> ordered = new ArrayList<>(live.values());
+            ordered.sort(Comparator.comparing(machine -> machine.machineId));
+            machines = ordered;
+        }
+        Set<Long> consumed = new HashSet<>();
+        for (MachineSnapshot machine : machines) {
             MachineTrack track = tracks.computeIfAbsent(machine.machineId, ignored -> new MachineTrack());
             SampleBaseline baseline = pendingBaselines.get(machine.machineId);
             // 并发发布的新观察不能作为较早快照的停机证据。
@@ -135,19 +187,24 @@ final class CustomAlertEvaluator {
                 && pendingBaselines.remove(machine.machineId, baseline)) {
                 track.wasObserved = true;
                 track.wasRunning |= baseline.running;
+                if (baseline.running) track.lastRunningAt = Math.max(track.lastRunningAt, baseline.observedAt);
             }
             if (machine.availability == Availability.LOADED) {
                 track.wasObserved = true;
-                if (machine.activity == Activity.RUNNING) track.wasRunning = true;
+                if (machine.activity == Activity.RUNNING) {
+                    track.wasRunning = true;
+                    track.lastRunningAt = Math.max(track.lastRunningAt, machine.observedAt);
+                }
             }
             for (AlertRule rule : orderedEnabled) {
-                if (!matches(rule, machine)) continue;
-                evaluateBinding(machine, track, rule, now, handler);
+                if (consumed.contains(rule.id) || !matches(rule, machine)) continue;
+                if (evaluateBinding(machine, track, rule, now, handler, armer)) consumed.add(rule.id);
             }
             if (machine.availability == Availability.REMOVED) {
                 track.wasRunning = false;
             }
         }
+        if (!consumed.isEmpty()) bindings.keySet().removeIf(key -> consumed.contains(key.ruleId));
     }
 
     private static List<AlertRule> sortedEnabledRules(List<AlertRule> rules) {
@@ -162,52 +219,45 @@ final class CustomAlertEvaluator {
         return others;
     }
 
-    private void evaluateBinding(MachineSnapshot machine, MachineTrack track, AlertRule rule, long now,
-        TransitionHandler handler) throws Exception {
+    private boolean evaluateBinding(MachineSnapshot machine, MachineTrack track, AlertRule rule, long now,
+        RuleTransitionHandler handler, QuickArmer armer) throws Exception {
         Kind kind = kindOf(rule.ruleType);
         BindingKey key = new BindingKey(rule.id, machine.machineId);
         RuleBinding binding = bindings.computeIfAbsent(key, ignored -> new RuleBinding(rule, kind));
         binding.lastRule = rule;
 
-        boolean condition = conditionHolds(rule, machine, track);
-        boolean recovered = recoveryHolds(rule, machine);
+        if (rule.quick && kind == Kind.STOPPED_RUNNING && !binding.armed) {
+            if (!rule.armedAtCreation && track.lastRunningAt < rule.updatedAt) return false;
+            if (!rule.armedAtCreation) armer.arm(rule.id);
+            binding.armed = true;
+        }
+
+        boolean condition = conditionHolds(rule, machine, track, binding.armed);
+        boolean recovered = recoveryHolds(kind, rule.threshold, machine);
 
         if (condition) {
             if (!binding.active) {
                 if (binding.conditionSince == null) binding.conditionSince = now;
                 if (now - binding.conditionSince >= rule.graceSeconds * 1000L) {
                     // 先持久化成功再翻转内存状态，避免数据库异常导致状态失步。
-                    handler.accept(machine, rule, new FaultObservation(
+                    binding.active = handler.accept(machine, rule.id, rule, new FaultObservation(
                         machine.machineId, 1, machine.gameTick, now, Change.STARTED, kind,
                         "规则：" + rule.name, false));
-                    binding.active = true;
+                    return rule.oneShot && binding.active;
                 }
             }
         } else if (recovered) {
             binding.conditionSince = null;
             if (binding.active) {
-                if (!hasOtherActiveKind(machine.machineId, kind, rule.id)) {
-                    Change change = machine.availability == Availability.REMOVED && !"MACHINE_REMOVED".equals(rule.ruleType)
-                        ? Change.REMOVED : Change.RECOVERED;
-                    handler.accept(machine, rule, new FaultObservation(
-                        machine.machineId, 1, machine.gameTick, now, change, kind, null, false));
-                }
+                Change change = machine.availability == Availability.REMOVED && kind != Kind.MACHINE_REMOVED
+                    ? Change.REMOVED : Change.RECOVERED;
+                handler.accept(machine, rule.id, rule, new FaultObservation(
+                    machine.machineId, 1, machine.gameTick, now, change, kind, null, false));
                 binding.active = false;
             }
         } else {
             // 过渡或区块卸载态（如 STOPPED_RUNNING 遇到 UNLOADED）不累积停机计时，也不误消已激活告警。
             binding.conditionSince = null;
-        }
-    }
-
-    private boolean hasOtherActiveKind(UUID machineId, Kind kind, long excludeRuleId) {
-        for (Map.Entry<BindingKey, RuleBinding> entry : bindings.entrySet()) {
-            if (entry.getKey().ruleId != excludeRuleId
-                && entry.getKey().machineId.equals(machineId)
-                && entry.getValue().active
-                && entry.getValue().kind == kind) {
-                return true;
-            }
         }
         return false;
     }
@@ -220,10 +270,10 @@ final class CustomAlertEvaluator {
             || (machine.machineClass != null && rule.hasTargetKey("class:" + machine.machineClass));
     }
 
-    private static boolean conditionHolds(AlertRule rule, MachineSnapshot machine, MachineTrack track) {
+    private static boolean conditionHolds(AlertRule rule, MachineSnapshot machine, MachineTrack track, boolean armed) {
         switch (rule.ruleType) {
             case "STOPPED_RUNNING":
-                return track.wasRunning && machine.availability == Availability.LOADED
+                return (armed || track.wasRunning) && machine.availability == Availability.LOADED
                     && machine.activity != Activity.RUNNING;
             case "CHUNK_UNLOADED":
                 return track.wasObserved && machine.availability == Availability.UNLOADED;
@@ -243,22 +293,22 @@ final class CustomAlertEvaluator {
         }
     }
 
-    private static boolean recoveryHolds(AlertRule rule, MachineSnapshot machine) {
-        switch (rule.ruleType) {
-            case "STOPPED_RUNNING":
+    static boolean recoveryHolds(Kind kind, Long threshold, MachineSnapshot machine) {
+        switch (kind) {
+            case STOPPED_RUNNING:
                 return (machine.availability == Availability.LOADED && machine.activity == Activity.RUNNING)
                     || machine.availability == Availability.REMOVED;
-            case "CHUNK_UNLOADED":
+            case CHUNK_UNLOADED:
                 return machine.availability == Availability.LOADED || machine.availability == Availability.REMOVED;
-            case "PROLONGED_IDLE":
+            case PROLONGED_IDLE:
                 return (machine.availability == Availability.LOADED && machine.activity == Activity.RUNNING)
                     || machine.availability == Availability.REMOVED;
-            case "LOW_ENERGY_DRAW":
+            case LOW_ENERGY_DRAW:
                 return (machine.availability == Availability.LOADED && machine.activity == Activity.RUNNING
-                    && machine.energyPerTick != null && rule.threshold != null
-                    && energyMagnitude(machine.energyPerTick) >= rule.threshold)
+                    && machine.energyPerTick != null && threshold != null
+                    && energyMagnitude(machine.energyPerTick) >= threshold)
                     || machine.availability == Availability.REMOVED;
-            case "MACHINE_REMOVED":
+            case MACHINE_REMOVED:
                 return machine.availability == Availability.LOADED;
             default:
                 return false;
@@ -284,29 +334,44 @@ final class CustomAlertEvaluator {
     private static final class MachineTrack {
         boolean wasRunning;
         boolean wasObserved;
+        long lastRunningAt = Long.MIN_VALUE;
     }
 
     private static final class SampleBaseline {
         final long sequence;
         final boolean running;
+        final long observedAt;
 
-        SampleBaseline(long sequence, boolean running) {
+        SampleBaseline(long sequence, boolean running, long observedAt) {
             this.sequence = sequence;
             this.running = running;
+            this.observedAt = observedAt;
         }
     }
 
     private static final class RuleBinding {
-        final String ruleType;
         final Kind kind;
+        final Long threshold;
+        final boolean fault;
         AlertRule lastRule;
         Long conditionSince;
         boolean active;
+        boolean armed;
 
         RuleBinding(AlertRule rule, Kind kind) {
-            this.ruleType = rule.ruleType;
+            this(rule, kind, rule.threshold, "FAULT".equals(rule.category));
+        }
+
+        RuleBinding(AlertRule rule, Kind kind, Long threshold, boolean fault) {
             this.kind = kind;
+            this.threshold = threshold;
+            this.fault = fault;
             this.lastRule = rule;
+        }
+
+        boolean appliesTo(AlertRule rule) {
+            return kind == kindOf(rule.ruleType) && Objects.equals(threshold, rule.threshold)
+                && fault == "FAULT".equals(rule.category) && (!active || !rule.oneShot);
         }
     }
 

@@ -83,7 +83,7 @@ const distanceText = computed(() => {
         <div class="card-footer">
           <span class="state-pill" :data-state="state">{{ stateName(state) }}</span>
           <div class="card-telemetry">
-            <span v-if="energyText" class="card-energy" :class="energyKind">{{ energyText }}</span>
+            <span v-if="energyText" class="card-energy" :class="energyKind" :title="energyText">{{ energyText }}</span>
             <span v-if="progress != null" class="card-progress">
               <span class="progress-track" :data-state="state" role="progressbar" :aria-valuenow="progress" aria-valuemin="0" aria-valuemax="100" :aria-label="title + '加工进度'">
                 <span class="progress-fill" :style="{ width: progress + '%' }" />
