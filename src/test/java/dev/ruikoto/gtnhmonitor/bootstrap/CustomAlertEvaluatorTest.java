@@ -1,6 +1,7 @@
 package dev.ruikoto.gtnhmonitor.bootstrap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
@@ -299,6 +300,85 @@ class CustomAlertEvaluatorTest {
                 triggeredRules.add(matchedRule.id);
             });
         assertEquals(Collections.singletonList(rule.id), triggeredRules);
+    }
+
+    @Test
+    void editedRemovalRuleStillRetriesAnAlreadyObservedRemovalAfterRestart() throws Exception {
+        UUID machine = UUID.randomUUID();
+        UUID actor = UUID.randomUUID();
+        MachineSnapshot removed = snap(machine, UUID.randomUUID(), 1140, Availability.REMOVED,
+            Activity.NOT_APPLICABLE, null, 2_000);
+        Map<UUID, MachineSnapshot> live = Collections.singletonMap(machine, removed);
+        List<MonitorHistory.AlertRuleTarget> originalTargets = Arrays.asList(
+            new MonitorHistory.AlertRuleTarget("meta:1140", "研磨机"), new MonitorHistory.AlertRuleTarget("meta:1141", null));
+        List<MonitorHistory.AlertRuleTarget> editedTargets = Arrays.asList(originalTargets.get(1),
+            new MonitorHistory.AlertRuleTarget("meta:1140", "更正的型号名称"));
+        MonitorHistory.AlertDelivery initial = new MonitorHistory.AlertDelivery(
+            false, true, "SELF", "PRIVATE_ONLY", "NOTICE", true);
+        MonitorHistory.AlertDelivery edited = new MonitorHistory.AlertDelivery(true, false, "ALL", "GROUP_ONLY", "NOTICE", true);
+        List<String> attempts = new ArrayList<>();
+        CustomAlertEvaluator.RuleTransitionHandler unavailable = (snapshot, id, rule, observation) -> {
+            attempts.add(rule.name);
+            return false;
+        };
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("renamed-removal.db"), 1_000)) {
+            MonitorHistory.AlertRule created = db.execute(sql -> MonitorHistory.createAlertRule(sql, "拆除提醒", "MODEL",
+                originalTargets, "MACHINE_REMOVED", 0, null, true, initial, actor, 1_100));
+            CustomAlertEvaluator evaluator = new CustomAlertEvaluator();
+            evaluator.evaluate(Collections.singletonList(created), live, 2_000, unavailable, id -> {});
+            MonitorHistory.AlertRule afterEdit = db.execute(sql -> MonitorHistory.updateAlertRule(sql, created.id,
+                "更正的提醒名称", "MODEL", editedTargets, "MACHINE_REMOVED", 0, null, true, edited, actor, 2_500));
+            assertEquals(2_500L, afterEdit.updatedAt);
+            assertEquals(created.triggerAt, afterEdit.triggerAt);
+            new CustomAlertEvaluator().evaluate(Collections.singletonList(afterEdit), live, 3_000, unavailable, id -> {});
+            assertEquals(Arrays.asList("拆除提醒", "更正的提醒名称"), attempts);
+        }
+    }
+
+    @Test
+    void quickStopRuleKeepsRunningEvidenceOnRenameAndRearmsOnReenable() throws Exception {
+        UUID world = UUID.randomUUID();
+        UUID machine = UUID.randomUUID();
+        UUID actor = UUID.randomUUID();
+        MonitorHistory.AlertRuleTarget target = new MonitorHistory.AlertRuleTarget(machine.toString(), null);
+        List<MonitorHistory.AlertRuleTarget> targets = Collections.singletonList(target);
+        MonitorHistory.AlertDelivery delivery = new MonitorHistory.AlertDelivery(
+            false, true, "SELF", "PRIVATE_ONLY", "NOTICE", true);
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("renamed-quick-stop.db"), 1_000)) {
+            MachineSnapshot stopped = snap(machine, world, 1140, Availability.LOADED, Activity.IDLE, null, 1_000);
+            db.recordSnapshot(stopped);
+            MonitorHistory.AlertRule created = db.execute(sql -> MonitorHistory.createQuickAlertRule(sql, "停止提醒", target,
+                "STOPPED_RUNNING", null, false, false, actor, 1_100));
+            CustomAlertEvaluator evaluator = new CustomAlertEvaluator();
+            evaluator.observe(snap(machine, world, 1140, Availability.LOADED, Activity.RUNNING, 30L, 2_000));
+            stopped = snap(machine, world, 1140, Availability.LOADED, Activity.IDLE, null, 3_000);
+            Map<UUID, MachineSnapshot> live = Collections.singletonMap(machine, stopped);
+            MonitorHistory.AlertRule renamed = db.execute(sql -> MonitorHistory.updateAlertRule(sql, created.id,
+                "更正的停止提醒", "MACHINE", targets, "STOPPED_RUNNING", 15, null, true, delivery, actor, 3_500));
+            List<Long> attempts = new ArrayList<>();
+            CustomAlertEvaluator.RuleTransitionHandler unavailable = (snapshot, id, rule, event) -> {
+                attempts.add(event.observedAt);
+                return false;
+            };
+            CustomAlertEvaluator.QuickArmer armer = id -> db.execute(sql -> MonitorHistory.armQuickAlertRule(sql, id));
+            evaluator.evaluate(Collections.singletonList(renamed), live, 4_000, unavailable, armer);
+            evaluator.evaluate(Collections.singletonList(renamed), live, 19_000, unavailable, armer);
+            assertEquals(Collections.singletonList(19_000L), attempts);
+
+            db.execute(sql -> MonitorHistory.updateAlertRule(sql, created.id, renamed.name, "MACHINE", targets,
+                "STOPPED_RUNNING", 15, null, false, delivery, actor, 20_000));
+            MonitorHistory.AlertRule reenabled = db.execute(sql -> MonitorHistory.updateAlertRule(sql, created.id,
+                renamed.name, "MACHINE", targets, "STOPPED_RUNNING", 15, null, true, delivery, actor, 21_000));
+            assertFalse(reenabled.armedAtCreation);
+            evaluator.evaluate(Collections.singletonList(reenabled), live, 40_000, unavailable, armer);
+            assertEquals(Collections.singletonList(19_000L), attempts);
+            evaluator.observe(snap(machine, world, 1140, Availability.LOADED, Activity.RUNNING, 30L, 41_000));
+            stopped = snap(machine, world, 1140, Availability.LOADED, Activity.IDLE, null, 42_000);
+            live = Collections.singletonMap(machine, stopped);
+            evaluator.evaluate(Collections.singletonList(reenabled), live, 42_000, unavailable, armer);
+            evaluator.evaluate(Collections.singletonList(reenabled), live, 57_000, unavailable, armer);
+            assertEquals(Arrays.asList(19_000L, 57_000L), attempts);
+        }
     }
 
     private static MachineSnapshot snap(UUID id, UUID world, int metaId, Availability avail, Activity act, Long eut, long at) {

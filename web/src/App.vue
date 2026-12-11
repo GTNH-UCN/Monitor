@@ -130,8 +130,6 @@ const showHidden = ref(false)
 const alertRules = ref<AlertRule[]>([])
 const alertRulePending = ref(false)
 const alertDraftSeed = ref<AlertDraftSeed | null>(null)
-const alertResetToken = ref(0)
-let alertFormRevision = 0
 const refreshing = ref(false)
 const mastheadEl = ref<HTMLElement>()
 const audit = ref<InstanceType<typeof AuditPage>>()
@@ -147,8 +145,6 @@ const error = computed(() => pollError.value || actionError.value)
 const detailError = ref('')
 const hint = ref('')
 const tab = ref<Tab>('machines')
-// 离开表单或换会话后，之前的保存结果仍可刷新列表，但不能清空新草稿。
-watch([() => tab.value === 'alerts', () => user.value?.csrfToken], () => { alertFormRevision++ }, { flush: 'sync' })
 const overview = ref<Overview | null>(null)
 const machines = ref<Machine[]>([])
 const groups = ref<Group[]>([])
@@ -1089,13 +1085,12 @@ function createAlertForMachine(machine: Machine) {
   go('alerts')
 }
 
-async function changeAlertRule(path: string, method: string, data?: unknown, resetOnSuccess = false) {
+async function changeAlertRule(path: string, method: string, data?: unknown, onSaved?: () => void) {
   if (alertRulePending.value) return
-  const formRevision = alertFormRevision
   alertRulePending.value = true
   try {
     const ok = await mutation(path, method, data)
-    if (ok && resetOnSuccess && alertFormRevision === formRevision) alertResetToken.value++
+    if (ok) onSaved?.()
   } finally { alertRulePending.value = false }
 }
 
@@ -1914,13 +1909,13 @@ onBeforeUnmount(() => {
 
       <AlertsPage
         v-else-if="tab === 'alerts' && accountBound"
+        :key="user?.csrfToken"
         :rules="alertRules"
         :machines="machines"
         :pending="alertRulePending"
         :seed="alertDraftSeed"
-        :reset-token="alertResetToken"
-        @create="data => changeAlertRule('/alert-rules', 'POST', data, true)"
-        @update="(id, data, fromForm) => changeAlertRule('/alert-rules/' + id, 'PATCH', data, fromForm)"
+        @create="(data, onSaved) => changeAlertRule('/alert-rules', 'POST', data, onSaved)"
+        @update="(id, data, onSaved) => changeAlertRule('/alert-rules/' + id, 'PATCH', data, onSaved)"
         @remove="id => changeAlertRule('/alert-rules/' + id, 'DELETE')"
         @consume-seed="alertDraftSeed = null"
       />

@@ -110,6 +110,7 @@ class MonitorHistoryTest {
             assertEquals("INHERIT", sending.qqMode);
             assertEquals("FAULT", sending.category);
             assertFalse(sending.oneShot);
+            assertEquals(sending.updatedAt, sending.triggerAt);
             assertEquals("Alice", sending.creatorName);
             assertEquals(player, sending.creatorPlayerId);
             assertEquals(account, sending.creatorAccountId);

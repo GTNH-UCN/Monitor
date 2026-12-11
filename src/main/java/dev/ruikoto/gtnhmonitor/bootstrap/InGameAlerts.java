@@ -151,6 +151,11 @@ final class InGameAlerts {
         }
     }
 
+    /** 持久取消提交后，移除已经领取但还未发出的游戏内通知。 */
+    void discardPendingRuleAlerts(Set<Long> eventIds) {
+        if (!eventIds.isEmpty()) pending.removeIf(alert -> eventIds.contains(alert.incidentId));
+    }
+
     /** 由单写线程领取已经提交的任务，随后交给游戏线程。领取后不会因重启重复发送。 */
     void transferRuleAlerts(Connection connection, Set<UUID> verifiedOnline, Set<UUID> publicOnline, long now)
         throws SQLException {

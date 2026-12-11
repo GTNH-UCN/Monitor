@@ -722,6 +722,46 @@ class MonitorRuntimeTest {
         }
     }
 
+    @Test
+    void changingAGameRuleToPersonalCancelsItsPendingPublicMessage() throws Exception {
+        Path server = Files.createDirectory(base.resolve("rule-game-scope-change"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        UUID owner = UUID.randomUUID();
+        UUID player = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot machine = machine(world, 0, now);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.setOnline(new HashSet<>(java.util.Arrays.asList(player, UUID.randomUUID())));
+            runtime.publish(machine);
+            runStorageTick(runtime, now);
+            MonitorHistory.AlertRule rule = MonitorRuntime.await(runtime.write(sql -> {
+                addRuleCreator(sql, owner, player);
+                MonitorHistory.AlertRule created = MonitorHistory.createAlertRule(sql, "停机故障", "MACHINE",
+                    Collections.singletonList(new MonitorHistory.AlertRuleTarget(machine.machineId.toString(), null)),
+                    "STOPPED_RUNNING", 0, null, true,
+                    new MonitorHistory.AlertDelivery(false, true, "ALL", "PRIVATE_ONLY", "FAULT", false), owner, now);
+                runtime.refreshAlertRules();
+                return created;
+            }));
+            runtime.publish(withActivity(machine, Activity.IDLE, now + 1000, 2L, 2L));
+            runStorageTick(runtime, now + 1000);
+
+            MonitorRuntime.await(runtime.write(sql -> {
+                MonitorHistory.updateAlertRule(sql, rule.id, rule.name, rule.scope, rule.targets, rule.ruleType,
+                    rule.graceSeconds, rule.threshold, true,
+                    new MonitorHistory.AlertDelivery(false, true, "SELF", "PRIVATE_ONLY", "FAULT", false), owner, now + 1100);
+                runtime.refreshAlertRules();
+                return null;
+            }));
+            assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
+            assertTrue(runtime.openKinds(machine.machineId).contains(FaultObservation.Kind.STOPPED_RUNNING));
+        }
+    }
+
     private static void addRuleCreator(Connection connection, UUID account, UUID player) throws Exception {
         try (PreparedStatement insert = connection.prepareStatement(
             "INSERT INTO web_accounts(id,username,password,player_id) VALUES(?,?,'test',?)")) {

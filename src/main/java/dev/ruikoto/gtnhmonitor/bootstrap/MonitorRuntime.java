@@ -621,6 +621,7 @@ final class MonitorRuntime implements AutoCloseable {
 
     /** 必须在单写线程（writer）内部调用，避免跨线程并发操作 SQLite 写连接。 */
     void refreshAlertRules() throws Exception {
+        Set<Long> canceledGame = new LinkedHashSet<>();
         alertRules = requireDatabase().execute(sql -> {
             List<AlertRule> current = MonitorHistory.alertRules(sql);
             Map<Long, AlertRule> byId = rulesById(current);
@@ -635,6 +636,7 @@ final class MonitorRuntime implements AutoCloseable {
                     if (cancelGame) {
                         InGameAlerts.cancelRule(sql, event.id);
                         InGameAlerts.removeIncident(sql, event.id);
+                        canceledGame.add(event.id);
                     }
                     if (cancelQq || cancelGame) RuleAlertEvents.disableDeliveries(sql, event, cancelQq, cancelGame);
                 }
@@ -642,6 +644,7 @@ final class MonitorRuntime implements AutoCloseable {
             });
             return current;
         });
+        inGameAlerts.discardPendingRuleAlerts(canceledGame);
         nextAlertEvalAt = 0;
     }
 
@@ -978,6 +981,7 @@ final class MonitorRuntime implements AutoCloseable {
 
     private void closeRuleEvent(MonitorDatabase db, MachineSnapshot machine, AlertRule rule, FaultObservation event,
         RuleAlertEvents.Event stored) throws Exception {
+        Set<Long> canceledGame = new LinkedHashSet<>();
         boolean closed = db.execute(sql -> MonitorDatabase.transact(sql, () -> {
             if (!stored.detached && !stored.legacyDelivery()) {
                 boolean recovered = event.change == Change.RECOVERED && machine != null && rule != null && rule.enabled;
@@ -997,6 +1001,7 @@ final class MonitorRuntime implements AutoCloseable {
                             rule.name, event, stored.player, false), false, online, event.observedAt);
                     } else if (!recovered || stored.incident != null) {
                         InGameAlerts.cancelRule(sql, stored.id);
+                        canceledGame.add(stored.id);
                     }
                 }
             }
@@ -1018,6 +1023,7 @@ final class MonitorRuntime implements AutoCloseable {
             });
             return true;
         }));
+        inGameAlerts.discardPendingRuleAlerts(canceledGame);
         if (closed) publishRuleFault(event);
     }
 

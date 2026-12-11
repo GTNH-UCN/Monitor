@@ -224,10 +224,14 @@ final class CustomAlertEvaluator {
         Kind kind = kindOf(rule.ruleType);
         BindingKey key = new BindingKey(rule.id, machine.machineId);
         RuleBinding binding = bindings.computeIfAbsent(key, ignored -> new RuleBinding(rule, kind));
+        if (binding.lastRule != null && binding.lastRule.triggerAt != rule.triggerAt) {
+            binding.armed = rule.armedAtCreation;
+            binding.conditionSince = null;
+        }
         binding.lastRule = rule;
 
         if (rule.quick && kind == Kind.STOPPED_RUNNING && !binding.armed) {
-            if (!rule.armedAtCreation && track.lastRunningAt < rule.updatedAt) return false;
+            if (!rule.armedAtCreation && track.lastRunningAt < rule.triggerAt) return false;
             if (!rule.armedAtCreation) armer.arm(rule.id);
             binding.armed = true;
         }
@@ -285,9 +289,9 @@ final class CustomAlertEvaluator {
                     && machine.energyPerTick != null && rule.threshold != null
                     && energyMagnitude(machine.energyPerTick) < rule.threshold;
             case "MACHINE_REMOVED":
-                // 拆除快照已经证明机器曾被采集，启用或编辑规则前的拆除不应重发告警。
+                // 拆除前必须已有相同的触发条件。更改通知名称或渠道不会丢掉等待投递的事件。
                 return machine.availability == Availability.REMOVED && machine.removedAt != null
-                    && machine.removedAt >= rule.updatedAt;
+                    && machine.removedAt >= rule.triggerAt;
             default:
                 return false;
         }

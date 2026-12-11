@@ -1084,7 +1084,7 @@ test('普通用户可管理自定义通知规则，且从当前和历史故障�
   await expect(page.getByText('大型蒸汽研磨机 停止运行')).toBeHidden()
 })
 
-test('上一条规则的迟到保存结果保留新打开的规则草稿', async ({ page }) => {
+async function checkDelayedRuleSave(page: Page, switchMachine: boolean) {
   await mockMonitor(page)
   const other = { ...machine, machineId: '11743a9a-f7ba-417d-9905-f5140b182f14', name: '二号测试机器' }
   await page.route(url => url.pathname === '/api/v1/machines', route =>
@@ -1116,14 +1116,60 @@ test('上一条规则的迟到保存结果保留新打开的规则草稿', async
   const posted = page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith('/alert-rules'))
   await submit.click()
   await posted
-  await page.getByRole('navigation').getByRole('button', { name: '机器', exact: true }).click()
-  await openDraft(other.machineId)
-  await name.fill('第二台的新草稿')
+  if (switchMachine) {
+    await page.getByRole('navigation').getByRole('button', { name: '机器', exact: true }).click()
+    await openDraft(other.machineId)
+  }
+  await name.fill('尚未提交的草稿')
   completeSave()
 
   await expect(page.getByText('第一台的规则', { exact: true })).toBeVisible()
   await expect(submit).toBeEnabled()
-  await expect(name).toHaveValue('第二台的新草稿')
+  await expect(name).toHaveValue('尚未提交的草稿')
+}
+
+test('上一条规则的迟到保存结果保留新打开的规则草稿', async ({ page }) => {
+  await checkDelayedRuleSave(page, true)
+})
+
+test('提交后继续编辑同一表单时，保存结果保留新增改动', async ({ page }) => {
+  await checkDelayedRuleSave(page, false)
+})
+
+test('从机器移除规则切换编辑时，保留另一条规则的零秒防抖', async ({ page }) => {
+  await mockMonitor(page)
+  const base = {
+    scope: 'MACHINE', targetKey: machine.machineId, enabled: true, category: 'FAULT',
+    graceSeconds: 0, notifyQq: true, notifyGame: true, recipientScope: 'ALL', qqMode: 'INHERIT',
+    oneShot: false, creatorName: 'Alisa', canMakePersonal: true,
+  }
+  const rules = [
+    { ...base, id: 1, name: '移除即通知', ruleType: 'MACHINE_REMOVED' },
+    { ...base, id: 2, name: '停机即通知', ruleType: 'STOPPED_RUNNING' },
+  ]
+  await page.route('**/api/v1/alert-rules', route => route.fulfill({ json: rules }))
+  let savedGrace: number | undefined
+  await page.route('**/api/v1/alert-rules/2', route => {
+    const patch = route.request().postDataJSON()
+    savedGrace = patch.graceSeconds
+    return route.fulfill({ json: { ...rules[1], ...patch } })
+  })
+
+  await page.goto('/')
+  await page.getByRole('navigation').getByRole('button', { name: '通知规则' }).click()
+  const editRemoved = page.getByRole('listitem').filter({ hasText: '移除即通知' }).getByRole('button', { name: '编辑' })
+  const editStopped = page.getByRole('listitem').filter({ hasText: '停机即通知' }).getByRole('button', { name: '编辑' })
+  const grace = page.getByRole('spinbutton', { name: /防抖持续时间/ })
+  await editRemoved.click()
+  await expect(grace).toBeHidden()
+  await editStopped.click()
+  await expect(grace).toHaveValue('0')
+  await page.getByRole('button', { name: '保存修改' }).click()
+  await expect.poll(() => savedGrace).toBe(0)
+
+  await editRemoved.click()
+  await page.getByLabel('触发条件').selectOption('STOPPED_RUNNING')
+  await expect(grace).toHaveValue('15')
 })
 
 test('通知规则和快捷提醒都要求绑定游戏账号及 QQ', async ({ page }) => {

@@ -7,7 +7,7 @@ import java.sql.Statement;
 
 final class StorageSchema {
 
-    static final int VERSION = 6;
+    static final int VERSION = 7;
 
     private StorageSchema() {}
 
@@ -35,9 +35,15 @@ final class StorageSchema {
                 if (version < 4) versionFour(sql);
                 if (version < 5) versionFive(sql);
                 if (version < 6) versionSix(sql);
+                if (version < 7) versionSeven(sql);
                 sql.execute("PRAGMA user_version=" + VERSION);
             });
         }
+    }
+
+    private static void versionSeven(Statement sql) throws SQLException {
+        sql.execute("ALTER TABLE alert_rules ADD COLUMN trigger_at INTEGER NOT NULL DEFAULT 0");
+        sql.execute("UPDATE alert_rules SET trigger_at=updated_at");
     }
 
     private static void versionSix(Statement sql) throws SQLException {

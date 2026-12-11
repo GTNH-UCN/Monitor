@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -754,8 +755,8 @@ public final class MonitorHistory {
             try (PreparedStatement sql = connection.prepareStatement(
                 "INSERT INTO alert_rules(name,scope,target_key,target_label,rule_type,grace_seconds,threshold,"
                     + "enabled,notify_qq,notify_game,recipient_scope,qq_mode,category,one_shot,"
-                    + "created_by,updated_by,updated_at,quick,armed_at_creation)"
-                    + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id")) {
+                    + "created_by,updated_by,updated_at,quick,armed_at_creation,trigger_at)"
+                    + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id")) {
                 writeAlertRule(sql, cleanName, cleanScope, cleanTargets, cleanType, effectiveGrace, threshold, enabled,
                     delivery);
                 sql.setString(15, actor.toString());
@@ -763,6 +764,7 @@ public final class MonitorHistory {
                 sql.setLong(17, now);
                 sql.setBoolean(18, quick);
                 sql.setBoolean(19, armedAtCreation);
+                sql.setLong(20, now);
                 try (ResultSet row = sql.executeQuery()) {
                     if (!row.next()) throw new SQLException("无法创建通知规则");
                     id = row.getLong(1);
@@ -810,19 +812,24 @@ public final class MonitorHistory {
                     if (!alreadyBound.contains(target.targetKey)) requireMachineExists(connection, target.targetKey);
                 }
             }
-            boolean keepQuick = existing.quick && cleanScope.equals(existing.scope) && cleanTargets.size() == 1
-                && cleanTargets.get(0).targetKey.equals(existing.targetKey) && cleanType.equals(existing.ruleType);
+            boolean sameTargets = cleanScope.equals(existing.scope) && cleanTargets.size() == existing.targetKeys.size()
+                && cleanTargets.stream().allMatch(target -> existing.hasTargetKey(target.targetKey));
+            boolean sameCondition = sameTargets && cleanType.equals(existing.ruleType);
+            boolean keepQuick = existing.quick && sameCondition;
+            boolean triggerChanged = !sameCondition || enabled != existing.enabled || effectiveGrace != existing.graceSeconds
+                || ("LOW_ENERGY_DRAW".equals(cleanType) && !Objects.equals(threshold, existing.threshold));
             try (PreparedStatement sql = connection.prepareStatement(
                 "UPDATE alert_rules SET name=?,scope=?,target_key=?,target_label=?,rule_type=?,grace_seconds=?,"
                     + "threshold=?,enabled=?,notify_qq=?,notify_game=?,recipient_scope=?,qq_mode=?,category=?,"
-                    + "one_shot=?,updated_by=?,updated_at=?,quick=?,armed_at_creation=? WHERE id=?")) {
+                    + "one_shot=?,updated_by=?,updated_at=?,quick=?,armed_at_creation=?,trigger_at=? WHERE id=?")) {
                 writeAlertRule(sql, cleanName, cleanScope, cleanTargets, cleanType, effectiveGrace, threshold, enabled,
                     delivery);
                 sql.setString(15, actor.toString());
                 sql.setLong(16, now);
                 sql.setBoolean(17, keepQuick);
-                sql.setBoolean(18, keepQuick && existing.armedAtCreation);
-                sql.setLong(19, id);
+                sql.setBoolean(18, keepQuick && enabled == existing.enabled && existing.armedAtCreation);
+                sql.setLong(19, triggerChanged ? now : existing.triggerAt);
+                sql.setLong(20, id);
                 if (sql.executeUpdate() != 1) return null;
             }
             replaceAlertRuleTargets(connection, id, cleanTargets);
@@ -1475,6 +1482,7 @@ public final class MonitorHistory {
         final boolean enabled;
         final AlertDelivery delivery;
         final long updatedAt;
+        final long triggerAt;
         final UUID creatorAccountId;
         final UUID creatorPlayerId;
         final String creatorName;
@@ -1495,6 +1503,7 @@ public final class MonitorHistory {
                 row.getString("recipient_scope"), row.getString("qq_mode"), row.getString("category"),
                 row.getBoolean("one_shot"));
             updatedAt = row.getLong("updated_at");
+            triggerAt = row.getLong("trigger_at");
             creatorAccountId = UUID.fromString(row.getString("created_by"));
             String playerId = row.getString("creator_player");
             creatorPlayerId = playerId == null ? null : UUID.fromString(playerId);
@@ -1524,6 +1533,8 @@ public final class MonitorHistory {
         public final String category;
         public final boolean oneShot;
         public final long updatedAt;
+        /** 仅在启停或实际触发条件改变时推进的生效时间，单位为 UTC 毫秒。 */
+        public final transient long triggerAt;
         public final String creatorName;
         public final transient UUID creatorAccountId;
         public final transient UUID creatorPlayerId;
@@ -1551,6 +1562,7 @@ public final class MonitorHistory {
             this.category = row.delivery.category;
             this.oneShot = row.delivery.oneShot;
             this.updatedAt = row.updatedAt;
+            this.triggerAt = row.triggerAt;
             this.creatorName = row.creatorName;
             this.creatorAccountId = row.creatorAccountId;
             this.creatorPlayerId = row.creatorPlayerId;

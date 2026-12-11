@@ -22,12 +22,11 @@ const props = defineProps<{
   machines: Machine[]
   pending: boolean
   seed?: AlertDraftSeed | null
-  resetToken?: number
 }>()
 
 const emit = defineEmits<{
-  create: [payload: AlertRuleDraft]
-  update: [id: number, payload: AlertRuleDraft | Pick<AlertRule, 'enabled'>, fromForm: boolean]
+  create: [payload: AlertRuleDraft, onSaved: () => void]
+  update: [id: number, payload: AlertRuleDraft | Pick<AlertRule, 'enabled'>, onSaved?: () => void]
   remove: [id: number]
   consumeSeed: []
 }>()
@@ -256,10 +255,6 @@ watch(() => props.seed, seed => {
   emit('consumeSeed')
 }, { immediate: true })
 
-watch(() => props.resetToken, (next, prev) => {
-  if (next != null && next !== prev) resetForm()
-})
-
 // 轮询同步：若正在编辑的规则被他人删除，自动退出编辑态避免提交 404
 watch(() => props.rules, rules => {
   if (editingId.value != null && !rules.some(r => r.id === editingId.value)) {
@@ -268,12 +263,14 @@ watch(() => props.rules, rules => {
   }
 })
 
-// 从立即触发的机器移除切到有防抖的条件时，恢复默认 15 秒。
-watch(ruleType, (next, prev) => {
-  if (prev === 'MACHINE_REMOVED' && next !== 'MACHINE_REMOVED' && graceSeconds.value === 0) {
+function changeRuleType(event: Event) {
+  const next = (event.target as HTMLSelectElement).value as AlertRuleType
+  // 手动从机器移除切到有防抖的条件时，为原先隐藏的零秒防抖恢复默认值。
+  if (ruleType.value === 'MACHINE_REMOVED' && next !== 'MACHINE_REMOVED' && graceSeconds.value === 0) {
     graceSeconds.value = 15
   }
-})
+  ruleType.value = next
+}
 
 function changeRecipient(event: Event) {
   recipientScope.value = (event.target as HTMLSelectElement).value as AlertRecipientScope
@@ -358,7 +355,7 @@ function removeRule(rule: AlertRule) {
 
 function toggleEnabled(rule: AlertRule) {
   if (props.pending) return
-  emit('update', rule.id, { enabled: !rule.enabled }, false)
+  emit('update', rule.id, { enabled: !rule.enabled })
 }
 
 function buildAutoRuleName(summary: string, suffix: string) {
@@ -391,10 +388,17 @@ function submit() {
     qqMode: qqMode.value,
     oneShot: oneShot.value,
   }
+  // 保存只完成已经提交的内容，等待响应时输入的新内容仍留在表单里。
+  const fields = [editingId, name, scope, selectedTargets, ruleType, graceSeconds, threshold, enabled,
+    notifyQq, notifyGame, category, recipientScope, qqMode, oneShot]
+  const submitted = fields.map(field => field.value)
+  const onSaved = () => {
+    if (fields.every((field, index) => field.value === submitted[index])) resetForm()
+  }
   if (editingId.value != null) {
-    emit('update', editingId.value, payload, true)
+    emit('update', editingId.value, payload, onSaved)
   } else {
-    emit('create', payload)
+    emit('create', payload, onSaved)
   }
 }
 </script>
@@ -542,7 +546,7 @@ function submit() {
           </div>
 
           <label>触发条件
-            <select v-model="ruleType">
+            <select :value="ruleType" @change="changeRuleType">
               <option v-for="opt in alertRuleTypeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
             </select>
           </label>
