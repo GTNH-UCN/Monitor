@@ -120,15 +120,14 @@ class LegacyRuleRecoveryTest {
         try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
             runtime.setWorldId(world);
             MonitorRuntime.await(runtime.reload());
-            MonitorRuntime.await(runtime.write(sql -> {
+            MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql -> {
                 MonitorHistory.AlertRule rule = MonitorHistory.alertRule(sql, ruleId);
                 MonitorHistory.AlertDelivery privateDelivery = new MonitorHistory.AlertDelivery(
                     true, true, "SELF", "PRIVATE_ONLY", "FAULT", false);
                 MonitorHistory.updateAlertRule(sql, rule.id, rule.name, rule.scope, rule.targets, rule.ruleType,
                     rule.graceSeconds, rule.threshold, true, privateDelivery, owner, now + 1_000);
-                runtime.refreshAlertRules();
                 return null;
-            }));
+            })));
             runtime.read(sql -> {
                 try (PreparedStatement query = sql.prepareStatement("SELECT f.removed, EXISTS(SELECT 1"
                     + " FROM chat_alert_incidents c WHERE c.incident_id=f.incident_id) FROM qq_faults f");

@@ -619,64 +619,65 @@ final class MonitorRuntime implements AutoCloseable {
         requireDatabase().ensureRuleMachine(machine);
     }
 
-    /** 必须在单写线程（writer）内部调用，避免跨线程并发操作 SQLite 写连接。 */
-    void refreshAlertRules() throws Exception {
+    /** 在单写线程原子保存规则和撤销旧投递，SQLite 提交后才更新缓存与游戏队列。 */
+    <T> T writeAlertRules(MonitorDatabase.SqlQuery<T> action) throws Exception {
+        List<AlertRule> current = new ArrayList<>();
         Set<Long> canceledGame = new LinkedHashSet<>();
         Set<Long> canceledGameRules = new LinkedHashSet<>();
-        alertRules = requireDatabase().execute(sql -> {
-            List<AlertRule> current = MonitorHistory.alertRules(sql);
+        T result = requireDatabase().execute(sql -> MonitorDatabase.transact(sql, () -> {
+            T written = action.run(sql);
+            current.addAll(MonitorHistory.alertRules(sql));
             Map<Long, AlertRule> byId = rulesById(current);
-            MonitorDatabase.transact(sql, () -> {
-                // 规则条件可能已恢复，待发的开始、通知或恢复仍须遵从最新收件范围。
-                for (AlertRule previous : alertRules) {
-                    if (!previous.enabled) continue;
-                    AlertRule rule = byId.get(previous.id);
-                    boolean sameScope = rule != null && rule.enabled && previous.recipientScope.equals(rule.recipientScope)
-                        && Objects.equals(ruleRecipient(previous), ruleRecipient(rule));
-                    if (previous.notifyQq && (!sameScope || !rule.notifyQq || !previous.qqMode.equals(rule.qqMode))) {
-                        qq.removeRuleDeliveries(sql, previous.id);
-                    }
-                    if (previous.notifyGame && (!sameScope || !rule.notifyGame)) {
-                        InGameAlerts.cancelRuleDeliveries(sql, previous.id);
-                        canceledGameRules.add(previous.id);
-                    }
+            // 规则条件可能已恢复，待发的开始、通知或恢复仍须遵从最新收件范围。
+            for (AlertRule previous : alertRules) {
+                if (!previous.enabled) continue;
+                AlertRule rule = byId.get(previous.id);
+                boolean sameScope = rule != null && rule.enabled && previous.recipientScope.equals(rule.recipientScope)
+                    && Objects.equals(ruleRecipient(previous), ruleRecipient(rule));
+                if (previous.notifyQq && (!sameScope || !rule.notifyQq || !previous.qqMode.equals(rule.qqMode))) {
+                    qq.removeRuleDeliveries(sql, previous.id);
                 }
-                Set<Long> legacyQq = RuleAlertEvents.legacyDeliveryIncidents(sql, worldId);
-                Set<Long> legacyGame = new LinkedHashSet<>(legacyQq);
-                for (RuleAlertEvents.Event event : RuleAlertEvents.inWorld(sql, worldId, false)) {
-                    if (event.detached) continue;
-                    AlertRule rule = byId.get(event.ruleId);
-                    boolean applies = CustomAlertEvaluator.appliesTo(rule, live.get(event.machine), event.kind,
-                        event.threshold, event.incident != null) && !rule.oneShot;
-                    if (applies && "ALL".equals(rule.recipientScope)) {
-                        if (rule.notifyQq && "INHERIT".equals(rule.qqMode)) legacyQq.remove(event.incident);
-                        if (rule.notifyGame) legacyGame.remove(event.incident);
-                    }
-                    if (event.legacyDelivery()) continue;
-                    boolean sameRule = applies && sameRecipient(event, rule);
-                    boolean cancelQq = event.qqStarted && (!sameRule || !rule.notifyQq || !event.qqMode.equals(rule.qqMode));
-                    boolean cancelGame = event.chatStarted && (!sameRule || !rule.notifyGame);
-                    if (cancelQq) qq.removeAlertEvent(sql, event.id);
-                    if (cancelGame) {
-                        InGameAlerts.cancelRule(sql, event.id);
-                        InGameAlerts.removeIncident(sql, event.id);
-                        canceledGame.add(event.id);
-                    }
-                    if (cancelQq || cancelGame) RuleAlertEvents.disableDeliveries(sql, event, cancelQq, cancelGame);
+                if (previous.notifyGame && (!sameScope || !rule.notifyGame)) {
+                    InGameAlerts.cancelRuleDeliveries(sql, previous.id);
+                    canceledGameRules.add(previous.id);
                 }
-                for (long incident : legacyQq) qq.removeAlertEvent(sql, incident);
-                for (long incident : legacyGame) {
-                    InGameAlerts.removeIncident(sql, incident);
-                    InGameAlerts.cancelRule(sql, incident);
-                    canceledGame.add(incident);
+            }
+            Set<Long> legacyQq = RuleAlertEvents.legacyDeliveryIncidents(sql, worldId);
+            Set<Long> legacyGame = new LinkedHashSet<>(legacyQq);
+            for (RuleAlertEvents.Event event : RuleAlertEvents.inWorld(sql, worldId, false)) {
+                if (event.detached) continue;
+                AlertRule rule = byId.get(event.ruleId);
+                boolean applies = CustomAlertEvaluator.appliesTo(rule, live.get(event.machine), event.kind,
+                    event.threshold, event.incident != null) && !rule.oneShot;
+                if (applies && "ALL".equals(rule.recipientScope)) {
+                    if (rule.notifyQq && "INHERIT".equals(rule.qqMode)) legacyQq.remove(event.incident);
+                    if (rule.notifyGame) legacyGame.remove(event.incident);
                 }
-                return null;
-            });
-            return current;
-        });
+                if (event.legacyDelivery()) continue;
+                boolean sameRule = applies && sameRecipient(event, rule);
+                boolean cancelQq = event.qqStarted && (!sameRule || !rule.notifyQq || !event.qqMode.equals(rule.qqMode));
+                boolean cancelGame = event.chatStarted && (!sameRule || !rule.notifyGame);
+                if (cancelQq) qq.removeAlertEvent(sql, event.id);
+                if (cancelGame) {
+                    InGameAlerts.cancelRule(sql, event.id);
+                    InGameAlerts.removeIncident(sql, event.id);
+                    canceledGame.add(event.id);
+                }
+                if (cancelQq || cancelGame) RuleAlertEvents.disableDeliveries(sql, event, cancelQq, cancelGame);
+            }
+            for (long incident : legacyQq) qq.removeAlertEvent(sql, incident);
+            for (long incident : legacyGame) {
+                InGameAlerts.removeIncident(sql, incident);
+                InGameAlerts.cancelRule(sql, incident);
+                canceledGame.add(incident);
+            }
+            return written;
+        }));
+        alertRules = current;
         inGameAlerts.discardPendingRuleAlerts(canceledGame);
         inGameAlerts.discardPendingRuleDeliveries(canceledGameRules);
         nextAlertEvalAt = 0;
+        return result;
     }
 
     private static Map<Long, AlertRule> rulesById(List<AlertRule> rules) {

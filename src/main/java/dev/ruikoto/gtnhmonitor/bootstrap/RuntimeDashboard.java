@@ -860,18 +860,16 @@ final class RuntimeDashboard implements DashboardBackend {
             if (request.path.endsWith("/labels") || request.method.equals("DELETE") && request.path.startsWith("/groups/")) {
                 runtime.refreshLabels();
             }
-            if (request.path.startsWith("/alert-rules")) {
-                runtime.refreshAlertRules();
-            }
             return result;
         }));
     }
 
     private <T> T alertRuleWrite(Request request, MonitorDatabase.SqlQuery<T> job) throws Exception {
-        return sharedWrite(request, sql -> {
+        return MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql -> {
+            requireSession(request);
             requireBoundAccount(sql, request);
             return job.run(sql);
-        });
+        })));
     }
 
     private void requireBoundAccount(java.sql.Connection sql, Request request) throws Exception {

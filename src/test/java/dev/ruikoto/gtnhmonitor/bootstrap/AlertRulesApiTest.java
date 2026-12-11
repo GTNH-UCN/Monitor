@@ -2,13 +2,17 @@ package dev.ruikoto.gtnhmonitor.bootstrap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.Collections;
 import java.util.Map;
 import java.util.UUID;
@@ -21,6 +25,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
 import dev.ruikoto.gtnhmonitor.auth.DashboardAuth;
+import dev.ruikoto.gtnhmonitor.model.FaultObservation.Change;
+import dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.qq.QqConfig;
 import dev.ruikoto.gtnhmonitor.web.DashboardBackend;
@@ -145,6 +151,76 @@ class AlertRulesApiTest {
             assertEquals(rule.get("id"), repeated.body.getAsJsonObject().get("id"));
             assertEquals(1, request(runtime, dashboard, alice, "GET", "", null).body.getAsJsonArray().size());
         }
+    }
+
+    @Test
+    void failedRevocationRollsBackTheRuleEditAndLeavesTheQueueUnchanged() throws Exception {
+        Path server = Files.createDirectory(base.resolve("rule-edit-rollback"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(UUID.randomUUID());
+            MonitorRuntime.await(runtime.reload());
+            setLocalQqApp(runtime);
+            RuntimeDashboard dashboard = new RuntimeDashboard(runtime);
+            String alice = bindMinecraft(runtime.auth(), "Alice");
+            bindQq(runtime, alice);
+            JsonObject draft = new JsonObject();
+            draft.addProperty("name", "公开提醒");
+            draft.addProperty("scope", "MODEL");
+            draft.addProperty("targetKey", "meta:43");
+            draft.addProperty("ruleType", "PROLONGED_IDLE");
+            draft.addProperty("recipientScope", "ALL");
+            draft.addProperty("category", "NOTICE");
+            draft.addProperty("qqMode", "PRIVATE_ONLY");
+            draft.addProperty("notifyGame", true);
+            Reply created = request(runtime, dashboard, alice, "POST", "", draft);
+            assertEquals(201, created.status);
+            long ruleId = created.body.getAsJsonObject().get("id").getAsLong();
+            long now = System.currentTimeMillis();
+            MonitorRuntime.await(runtime.write(sql -> {
+                // 条件已经结束，仅留一条未发的公开通知。
+                assertTrue(InGameAlerts.queueRule(sql, new InGameAlerts.Alert(1, UUID.randomUUID(), "研磨机",
+                    0, 0, 60, 0, Kind.PROLONGED_IDLE, Change.STARTED, "公开提醒", now, null, true, ruleId),
+                    false, Collections.emptySet(), now));
+                try (Statement setup = sql.createStatement()) {
+                    setup.execute("CREATE TRIGGER fail_revocation BEFORE DELETE ON chat_rule_outbox"
+                        + " BEGIN SELECT RAISE(ABORT, 'fixture revocation failure'); END");
+                }
+                return null;
+            }));
+
+            JsonObject edit = new JsonObject();
+            edit.addProperty("recipientScope", "SELF");
+            IOException failed = assertThrows(IOException.class,
+                () -> request(runtime, dashboard, alice, "PATCH", "/" + ruleId, edit));
+            assertTrue(failed.getCause().getMessage().contains("fixture revocation failure"));
+            Reply unchanged = request(runtime, dashboard, alice, "GET", "", null);
+            assertEquals("ALL", unchanged.body.getAsJsonArray().get(0).getAsJsonObject().get("recipientScope").getAsString());
+            assertEquals("ALL", runtime.alertRules().get(0).recipientScope);
+            assertEquals(1, pendingGameDeliveries(runtime));
+
+            MonitorRuntime.await(runtime.write(sql -> {
+                try (Statement setup = sql.createStatement()) {
+                    setup.execute("DROP TRIGGER fail_revocation");
+                }
+                return null;
+            }));
+            Reply patched = request(runtime, dashboard, alice, "PATCH", "/" + ruleId, edit);
+            assertEquals(200, patched.status);
+            assertEquals("SELF", patched.body.getAsJsonObject().get("recipientScope").getAsString());
+            assertEquals(0, pendingGameDeliveries(runtime));
+        }
+    }
+
+    private static int pendingGameDeliveries(MonitorRuntime runtime) throws Exception {
+        return runtime.read(sql -> {
+            try (Statement query = sql.createStatement();
+                ResultSet rows = query.executeQuery("SELECT count(*) FROM chat_rule_outbox")) {
+                assertTrue(rows.next());
+                return rows.getInt(1);
+            }
+        });
     }
 
     private static String bindMinecraft(DashboardAuth auth, String username) throws Exception {

@@ -462,14 +462,13 @@ class MonitorRuntimeTest {
             runtime.publish(mNotify);
             runtime.publish(mSilent);
             runStorageTick(runtime, now);
-            MonitorRuntime.await(runtime.write(sql -> {
+            MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql -> {
                 MonitorHistory.createAlertRule(sql, "停机推送", "MACHINE", mNotify.machineId.toString(), "油泵甲",
                     "STOPPED_RUNNING", 0, null, true, true, UUID.randomUUID(), now);
                 MonitorHistory.createAlertRule(sql, "停机静默", "MACHINE", mSilent.machineId.toString(), "油泵乙",
                     "STOPPED_RUNNING", 0, null, true, false, UUID.randomUUID(), now);
-                runtime.refreshAlertRules();
                 return null;
-            }));
+            })));
 
             runtime.publish(withActivity(mNotify, Activity.IDLE, now + 1000, 2L, 20L));
             runtime.publish(withActivity(mSilent, Activity.IDLE, now + 1000, 2L, 20L));
@@ -537,14 +536,13 @@ class MonitorRuntimeTest {
             runStorageTick(runtime, now);
             runtime.publish(withActivity(machine, Activity.IDLE, now + 1000, 2L, 2L));
             runStorageTick(runtime, now + 1000);
-            long id = MonitorRuntime.await(runtime.write(sql -> {
+            long id = MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql -> {
                 addRuleCreator(sql, creator, player);
                 MonitorHistory.AlertRule rule = MonitorHistory.createQuickAlertRule(sql, "等机器完成",
                     new MonitorHistory.AlertRuleTarget(machine.machineId.toString(), null), "STOPPED_RUNNING",
                     null, false, false, creator, now + 2000);
-                runtime.refreshAlertRules();
                 return rule.id;
-            }));
+            })));
             runtime.setOnline(Collections.singleton(player));
             runStorageTick(runtime, now + 3000);
             runStorageTick(runtime, now + 18000);
@@ -599,7 +597,7 @@ class MonitorRuntimeTest {
             runtime.setOnline(online);
             runtime.publish(machine);
             runStorageTick(runtime, now);
-            MonitorRuntime.await(runtime.write(sql -> {
+            MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql -> {
                 addRuleCreator(sql, firstOwner, firstPlayer);
                 addRuleCreator(sql, secondOwner, secondPlayer);
                 for (UUID owner : new UUID[] { firstOwner, secondOwner }) {
@@ -608,9 +606,8 @@ class MonitorRuntimeTest {
                         0, null, true, new MonitorHistory.AlertDelivery(false, true, "SELF", "PRIVATE_ONLY",
                             "FAULT", owner.equals(firstOwner)), owner, now);
                 }
-                runtime.refreshAlertRules();
                 return null;
-            }));
+            })));
             runtime.publish(withActivity(machine, Activity.IDLE, now + 1000, 2L, 2L));
             runStorageTick(runtime, now + 1000);
             java.util.List<InGameAlerts.Alert> started = runtime.inGameAlerts().drainPending();
@@ -648,12 +645,11 @@ class MonitorRuntimeTest {
             runtime.setWorldId(world);
             MonitorRuntime.await(runtime.reload());
             runStorageTick(runtime, now);
-            MonitorRuntime.await(runtime.write(sql -> {
+            MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql -> {
                 MonitorHistory.createAlertRule(sql, "待机故障", "MODEL", "meta:301", null, "PROLONGED_IDLE",
                     0, null, true, false, UUID.randomUUID(), now);
-                runtime.refreshAlertRules();
                 return null;
-            }));
+            })));
             int machineCount = 513;
             for (int i = 0; i < machineCount; i++) {
                 MachineSnapshot machine = machine(world, i, now + 1000);
@@ -680,15 +676,14 @@ class MonitorRuntimeTest {
             runtime.setOnline(Collections.singleton(UUID.randomUUID()));
             runtime.publish(machine);
             runStorageTick(runtime, now);
-            MonitorRuntime.await(runtime.write(sql -> {
+            MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql -> {
                 addRuleCreator(sql, owner, player);
                 MonitorHistory.createAlertRule(sql, "个人停机故障", "MACHINE", Collections.singletonList(
                     new MonitorHistory.AlertRuleTarget(machine.machineId.toString(), null)), "STOPPED_RUNNING",
                     0, null, true, new MonitorHistory.AlertDelivery(false, true, "SELF", "PRIVATE_ONLY", "FAULT", false),
                     owner, now);
-                runtime.refreshAlertRules();
                 return null;
-            }));
+            })));
             runtime.publish(withActivity(machine, Activity.IDLE, now + 1000, 2L, 2L));
             runStorageTick(runtime, now + 1000);
             assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
@@ -743,19 +738,18 @@ class MonitorRuntimeTest {
             runtime.publish(machine);
             runtime.publish(other);
             runStorageTick(runtime, now);
-            MonitorHistory.AlertRule rule = MonitorRuntime.await(runtime.write(sql -> {
+            MonitorHistory.AlertRule rule = MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql -> {
                 addRuleCreator(sql, owner, player);
                 MonitorHistory.AlertRule created = MonitorHistory.createAlertRule(sql, "停机故障", "MACHINE",
                     Collections.singletonList(new MonitorHistory.AlertRuleTarget(machine.machineId.toString(), null)),
                     "STOPPED_RUNNING", 0, null, true,
                     new MonitorHistory.AlertDelivery(false, true, "ALL", "PRIVATE_ONLY", "FAULT", false), owner, now);
-                runtime.refreshAlertRules();
                 return created;
-            }));
+            })));
             runtime.publish(withActivity(machine, Activity.IDLE, now + 1000, 2L, 2L));
             runStorageTick(runtime, now + 1000);
 
-            MonitorRuntime.await(runtime.write(sql -> {
+            MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql -> {
                 java.util.List<MonitorHistory.AlertRuleTarget> targets = changeTarget
                     ? Collections.singletonList(new MonitorHistory.AlertRuleTarget(other.machineId.toString(), null))
                     : rule.targets;
@@ -763,9 +757,8 @@ class MonitorRuntimeTest {
                     rule.graceSeconds, rule.threshold, true,
                     new MonitorHistory.AlertDelivery(false, true, changeTarget ? "ALL" : "SELF", "PRIVATE_ONLY",
                         "FAULT", false), owner, now + 1100);
-                runtime.refreshAlertRules();
                 return null;
-            }));
+            })));
             assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
             assertTrue(runtime.openKinds(machine.machineId).contains(FaultObservation.Kind.STOPPED_RUNNING));
         }
@@ -786,15 +779,14 @@ class MonitorRuntimeTest {
             MonitorRuntime.await(runtime.reload());
             runtime.publish(machine);
             runStorageTick(runtime, now);
-            MonitorHistory.AlertRule rule = MonitorRuntime.await(runtime.write(sql -> {
+            MonitorHistory.AlertRule rule = MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql -> {
                 addRuleCreator(sql, owner, player);
                 MonitorHistory.AlertRule created = MonitorHistory.createAlertRule(sql, "待机提醒", "MACHINE",
                     Collections.singletonList(new MonitorHistory.AlertRuleTarget(machine.machineId.toString(), null)),
                     "PROLONGED_IDLE", 0, null, true,
                     new MonitorHistory.AlertDelivery(false, true, "ALL", "PRIVATE_ONLY", "NOTICE", false), owner, now);
-                runtime.refreshAlertRules();
                 return created;
-            }));
+            })));
             runtime.publish(withActivity(machine, Activity.IDLE, now + 1000, 2L, 2L));
             runStorageTick(runtime, now + 1000);
             runtime.publish(withActivity(machine, Activity.RUNNING, now + 2000, 3L, 3L));
@@ -809,13 +801,12 @@ class MonitorRuntimeTest {
                 return null;
             });
 
-            MonitorRuntime.await(runtime.write(sql -> {
+            MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql -> {
                 MonitorHistory.updateAlertRule(sql, rule.id, rule.name, rule.scope, rule.targets, rule.ruleType,
                     rule.graceSeconds, rule.threshold, true,
                     new MonitorHistory.AlertDelivery(false, true, "SELF", "PRIVATE_ONLY", "NOTICE", false), owner, now + 2100);
-                runtime.refreshAlertRules();
                 return null;
-            }));
+            })));
             runtime.setOnline(Collections.singleton(UUID.randomUUID()));
             runStorageTick(runtime, now + 3000);
             assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
