@@ -14,6 +14,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -31,6 +33,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
@@ -113,6 +116,39 @@ class MonitorHistoryTest {
             assertEquals(machine.toString(), sending.targets.get(0).targetKey);
             assertFalse(quiet.notifyQq);
             assertFalse(quiet.notifyGame);
+        }
+    }
+
+    @Test
+    void ruleListKeepsPublicScopeAndTargetsFromTheSameVersion() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("rules-snapshot.db"), 0)) {
+            MonitorHistory.AlertRule rule = db.execute(sql -> MonitorHistory.createAlertRule(sql, "全员规则", "MODEL",
+                "meta:43", "研磨机", "STOPPED_RUNNING", 15, null, true, true, player, 100));
+            AtomicInteger statements = new AtomicInteger();
+            MonitorHistory.AlertRule before = db.read(reader -> {
+                Connection interleaved = (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                    new Class<?>[] { Connection.class }, (proxy, method, args) -> {
+                        // 在读取规则头后、读取目标前提交另一连接的正常规则编辑。
+                        if ("createStatement".equals(method.getName()) && statements.incrementAndGet() == 2) {
+                            db.execute(sql -> MonitorHistory.updateAlertRule(sql, rule.id, "个人规则", "MODEL",
+                                Collections.singletonList(new MonitorHistory.AlertRuleTarget("meta:55", "离心机")),
+                                "STOPPED_RUNNING", 15, null, true,
+                                new MonitorHistory.AlertDelivery(false, true, "SELF", "PRIVATE_ONLY", "NOTICE", false),
+                                player, 200));
+                        }
+                        try {
+                            return method.invoke(reader, args);
+                        } catch (InvocationTargetException ex) {
+                            throw ex.getCause();
+                        }
+                    });
+                return MonitorHistory.alertRules(interleaved).get(0);
+            });
+            assertEquals("ALL", before.recipientScope);
+            assertEquals("meta:43", before.targets.get(0).targetKey);
+            MonitorHistory.AlertRule after = db.read(sql -> MonitorHistory.alertRules(sql).get(0));
+            assertEquals("SELF", after.recipientScope);
+            assertEquals("meta:55", after.targets.get(0).targetKey);
         }
     }
 

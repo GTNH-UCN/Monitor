@@ -643,18 +643,20 @@ public final class MonitorHistory {
     private static final String RULE_QUERY = "SELECT r.*,a.username AS creator_name,a.player_id AS creator_player"
         + " FROM alert_rules r LEFT JOIN web_accounts a ON a.id=r.created_by";
 
-    /** 读取评估器使用的规则，包含个人规则和创建者的游戏身份。 */
+    /** 从同一快照读取规则及其目标，包含个人规则和创建者的游戏身份。 */
     public static List<AlertRule> alertRules(Connection connection) throws SQLException {
-        List<AlertRuleRow> rowsList = new ArrayList<>();
-        try (Statement sql = connection.createStatement();
-            ResultSet rows = sql.executeQuery(RULE_QUERY + " ORDER BY r.enabled DESC,r.id DESC LIMIT 500")) {
-            while (rows.next()) rowsList.add(new AlertRuleRow(rows));
-        }
-        if (rowsList.isEmpty()) return Collections.emptyList();
-        Map<Long, List<AlertRuleTarget>> targetMap = loadAlertRuleTargets(connection);
-        List<AlertRule> result = new ArrayList<>(rowsList.size());
-        for (AlertRuleRow row : rowsList) result.add(new AlertRule(row, targetMap.get(row.id)));
-        return result;
+        return MonitorDatabase.transact(connection, () -> {
+            List<AlertRuleRow> rowsList = new ArrayList<>();
+            try (Statement sql = connection.createStatement();
+                ResultSet rows = sql.executeQuery(RULE_QUERY + " ORDER BY r.enabled DESC,r.id DESC LIMIT 500")) {
+                while (rows.next()) rowsList.add(new AlertRuleRow(rows));
+            }
+            if (rowsList.isEmpty()) return Collections.emptyList();
+            Map<Long, List<AlertRuleTarget>> targetMap = loadAlertRuleTargets(connection);
+            List<AlertRule> result = new ArrayList<>(rowsList.size());
+            for (AlertRuleRow row : rowsList) result.add(new AlertRule(row, targetMap.get(row.id)));
+            return result;
+        });
     }
 
     /** 按编号读取规则及创建者，调用者负责检查访问权限。 */

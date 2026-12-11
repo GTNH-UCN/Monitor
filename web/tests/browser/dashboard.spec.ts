@@ -1084,6 +1084,48 @@ test('普通用户可管理自定义通知规则，且从当前和历史故障�
   await expect(page.getByText('大型蒸汽研磨机 停止运行')).toBeHidden()
 })
 
+test('上一条规则的迟到保存结果保留新打开的规则草稿', async ({ page }) => {
+  await mockMonitor(page)
+  const other = { ...machine, machineId: '11743a9a-f7ba-417d-9905-f5140b182f14', name: '二号测试机器' }
+  await page.route(url => url.pathname === '/api/v1/machines', route =>
+    route.fulfill({ json: { items: [machine, other], total: 2 } }))
+  await page.route('**/api/v1/machines/' + other.machineId, route => route.fulfill({ json: other }))
+  await page.route('**/api/v1/machines/' + other.machineId + '/history*', route => route.fulfill({ json: { buckets: [] } }))
+  let completeSave!: () => void
+  const pendingSave = new Promise<void>(resolve => { completeSave = resolve })
+  const rules: Record<string, unknown>[] = []
+  await page.route('**/api/v1/alert-rules', async route => {
+    if (route.request().method() !== 'POST') return route.fulfill({ json: rules })
+    await pendingSave
+    const rule = { id: 1, creatorName: 'Alisa', canMakePersonal: true, ...route.request().postDataJSON() }
+    rules.push(rule)
+    return route.fulfill({ status: 201, json: rule })
+  })
+
+  const name = page.getByLabel(/规则名称/)
+  const submit = page.getByRole('button', { name: '添加通知规则' })
+  async function openDraft(machineId: string) {
+    await page.locator(`[data-machine-id="${machineId}"] .machine-card`).click()
+    await page.getByRole('button', { name: '选择提醒触发条件' }).click()
+    await page.getByRole('group', { name: '触发条件' }).getByRole('button', { name: '自定义', exact: true }).click()
+  }
+
+  await page.goto('/')
+  await openDraft(machine.machineId)
+  await name.fill('第一台的规则')
+  const posted = page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith('/alert-rules'))
+  await submit.click()
+  await posted
+  await page.getByRole('navigation').getByRole('button', { name: '机器', exact: true }).click()
+  await openDraft(other.machineId)
+  await name.fill('第二台的新草稿')
+  completeSave()
+
+  await expect(page.getByText('第一台的规则', { exact: true })).toBeVisible()
+  await expect(submit).toBeEnabled()
+  await expect(name).toHaveValue('第二台的新草稿')
+})
+
 test('通知规则和快捷提醒都要求绑定游戏账号及 QQ', async ({ page }) => {
   const account = await mockMonitor(page, false)
   await page.goto('/')

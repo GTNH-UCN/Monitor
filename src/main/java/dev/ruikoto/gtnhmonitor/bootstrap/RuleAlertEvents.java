@@ -100,12 +100,15 @@ final class RuleAlertEvents {
         }
     }
 
-    /** 标记已从持久队列交给游戏线程的异常。只在这之后生成游戏内恢复通知。 */
-    static void markChatDispatched(Connection connection, long eventId) throws SQLException {
+    /** 标记游戏线程已向玩家发送的异常。只在这之后生成游戏内恢复通知。 */
+    static void markChatDispatched(Connection connection, List<Long> eventIds) throws SQLException {
         try (PreparedStatement sql = connection.prepareStatement("UPDATE active_rule_alerts SET chat_started=2"
             + " WHERE event_id=? AND chat_started=1 AND incident_id IS NOT NULL AND detached=0")) {
-            sql.setLong(1, eventId);
-            sql.executeUpdate();
+            for (long eventId : eventIds) {
+                sql.setLong(1, eventId);
+                sql.addBatch();
+            }
+            sql.executeBatch();
         }
     }
 

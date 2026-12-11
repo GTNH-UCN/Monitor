@@ -131,6 +131,7 @@ const alertRules = ref<AlertRule[]>([])
 const alertRulePending = ref(false)
 const alertDraftSeed = ref<AlertDraftSeed | null>(null)
 const alertResetToken = ref(0)
+let alertFormRevision = 0
 const refreshing = ref(false)
 const mastheadEl = ref<HTMLElement>()
 const audit = ref<InstanceType<typeof AuditPage>>()
@@ -146,6 +147,8 @@ const error = computed(() => pollError.value || actionError.value)
 const detailError = ref('')
 const hint = ref('')
 const tab = ref<Tab>('machines')
+// 离开表单或换会话后，之前的保存结果仍可刷新列表，但不能清空新草稿。
+watch([() => tab.value === 'alerts', () => user.value?.csrfToken], () => { alertFormRevision++ }, { flush: 'sync' })
 const overview = ref<Overview | null>(null)
 const machines = ref<Machine[]>([])
 const groups = ref<Group[]>([])
@@ -1088,10 +1091,11 @@ function createAlertForMachine(machine: Machine) {
 
 async function changeAlertRule(path: string, method: string, data?: unknown, resetOnSuccess = false) {
   if (alertRulePending.value) return
+  const formRevision = alertFormRevision
   alertRulePending.value = true
   try {
     const ok = await mutation(path, method, data)
-    if (ok && resetOnSuccess) alertResetToken.value++
+    if (ok && resetOnSuccess && alertFormRevision === formRevision) alertResetToken.value++
   } finally { alertRulePending.value = false }
 }
 

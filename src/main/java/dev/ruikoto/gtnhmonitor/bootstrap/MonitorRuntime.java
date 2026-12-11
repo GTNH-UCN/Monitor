@@ -769,6 +769,10 @@ final class MonitorRuntime implements AutoCloseable {
             if (current == null) return;
             reconcileQq(config, now);
             flush(current, config, now);
+            current.execute(sql -> {
+                inGameAlerts.persistDeliveredStarts(sql);
+                return null;
+            });
             if (now >= nextAlertEvalAt) {
                 nextAlertEvalAt = now + 1000L;
                 evaluateCustomAlerts(current, now);
@@ -1077,6 +1081,10 @@ final class MonitorRuntime implements AutoCloseable {
                     } while ((!dirty.isEmpty() || !faults.isEmpty() || retryFault != null)
                         && System.nanoTime() < deadline);
                 }
+                closing.execute(sql -> {
+                    inGameAlerts.persistDeliveredStarts(sql);
+                    return null;
+                });
                 if (!dirty.isEmpty() || !faults.isEmpty() || retryFault != null) {
                     long now = System.currentTimeMillis();
                     long from = now;

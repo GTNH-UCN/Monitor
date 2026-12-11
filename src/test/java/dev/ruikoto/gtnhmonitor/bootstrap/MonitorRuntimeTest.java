@@ -663,7 +663,7 @@ class MonitorRuntimeTest {
     }
 
     @Test
-    void privateGameRecoveryRequiresTheStartToHaveReachedTheGameQueue() throws Exception {
+    void privateGameRecoveryRequiresTheStartToHaveBeenSentToThePlayer() throws Exception {
         Path server = Files.createDirectory(base.resolve("rule-game-recovery"));
         Path config = server.resolve("gtnhmonitor.json");
         Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
@@ -698,11 +698,24 @@ class MonitorRuntimeTest {
 
             runtime.publish(withActivity(machine, Activity.IDLE, now + 3000, 4L, 4L));
             runStorageTick(runtime, now + 3000);
+            java.util.List<InGameAlerts.Alert> attempts = new java.util.ArrayList<>();
+            runtime.inGameAlerts().deliverPending(alert -> {
+                attempts.add(alert);
+                return false;
+            });
+            assertEquals(1, attempts.size());
+            assertEquals(player, attempts.get(0).recipient);
+            runtime.publish(withActivity(machine, Activity.RUNNING, now + 4000, 5L, 5L));
+            runStorageTick(runtime, now + 4000);
+            assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
+
+            runtime.publish(withActivity(machine, Activity.IDLE, now + 5000, 6L, 6L));
+            runStorageTick(runtime, now + 5000);
             java.util.List<InGameAlerts.Alert> started = runtime.inGameAlerts().drainPending();
             assertEquals(1, started.size());
             assertEquals(FaultObservation.Change.STARTED, started.get(0).change);
-            runtime.publish(withActivity(machine, Activity.RUNNING, now + 4000, 5L, 5L));
-            runStorageTick(runtime, now + 4000);
+            runtime.publish(withActivity(machine, Activity.RUNNING, now + 6000, 7L, 7L));
+            runStorageTick(runtime, now + 6000);
             java.util.List<InGameAlerts.Alert> recovered = runtime.inGameAlerts().drainPending();
             assertEquals(1, recovered.size());
             assertEquals(FaultObservation.Change.RECOVERED, recovered.get(0).change);

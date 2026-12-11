@@ -11,6 +11,8 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.Predicate;
 
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.event.ClickEvent;
@@ -38,6 +40,7 @@ final class InGameAlerts {
     private static final long OUTBOX_TTL_MS = 60_000;
 
     private final ArrayBlockingQueue<Alert> pending = new ArrayBlockingQueue<>(MAX_PENDING);
+    private final ConcurrentLinkedQueue<Long> deliveredRuleStarts = new ConcurrentLinkedQueue<>();
     private volatile boolean closed;
 
     /** 初始化游戏内报警活跃记录表。 */
@@ -169,14 +172,10 @@ final class InGameAlerts {
                         remove.setLong(1, rows.getLong("rowid"));
                         remove.addBatch();
                         if (MonitorHistory.isSilenced(connection, machine, kind, now)) continue;
-                        Alert alert = new Alert(rows.getLong("event_id"), machine, rows.getString("name"),
+                        alerts.add(new Alert(rows.getLong("event_id"), machine, rows.getString("name"),
                             rows.getInt("dimension"), rows.getInt("x"), rows.getInt("y"), rows.getInt("z"), kind,
                             Change.valueOf(rows.getString("change")), rows.getString("detail"),
-                            rows.getLong("observed_at"), recipient, rows.getBoolean("notice"));
-                        if (!alert.notice && alert.change == Change.STARTED) {
-                            RuleAlertEvents.markChatDispatched(connection, alert.incidentId);
-                        }
-                        alerts.add(alert);
+                            rows.getLong("observed_at"), recipient, rows.getBoolean("notice")));
                     }
                 }
                 remove.executeBatch();
@@ -184,6 +183,17 @@ final class InGameAlerts {
             return alerts;
         });
         enqueueAll(claimed);
+    }
+
+    /** 将游戏线程已发出的规则异常写回存储，供本轮恢复判定使用。提交失败时保留回执重试。 */
+    void persistDeliveredStarts(Connection connection) throws SQLException {
+        List<Long> delivered = new ArrayList<>(deliveredRuleStarts);
+        if (delivered.isEmpty()) return;
+        MonitorDatabase.transact(connection, () -> {
+            RuleAlertEvents.markChatDispatched(connection, delivered);
+            return null;
+        });
+        for (int i = 0; i < delivered.size(); i++) deliveredRuleStarts.remove();
     }
 
     /** 事务提交后将本轮确认的通知放入广播队列。队列满时非阻塞丢弃，避免卡住存储线程。 */
@@ -200,10 +210,11 @@ final class InGameAlerts {
         pending.clear();
     }
 
-    /** 取出当前所有待广播通知（供测试验证，不做批量合并）。 */
+    /** 模拟当前所有待发通知均已经发给收件人，供测试验证消息。 */
     List<Alert> drainPending() {
         List<Alert> drained = new ArrayList<>();
         pending.drainTo(drained);
+        drained.forEach(this::confirmDelivery);
         return drained;
     }
 
@@ -216,16 +227,32 @@ final class InGameAlerts {
             pending.clear();
             return;
         }
-        for (int count = 0; count < MAX_BROADCAST_PER_TICK; count++) {
-            Alert alert = pending.poll();
-            if (alert == null) break;
+        deliverPending(alert -> {
+            boolean sent = false;
             for (EntityPlayerMP player : players) {
                 if (player != null && player.playerNetServerHandler != null
                     && (alert.recipient == null || alert.recipient.equals(player.getUniqueID()))) {
                     // 按玩家分别构造独立组件，避免多条 Netty IO 线程并发序列化时写懒初始化样式字段。
                     player.addChatMessage(format(alert));
+                    sent = true;
                 }
             }
+            return sent;
+        });
+    }
+
+    /** 逐条调用游戏线程的发送动作，只有至少一名收件人实际被发送才登记确认。 */
+    void deliverPending(Predicate<Alert> send) {
+        for (int count = 0; count < MAX_BROADCAST_PER_TICK; count++) {
+            Alert alert = pending.poll();
+            if (alert == null) break;
+            if (send.test(alert)) confirmDelivery(alert);
+        }
+    }
+
+    private void confirmDelivery(Alert alert) {
+        if (!alert.notice && alert.kind.isCustomAlert() && alert.change == Change.STARTED) {
+            deliveredRuleStarts.add(alert.incidentId);
         }
     }
 
