@@ -84,6 +84,7 @@ final class RuntimeDashboard implements DashboardBackend {
         json.addProperty("enabled", machine.enabled);
         json.addProperty("formed", machine.formed);
         json.addProperty("energyKind", machine.energyKind.name());
+        if (machine.voltageTier != null) json.addProperty("voltageTier", machine.voltageTier);
         json.addProperty("progress", machine.progress);
         json.addProperty("maxProgress", machine.maxProgress);
         json.addProperty("observedAt", machine.observedAt);

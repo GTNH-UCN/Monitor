@@ -1015,7 +1015,7 @@ test('大尺寸机器图标自动裁去透明边距，并支持按型号聚合�
   }))
 
   await page.goto('/')
-  const grouping = page.getByRole('button', { name: '按型号聚合' })
+  const grouping = page.getByRole('button', { name: '按电压和型号分组' })
   await expect(grouping).toHaveAttribute('aria-pressed', 'true')
   const groupHeader = page.getByRole('button', { name: /基础半流质发电机.*4 台/ })
   await expect(groupHeader).toBeVisible()
@@ -1033,6 +1033,61 @@ test('大尺寸机器图标自动裁去透明边距，并支持按型号聚合�
   await page.reload()
   await expect(grouping).toHaveAttribute('aria-pressed', 'false')
   await expect(firstCard).toBeVisible()
+})
+
+test('同电压再按型号分组，搜索、排行跳转和重新采样准确定位到对应机台', async ({ page }) => {
+  await mockMonitor(page)
+  const hv = { ...machine, name: '离心机', alias: '高压一号', energyKind: 'EU', metaId: 421, voltageTier: 3 }
+  const hv2 = { ...hv, machineId: 'a0000000-0000-4000-8000-000000000002', alias: '高压二号' }
+  const mv = { ...hv, machineId: 'a0000000-0000-4000-8000-000000000003', alias: '中压一号', voltageTier: 2 }
+  const mv2 = { ...mv, machineId: 'a0000000-0000-4000-8000-000000000004', alias: '中压二号' }
+  const lathe = { ...machine, machineId: 'a0000000-0000-4000-8000-000000000005', name: '车床', energyKind: 'EU', metaId: 422, voltageTier: 3 }
+  const steam = { ...machine, machineId: 'a0000000-0000-4000-8000-000000000006' }
+  const legacy = { ...machine, machineId: 'a0000000-0000-4000-8000-000000000007', name: '旧设备', energyKind: 'EU' }
+  const fleet = [legacy, hv, steam, lathe, mv, hv2, mv2]
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({ json: { items: fleet } }))
+  await page.route('**/api/v1/machines/' + hv.machineId, route => route.fulfill({ json: hv }))
+
+  await page.goto('/')
+  const groupHeaders = page.locator('.voltage-group-header')
+  await expect(groupHeaders).toHaveText([/MV.*2 台/, /HV.*3 台/, /蒸汽.*1 台/, /未知电压.*1 台/])
+  const voltageGroup = (tier: string) => page.locator('.voltage-group').filter({
+    has: page.locator('.voltage-group-header', { hasText: tier }),
+  })
+  const hvGroup = voltageGroup('HV')
+  const mvGroup = voltageGroup('MV')
+  const hvModel = hvGroup.getByRole('button', { name: /离心机.*2 台/ })
+  const mvModel = mvGroup.getByRole('button', { name: /离心机.*2 台/ })
+  const hvHeader = hvGroup.locator('.voltage-group-header')
+  await expect(hvGroup.locator('.card-name')).toHaveText(['车床'])
+  await expect(voltageGroup('蒸汽').locator('.card-name')).toHaveText([steam.name])
+  await expect(voltageGroup('未知电压').locator('.card-name')).toHaveText([legacy.name])
+  await mvModel.click()
+  await expect(mvGroup.locator('.machine-card')).toHaveCount(2)
+  await expect(hvModel).toHaveAttribute('aria-expanded', 'false')
+
+  await hvHeader.click()
+  await expect(hvHeader).toHaveAttribute('aria-expanded', 'false')
+  const search = page.getByRole('searchbox', { name: '搜索机器' })
+  await search.fill('离心机')
+  await expect(groupHeaders).toHaveText([/MV.*2 台/, /HV.*2 台/])
+  await expect(hvModel).toHaveAttribute('aria-expanded', 'true')
+  await expect(hvGroup.locator('.machine-card')).toHaveCount(2)
+  await search.fill('')
+  await expect(hvHeader).toHaveAttribute('aria-expanded', 'false')
+
+  await page.getByRole('navigation').getByRole('button', { name: '历史与统计' }).click()
+  await page.locator('.rank-list').getByRole('button', { name: /高压一号/ }).click()
+  await expect(hvHeader).toHaveAttribute('aria-expanded', 'true')
+  await expect(hvModel).toHaveAttribute('aria-expanded', 'true')
+  await expect(hvGroup.getByRole('button', { name: /高压一号.*运行中/ })).toHaveAttribute('aria-pressed', 'true')
+
+  // 同一台机器换用 IV 能源仓后，刷新应移走原卡片并重算两个电压组。
+  hv.voltageTier = 5
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(groupHeaders).toHaveText([/MV.*2 台/, /HV.*2 台/, /IV.*1 台/, /蒸汽.*1 台/, /未知电压.*1 台/])
+  await expect(hvGroup.locator('.machine-card')).toHaveCount(2)
+  await expect(voltageGroup('IV').locator('.card-name')).toHaveText(['高压一号 (离心机)'])
 })
 
 test('列表仅显示维度不显示坐标，隐藏与已移除机器默认隐藏，点击显示所有可查看', async ({ page }) => {
@@ -1422,7 +1477,7 @@ test('普通和分组机器网格在桌面同排展示三台并保留 56 像素�
     return { top: cardRect.top, left: icon.left - cardRect.left, iconWidth: icon.width }
   }))
   await page.goto('/')
-  await page.getByRole('button', { name: '按型号聚合' }).click()
+  await page.getByRole('button', { name: '按电压和型号分组' }).click()
   await expect(cards).toHaveCount(3)
   expect(new Set((await coords()).map(card => card.top)).size).toBe(1)
   for (const card of await coords()) {
@@ -1430,7 +1485,7 @@ test('普通和分组机器网格在桌面同排展示三台并保留 56 像素�
     expect(card.left).toBeLessThan(14)
   }
 
-  await page.getByRole('button', { name: '按型号聚合' }).click()
+  await page.getByRole('button', { name: '按电压和型号分组' }).click()
   await page.locator('.model-group-header').click()
   await expect(cards).toHaveCount(3)
   expect(new Set((await coords()).map(card => card.top)).size).toBe(1)
@@ -1827,7 +1882,7 @@ test('一键定位附近机器支持 4/8/16/32 格筛选、距离排序、离线
   })
 
   await page.goto('/')
-  await page.getByRole('button', { name: '按型号聚合' }).click()
+  await page.getByRole('button', { name: '按电压和型号分组' }).click()
   const card = (name: string) => page.locator('.machine-card', { hasText: name })
   await expect(card('下界抽油机')).toBeVisible()
 
@@ -1877,7 +1932,7 @@ test('一键定位附近机器支持 4/8/16/32 格筛选、距离排序、离线
   await expect(card('近处蒸馏塔')).toBeHidden()
 
   playerX = 100
-  await page.getByRole('button', { name: '按型号聚合' }).click()
+  await page.getByRole('button', { name: '按电压和型号分组' }).click()
   await page.getByRole('button', { name: '附近机器' }).click()
   await expect(bar).toContainText('主世界')
   await bar.getByRole('button', { name: '32 格', exact: true }).click()
@@ -2046,11 +2101,11 @@ test('收藏机器在常规、按型号聚合模式下靠前排列，附近模�
 
   await page.goto('/')
   // 常规视图：已收藏的 Z 石油蒸馏排在最前面
-  await page.getByRole('button', { name: '按型号聚合' }).click()
+  await page.getByRole('button', { name: '按电压和型号分组' }).click()
   await expect(page.locator('.machine-card .card-name').first()).toHaveText('Z 石油蒸馏 (进阶蒸馏室)')
 
   // 按型号聚合模式：含收藏的「进阶蒸馏室」组靠前排，且组内收藏的 Z 石油蒸馏排在 A 蒸馏前面
-  await page.getByRole('button', { name: '按型号聚合' }).click()
+  await page.getByRole('button', { name: '按电压和型号分组' }).click()
   const headers = page.locator('.model-group-header')
   await expect(headers).toHaveCount(2)
   await expect(headers.nth(0)).toContainText('进阶蒸馏室')
@@ -2069,7 +2124,7 @@ test('收藏机器在常规、按型号聚合模式下靠前排列，附近模�
   await expect(children.first()).toContainText('大型青铜锅炉')
 
   // 切回普通视图并开启「附近机器」：即使大型青铜锅炉与远处设备收藏，仍保持严格物理距离排序
-  await page.getByRole('button', { name: '按型号聚合' }).click()
+  await page.getByRole('button', { name: '按电压和型号分组' }).click()
   await expect(page.getByRole('button', { name: '取消收藏 大型青铜锅炉', exact: true })).toBeVisible()
   // 同时收藏最远的 Z 石油蒸馏 (x=120)
   await page.getByRole('button', { name: '收藏 Z 石油蒸馏 (进阶蒸馏室)', exact: true }).click()

@@ -76,6 +76,7 @@ const themeStyle = computed(() => theme.value === 'custom' ? {
 
 const density = ref<'grid' | 'list'>(saved('layout') === 'list' ? 'list' : 'grid')
 const groupByModel = ref(saved('groupByModel') !== '0')
+const collapsedVoltages = ref(new Set<string>())
 const expandedModels = ref(new Set<string>())
 const iconPack = ref<IconPack>(saved('iconPack') === 'modernity' ? 'modernity' : 'vanilla')
 const split = ref(Math.max(40, Math.min(70, Number(saved('split') ?? 58) || 58)))
@@ -494,11 +495,37 @@ function modelBucketKey(machine: Machine) {
 
 const isDistanceOrder = computed(() => order.value === 'distance' && Boolean(nearbyAnchor.value))
 
-const groupedMachines = computed<ModelBucket[]>(() => {
-  const map = new Map<string, ModelBucket>()
+// 等级顺序与 GregTech 的 GTValues.VN 一致。
+const voltageTiers = ['ULV', 'LV', 'MV', 'HV', 'EV', 'IV', 'LuV', 'ZPM', 'UV', 'UHV', 'UEV', 'UIV', 'UMV', 'UXV', 'MAX', 'MAX+']
+const voltageGroupOrder = [...voltageTiers, '蒸汽', '未知电压']
+
+function voltageGroupName(machine: Machine) {
+  if (lower(machine.energyKind) === 'steam') return '蒸汽'
+  const tier = machine.voltageTier
+  return typeof tier === 'number' && Number.isInteger(tier) ? voltageTiers[tier] ?? '未知电压' : '未知电压'
+}
+
+const visibleModelCount = computed(() => new Set(visibleMachines.value.map(modelBucketKey)).size)
+
+const voltageGroups = computed(() => {
+  const byVoltage = new Map<string, Machine[]>()
   for (const machine of visibleMachines.value) {
+    const voltage = voltageGroupName(machine)
+    const rows = byVoltage.get(voltage)
+    if (rows) rows.push(machine)
+    else byVoltage.set(voltage, [machine])
+  }
+  return voltageGroupOrder.flatMap(voltage => {
+    const rows = byVoltage.get(voltage)
+    return rows ? [{ voltage, count: rows.length, sections: modelSections(modelBuckets(rows, voltage)) }] : []
+  })
+})
+
+function modelBuckets(machines: Machine[], voltage: string): ModelBucket[] {
+  const map = new Map<string, ModelBucket>()
+  for (const machine of machines) {
     const label = machine.display?.name || machine.name || '未知机器'
-    const key = modelBucketKey(machine)
+    const key = `${voltage}:${modelBucketKey(machine)}`
     let bucket = map.get(key)
     if (!bucket) {
       bucket = { key, label, icon: resourceIcon(machine, iconPack.value), items: [], favorites: 0, running: 0, faulted: 0, blocked: 0, idle: 0, unloaded: 0, hidden: 0 }
@@ -527,10 +554,9 @@ const groupedMachines = computed<ModelBucket[]>(() => {
     || (b.items.length - a.items.length)
     || a.label.localeCompare(b.label, 'zh-CN'),
   )
-})
+}
 
-const groupedRenderSections = computed(() => {
-  const all = groupedMachines.value
+function modelSections(all: ModelBucket[]) {
   if (isDistanceOrder.value) {
     const sections: { key: string; groups: ModelBucket[]; singles: ModelBucket[] }[] = []
     for (const bucket of all) {
@@ -556,7 +582,16 @@ const groupedRenderSections = computed(() => {
       singles: all.filter(b => b.items.length === 1 && b.favorites === 0),
     },
   ].filter(sec => sec.groups.length || sec.singles.length)
-})
+}
+
+function isVoltageGroupExpanded(voltage: string) {
+  return Boolean(search.value.trim()) || !collapsedVoltages.value.has(voltage)
+}
+
+function toggleVoltageGroup(voltage: string) {
+  if (collapsedVoltages.value.has(voltage)) collapsedVoltages.value.delete(voltage)
+  else collapsedVoltages.value.add(voltage)
+}
 
 function isModelGroupExpanded(key: string) {
   return Boolean(search.value.trim()) || expandedModels.value.has(key)
@@ -1020,9 +1055,9 @@ function revealMachine(target: Machine) {
     if (dist === null || dist > nearbyRadius.value) clearNearby()
   }
   if (groupByModel.value) {
-    const nextExpanded = new Set(expandedModels.value)
-    nextExpanded.add(modelBucketKey(target))
-    expandedModels.value = nextExpanded
+    const voltage = voltageGroupName(target)
+    collapsedVoltages.value.delete(voltage)
+    expandedModels.value.add(`${voltage}:${modelBucketKey(target)}`)
   }
 }
 
@@ -1480,11 +1515,11 @@ onBeforeUnmount(() => {
                 type="button"
                 class="small"
                 :aria-pressed="groupByModel"
-                title="将同型号机器聚合折叠，避免同类发电机等刷屏"
+                title="先按电压归类，再将同型号机器聚合折叠"
                 @click="groupByModel = !groupByModel"
               >
                 <UiIcon name="layers" :size="13" />
-                按型号聚合
+                按电压和型号分组
               </button>
 
               <div class="segmented" aria-label="列表布局">
@@ -1592,8 +1627,8 @@ onBeforeUnmount(() => {
                 <h1>机器</h1>
                 <span class="count-chip">{{ visibleMachines.length }} 台</span>
               </div>
-              <span v-if="groupByModel && groupedMachines.length" class="subtle" style="font-size: 12px">
-                {{ groupedMachines.length }} 种型号
+              <span v-if="groupByModel && visibleModelCount" class="subtle" style="font-size: 12px">
+                {{ visibleModelCount }} 种型号
               </span>
             </div>
 
@@ -1608,81 +1643,94 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <!-- 按型号聚合模式：多台同类折叠成型号组卡，单台直接展示避免双重嵌套 -->
-            <div v-else-if="groupByModel" class="model-groups">
-              <template v-for="section in groupedRenderSections" :key="section.key">
-                <section v-for="bucket in section.groups" :key="bucket.key" class="model-group-card">
-                  <button
-                    type="button"
-                    class="model-group-header"
-                    :aria-expanded="isModelGroupExpanded(bucket.key)"
-                    @click="toggleModelGroup(bucket.key)"
-                  >
-                    <span class="model-group-left">
-                      <AssetIcon :src="bucket.icon" size="md" fallback="machine" />
-                      <span class="model-group-title">
-                        <strong>{{ bucket.label }}</strong>
-                        <span class="model-group-stats">
-                          <span class="count-chip">{{ bucket.items.length }} 台</span>
-                          <span v-if="bucket.favorites" class="tag-chip accent">
-                            <UiIcon name="star-fill" :size="11" />
-                            {{ bucket.favorites }} 收藏
+            <div v-else-if="groupByModel" class="voltage-groups">
+              <section v-for="tier in voltageGroups" :key="tier.voltage" class="voltage-group">
+                <button
+                  type="button"
+                  class="voltage-group-header"
+                  :aria-expanded="isVoltageGroupExpanded(tier.voltage)"
+                  @click="toggleVoltageGroup(tier.voltage)"
+                >
+                  <strong>{{ tier.voltage }}</strong>
+                  <span class="count-chip">{{ tier.count }} 台</span>
+                  <UiIcon :name="isVoltageGroupExpanded(tier.voltage) ? 'chevron-down' : 'chevron-right'" :size="16" />
+                </button>
+                <div v-if="isVoltageGroupExpanded(tier.voltage)" class="model-groups">
+                  <template v-for="section in tier.sections" :key="section.key">
+                    <section v-for="bucket in section.groups" :key="bucket.key" class="model-group-card">
+                      <button
+                        type="button"
+                        class="model-group-header"
+                        :aria-expanded="isModelGroupExpanded(bucket.key)"
+                        @click="toggleModelGroup(bucket.key)"
+                      >
+                        <span class="model-group-left">
+                          <AssetIcon :src="bucket.icon" size="md" fallback="machine" />
+                          <span class="model-group-title">
+                            <strong>{{ bucket.label }}</strong>
+                            <span class="model-group-stats">
+                              <span class="count-chip">{{ bucket.items.length }} 台</span>
+                              <span v-if="bucket.favorites" class="tag-chip accent">
+                                <UiIcon name="star-fill" :size="11" />
+                                {{ bucket.favorites }} 收藏
+                              </span>
+                              <span v-if="bucket.running" class="tag-chip good">{{ bucket.running }} 运行</span>
+                              <span v-if="bucket.faulted" class="tag-chip fault">{{ bucket.faulted }} 故障</span>
+                              <span v-if="bucket.blocked" class="tag-chip accent">{{ bucket.blocked }} 阻塞</span>
+                              <span v-if="bucket.idle" class="tag-chip">{{ bucket.idle }} 待机</span>
+                              <span v-if="bucket.unloaded" class="tag-chip">{{ bucket.unloaded }} 未加载</span>
+                              <span v-if="bucket.hidden" class="tag-chip accent">{{ bucket.hidden }} 隐藏</span>
+                            </span>
                           </span>
-                          <span v-if="bucket.running" class="tag-chip good">{{ bucket.running }} 运行</span>
-                          <span v-if="bucket.faulted" class="tag-chip fault">{{ bucket.faulted }} 故障</span>
-                          <span v-if="bucket.blocked" class="tag-chip accent">{{ bucket.blocked }} 阻塞</span>
-                          <span v-if="bucket.idle" class="tag-chip">{{ bucket.idle }} 待机</span>
-                          <span v-if="bucket.unloaded" class="tag-chip">{{ bucket.unloaded }} 未加载</span>
-                          <span v-if="bucket.hidden" class="tag-chip accent">{{ bucket.hidden }} 隐藏</span>
                         </span>
-                      </span>
-                    </span>
-                    <UiIcon
-                      :name="isModelGroupExpanded(bucket.key) ? 'chevron-down' : 'chevron-right'"
-                      :size="16"
-                    />
-                  </button>
-                  <div v-if="isModelGroupExpanded(bucket.key)" class="model-group-body">
-                    <div class="machine-collection" :data-layout="density">
+                        <UiIcon
+                          :name="isModelGroupExpanded(bucket.key) ? 'chevron-down' : 'chevron-right'"
+                          :size="16"
+                        />
+                      </button>
+                      <div v-if="isModelGroupExpanded(bucket.key)" class="model-group-body">
+                        <div class="machine-collection" :data-layout="density">
+                          <MachineCard
+                            v-for="machine in bucket.items"
+                            :key="machine.machineId"
+                            :machine="machine"
+                            :selected="selectedId === machine.machineId"
+                            :favorite="favorites.has(machine.machineId)"
+                            :layout="density"
+                            :icon-pack="iconPack"
+                            :group-name="machine.groupId ? groupMap.get(String(machine.groupId)) : undefined"
+                            :hidden-reason="hiddenReason(machine)"
+                            :distance="nearbyAnchor ? machineDistance(machine) : null"
+                            @select="choose"
+                            @toggle-favorite="favorite"
+                          />
+                        </div>
+                      </div>
+                    </section>
+                    <div
+                      v-if="section.singles.length"
+                      class="machine-collection"
+                      style="padding: 0"
+                      :data-layout="density"
+                    >
                       <MachineCard
-                        v-for="machine in bucket.items"
-                        :key="machine.machineId"
-                        :machine="machine"
-                        :selected="selectedId === machine.machineId"
-                        :favorite="favorites.has(machine.machineId)"
+                        v-for="bucket in section.singles"
+                        :key="bucket.items[0].machineId"
+                        :machine="bucket.items[0]"
+                        :selected="selectedId === bucket.items[0].machineId"
+                        :favorite="favorites.has(bucket.items[0].machineId)"
                         :layout="density"
                         :icon-pack="iconPack"
-                        :group-name="machine.groupId ? groupMap.get(String(machine.groupId)) : undefined"
-                        :hidden-reason="hiddenReason(machine)"
-                        :distance="nearbyAnchor ? machineDistance(machine) : null"
+                        :group-name="bucket.items[0].groupId ? groupMap.get(String(bucket.items[0].groupId)) : undefined"
+                        :hidden-reason="hiddenReason(bucket.items[0])"
+                        :distance="nearbyAnchor ? machineDistance(bucket.items[0]) : null"
                         @select="choose"
                         @toggle-favorite="favorite"
                       />
                     </div>
-                  </div>
-                </section>
-                <div
-                  v-if="section.singles.length"
-                  class="machine-collection"
-                  style="padding: 0"
-                  :data-layout="density"
-                >
-                  <MachineCard
-                    v-for="bucket in section.singles"
-                    :key="bucket.items[0].machineId"
-                    :machine="bucket.items[0]"
-                    :selected="selectedId === bucket.items[0].machineId"
-                    :favorite="favorites.has(bucket.items[0].machineId)"
-                    :layout="density"
-                    :icon-pack="iconPack"
-                    :group-name="bucket.items[0].groupId ? groupMap.get(String(bucket.items[0].groupId)) : undefined"
-                    :hidden-reason="hiddenReason(bucket.items[0])"
-                    :distance="nearbyAnchor ? machineDistance(bucket.items[0]) : null"
-                    @select="choose"
-                    @toggle-favorite="favorite"
-                  />
+                  </template>
                 </div>
-              </template>
+              </section>
             </div>
 
             <!-- 常规网格 / 列表模式 -->

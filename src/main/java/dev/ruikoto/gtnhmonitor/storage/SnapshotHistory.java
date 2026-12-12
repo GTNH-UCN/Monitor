@@ -190,8 +190,8 @@ final class SnapshotHistory {
         // 快照只有运行信息。配方独立保存，避免每次采样重复写入大量物品数据。
         Long removedAt = s.availability == Availability.REMOVED ? (s.removedAt != null ? s.removedAt : at) : null;
         MachineSnapshot state = new MachineSnapshot(s.machineId, s.worldId, s.dimension, s.x, s.y, s.z, s.metaId,
-            s.name, s.machineClass, s.availability, s.activity, s.enabled, s.formed, s.energyKind, at, s.sequence,
-            s.gameTick, s.progress, s.maxProgress, s.energyPerTick, s.parallel, s.runSequence, null,
+            s.name, s.machineClass, s.availability, s.activity, s.enabled, s.formed, s.energyKind, s.voltageTier,
+            at, s.sequence, s.gameTick, s.progress, s.maxProgress, s.energyPerTick, s.parallel, s.runSequence, null,
             java.util.Collections.emptyList(), removedAt);
         save.setString(22, GSON.toJson(state));
         setLong(save, 23, groupId);

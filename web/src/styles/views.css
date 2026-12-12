@@ -766,11 +766,37 @@
   border-color: transparent;
 }
 
-/* 按型号聚合模式 */
+/* 电压组内的单台机器和型号组共用列表布局。 */
+.voltage-groups,
 .model-groups {
   display: grid;
   gap: 10px;
+}
+
+.voltage-groups {
   padding: 12px;
+}
+
+.voltage-group {
+  min-width: 0;
+}
+
+.model-groups {
+  padding-top: 8px;
+}
+
+.voltage-group-header {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 0;
+  background: var(--surface-2);
+}
+
+.voltage-group-header > :last-child {
+  margin-left: auto;
 }
 
 .model-group-card {

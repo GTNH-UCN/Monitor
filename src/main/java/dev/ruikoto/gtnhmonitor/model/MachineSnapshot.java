@@ -28,6 +28,8 @@ public final class MachineSnapshot {
     public final Boolean enabled;
     public final Boolean formed;
     public final EnergyKind energyKind;
+    /** GregTech 电压等级序号，蒸汽和无法确定电压的机器为 null。 */
+    public final Integer voltageTier;
     public final long observedAt;
     public final long sequence;
     public final long gameTick;
@@ -72,6 +74,16 @@ public final class MachineSnapshot {
         EnergyKind energyKind, long observedAt, long sequence, long gameTick, int progress, int maxProgress,
         Long energyPerTick, int parallel, long runSequence, RecipeSnapshot recipe,
         List<RecipeSnapshot.Resource> pendingOutputs, Long removedAt) {
+        this(machineId, worldId, dimension, x, y, z, metaId, name, machineClass, availability, activity, enabled, formed,
+            energyKind, null, observedAt, sequence, gameTick, progress, maxProgress, energyPerTick, parallel, runSequence,
+            recipe, pendingOutputs, removedAt);
+    }
+
+    public MachineSnapshot(UUID machineId, UUID worldId, int dimension, int x, int y, int z, int metaId, String name,
+        String machineClass, Availability availability, Activity activity, Boolean enabled, Boolean formed,
+        EnergyKind energyKind, Integer voltageTier, long observedAt, long sequence, long gameTick, int progress,
+        int maxProgress, Long energyPerTick, int parallel, long runSequence, RecipeSnapshot recipe,
+        List<RecipeSnapshot.Resource> pendingOutputs, Long removedAt) {
         // 拆除即结束加工。区块卸载仍保留上次观测；拆除前的配方由历史记录保存。
         boolean removed = availability == Availability.REMOVED;
         this.machineId = machineId;
@@ -88,6 +100,7 @@ public final class MachineSnapshot {
         this.enabled = enabled;
         this.formed = formed;
         this.energyKind = energyKind;
+        this.voltageTier = voltageTier;
         this.observedAt = observedAt;
         this.sequence = sequence;
         this.gameTick = gameTick;
@@ -105,13 +118,13 @@ public final class MachineSnapshot {
     public MachineSnapshot withAvailability(Availability next, long time, long nextSequence, long tick) {
         Long nextRemovedAt = next == Availability.REMOVED ? (removedAt != null ? removedAt : time) : null;
         return new MachineSnapshot(machineId, worldId, dimension, x, y, z, metaId, name, machineClass, next, activity,
-            enabled, formed, energyKind, time, nextSequence, tick, progress, maxProgress, energyPerTick, parallel,
+            enabled, formed, energyKind, voltageTier, time, nextSequence, tick, progress, maxProgress, energyPerTick, parallel,
             runSequence, recipe, pendingOutputs, nextRemovedAt);
     }
 
     public MachineSnapshot withRemovedAt(Long time) {
         return new MachineSnapshot(machineId, worldId, dimension, x, y, z, metaId, name, machineClass, availability,
-            activity, enabled, formed, energyKind, observedAt, sequence, gameTick, progress, maxProgress, energyPerTick,
-            parallel, runSequence, recipe, pendingOutputs, time);
+            activity, enabled, formed, energyKind, voltageTier, observedAt, sequence, gameTick, progress, maxProgress,
+            energyPerTick, parallel, runSequence, recipe, pendingOutputs, time);
     }
 }

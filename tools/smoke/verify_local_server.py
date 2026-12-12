@@ -527,6 +527,8 @@ def verify_multiblock(server: LocalServer, database: Path, web_port: int) -> str
     check(snapshot["formed"] and snapshot["parallel"] == 2 and snapshot["runSequence"] > 0
           and 0 < snapshot["progress"] < snapshot["maxProgress"] and snapshot["energyPerTick"] < 0,
           f"SQLite 中的多方块结构、并行、推进或耗能不正确：{snapshot}")
+    check(snapshot.get("voltageTier") == detail.get("voltageTier") == 2,
+          "安装 MV 能源仓的工业研磨机在运行时应归入 MV")
     check(detail["parallel"] == detail["recipe"]["parallel"] == 2 and detail["runSequence"] == snapshot["runSequence"],
           "网页与 SQLite 的并行数或加工周期不同")
     check(any(entry["registryId"] == "minecraft:end_stone" and entry["amount"] == "1" for entry in recipe["inputs"]),
@@ -544,6 +546,8 @@ def verify_multiblock(server: LocalServer, database: Path, web_port: int) -> str
         (snapshot["machineId"],)), seconds=15)
     status, _, body = response(web_port, "GET", f"/api/v1/machines/{snapshot['machineId']}")
     check(status == 200 and "energyPerTick" not in json.loads(body), "待机机器详情仍显示上一轮耗能")
+    check(json.loads(body).get("voltageTier") == 2, "待机时应保留 MV 供电等级")
+
     print(f"工业研磨机结构成型；SQLite 并行 2，进度 {snapshot['progress']}/{snapshot['maxProgress']}，"
           f"耗电 {-snapshot['energyPerTick']} EU/t，"
           "配方模板与网页实际待输出正确；GT 已耗电并完成排料", flush=True)
@@ -577,6 +581,22 @@ def verify_maintenance(server: LocalServer, database: Path, web_port: int, machi
                     lambda: any(row["id"] == initial["id"] and row["ended_at"] is not None for row in observed()),
                     seconds=15)
     print("真实多方块待机仍报告维护缺陷，工具明细更新和修复沿用同一条故障", flush=True)
+
+
+def verify_hatch_upgrade(server: LocalServer, database: Path, machine_id: str) -> None:
+    x, y, z = MULTIBLOCK_COORDINATES
+    # 拆下 MV 能源仓，再在同一位置安装 HV 仓，检查同一控制器的下一次有效观测。
+    hatch = f"{x - 1} {y + 1} {z}"
+    server.command(f"setblock {hatch} minecraft:air")
+    server.wait_for("缺少能源仓的结构失去电压等级", lambda: sql_rows(database,
+        "SELECT 1 FROM machines WHERE machine_id=? AND formed=0"
+        " AND json_extract(snapshot_json,'$.voltageTier') IS NULL", (machine_id,)), seconds=45)
+    server.command(f"setblock {hatch} gregtech:gt.blockmachines 0 replace "
+                   f"{{mID:43s,nbtVersion:{GT_NBT_VERSION},mFacing:2s}}")
+    server.wait_for("升级能源仓的工业研磨机归入 HV", lambda: sql_rows(database,
+        "SELECT 1 FROM machines WHERE machine_id=? AND formed=1"
+        " AND json_extract(snapshot_json,'$.voltageTier')=3", (machine_id,)), seconds=45)
+    print("工业研磨机拆下 MV 能源仓后等级清空，安装 HV 能源仓后归入 HV", flush=True)
 
 
 def verify_teleport(server: LocalServer, database: Path, game_port: int, web_port: int,
@@ -820,6 +840,7 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             detail = first.wait_for("访客详情显示真实电力故障", faulted_machine_detail, seconds=15)
             check(detail.get("machineId") == machine_id and "energyPerTick" not in detail,
                   "供能失败的机器仍显示当前耗能")
+            check(detail.get("voltageTier") == 1, "缺电的 LV 研磨机应保留 LV 等级")
             verify_guest_fault(web_port, machine_id, incident_id, "current", machine_name)
             verify_acknowledgement_requires_binding(web_port, viewer, incident_id)
             print("访客可读真实电力故障，未完成绑定的账号无法确认", flush=True)
@@ -849,6 +870,7 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             if "multiblock" in scenarios:
                 multiblock_id = verify_multiblock(first, database, web_port)
                 verify_maintenance(first, database, web_port, multiblock_id)
+                verify_hatch_upgrade(first, database, multiblock_id)
             if "teleport" in scenarios:
                 verify_teleport(first, database, game_port, web_port,
                                 output / "machine-coverage.json" if display_pack is not None else None)
@@ -903,6 +925,7 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                     "重启后工业研磨机成型且保留身份与已加工配方",
                     lambda: sql_rows(database,
                         "SELECT 1 FROM machines m WHERE m.machine_id=? AND m.availability='LOADED' AND m.formed=1"
+                        " AND json_extract(m.snapshot_json,'$.voltageTier')=3"
                         " AND m.run_id=(SELECT max(id) FROM server_runs) AND EXISTS ("
                         " SELECT 1 FROM machine_state_events e WHERE e.machine_id=m.machine_id"
                         " AND e.run_id=? AND e.formed=1 AND e.recipe_id IS NOT NULL)",
