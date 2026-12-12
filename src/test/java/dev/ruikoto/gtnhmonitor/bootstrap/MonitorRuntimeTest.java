@@ -339,6 +339,31 @@ class MonitorRuntimeTest {
     }
 
     @Test
+    void coalescingVoltageTierOnlyPersistsLatestTierWithoutAnObservationGap() throws Exception {
+        Path server = Files.createDirectory(base.resolve("coalesced-tier"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID machine = UUID.randomUUID();
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            MonitorRuntime.await(runtime.reload());
+            for (int tier = 2; tier <= 3; tier++) {
+                runtime.publish(new MachineSnapshot(machine, world, 0, 3, 60, 0, 43, "研磨机", "GtMachine",
+                    Availability.LOADED, Activity.IDLE, true, true, EnergyKind.EU, tier, now + tier, tier, tier,
+                    0, 0, null, 0, 0, null, Collections.emptyList(), null));
+            }
+        }
+        try (MonitorDatabase db = MonitorDatabase.open(MonitorConfig.load(config, server).databasePath, now + 4)) {
+            MachineSnapshot latest = db.read(c -> MonitorHistory.lastMachines(c, world)).get(0);
+            assertEquals(3, latest.voltageTier);
+            MonitorHistory.History history = db.read(c -> MonitorHistory.history(c, machine, now, now + 60_000, 10,
+                null, null));
+            assertTrue(history.gaps.isEmpty());
+        }
+    }
+
+    @Test
     void makesRoomForNewObservationsAfterTheLiveIndexFillsWithOldMachines() throws Exception {
         Path server = Files.createDirectory(base.resolve("server"));
         UUID world = UUID.randomUUID();

@@ -579,8 +579,10 @@ function modelSections(all: ModelBucket[]) {
   ].filter(sec => sec.groups.length || sec.singles.length)
 }
 
+const searchExpandsGroups = computed(() => Boolean(search.value.trim()))
+
 function isVoltageGroupExpanded(voltage: string) {
-  return Boolean(search.value.trim()) || !collapsedVoltages.value.has(voltage)
+  return searchExpandsGroups.value || !collapsedVoltages.value.has(voltage)
 }
 
 function toggleVoltageGroup(voltage: string) {
@@ -589,7 +591,7 @@ function toggleVoltageGroup(voltage: string) {
 }
 
 function isModelGroupExpanded(key: string) {
-  return Boolean(search.value.trim()) || expandedModels.value.has(key)
+  return searchExpandsGroups.value || expandedModels.value.has(key)
 }
 
 function toggleModelGroup(key: string) {
@@ -1619,6 +1621,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="voltage-group-header"
+                  :disabled="searchExpandsGroups"
                   :aria-expanded="isVoltageGroupExpanded(tier.voltage)"
                   @click="toggleVoltageGroup(tier.voltage)"
                 >
@@ -1632,6 +1635,7 @@ onBeforeUnmount(() => {
                       <button
                         type="button"
                         class="model-group-header"
+                        :disabled="searchExpandsGroups"
                         :aria-expanded="isModelGroupExpanded(bucket.key)"
                         @click="toggleModelGroup(bucket.key)"
                       >
