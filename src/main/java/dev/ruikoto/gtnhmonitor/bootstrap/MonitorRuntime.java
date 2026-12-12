@@ -206,6 +206,7 @@ final class MonitorRuntime implements AutoCloseable {
             || !java.util.Objects.equals(first.enabled, second.enabled)
             || !java.util.Objects.equals(first.formed, second.formed)
             || first.energyKind != second.energyKind
+            || !java.util.Objects.equals(first.voltageTier, second.voltageTier)
             || !java.util.Objects.equals(first.recipe == null ? null : first.recipe.recipeId,
                 second.recipe == null ? null : second.recipe.recipeId);
     }

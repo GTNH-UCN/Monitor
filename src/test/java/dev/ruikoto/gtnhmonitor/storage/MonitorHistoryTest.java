@@ -190,9 +190,10 @@ class MonitorHistoryTest {
         RecipeSnapshot recipe = new RecipeSnapshot("recent-recipe", Collections.emptyList(),
             Collections.singletonList(output), 10, 30);
         MachineSnapshot running = new MachineSnapshot(machine, world, 0, 3, 60, 0, 43, "研磨机", "GtMachine",
-            LOADED, RUNNING, true, true, MachineSnapshot.EnergyKind.EU, 1_000, 1, 1, 2, 10, 30L, 2, 7,
-            recipe, recipe.outputs);
+            LOADED, RUNNING, true, true, MachineSnapshot.EnergyKind.EU, 3, 1_000, 1, 1, 2, 10, 30L, 2, 7,
+            recipe, recipe.outputs, null);
         MachineSnapshot unloaded = running.withAvailability(MachineSnapshot.Availability.UNLOADED, 1_500, 2, 2);
+        assertEquals(3, unloaded.voltageTier);
         assertEquals(2, unloaded.progress);
         assertEquals(30L, unloaded.energyPerTick);
         assertEquals(recipe, unloaded.recipe);
@@ -211,6 +212,7 @@ class MonitorHistoryTest {
         Path file = base.resolve("removed-run.db");
         try (MonitorDatabase db = MonitorDatabase.open(file, 0)) {
             db.recordSnapshot(running);
+            assertEquals(3, db.read(c -> MonitorHistory.lastMachines(c, world)).get(0).voltageTier);
             db.recordSnapshot(removed);
             // 旧版已拆除快照仍保存了最后一轮进度、耗能与并行数。
             JsonObject legacy = SnapshotHistory.GSON.toJsonTree(running).getAsJsonObject();
@@ -219,6 +221,7 @@ class MonitorHistoryTest {
             legacy.addProperty("observedAt", removed.observedAt);
             legacy.remove("recipe");
             legacy.remove("pendingOutputs");
+            legacy.remove("voltageTier");
             db.execute(c -> {
                 try (PreparedStatement update = c.prepareStatement("UPDATE machines SET snapshot_json=? WHERE machine_id=?")) {
                     update.setString(1, SnapshotHistory.GSON.toJson(legacy));
@@ -232,6 +235,7 @@ class MonitorHistoryTest {
             MachineSnapshot restored = db.read(c -> MonitorHistory.lastMachines(c, world, 0)).get(0);
             assertEquals(MachineSnapshot.Availability.REMOVED, restored.availability);
             assertEquals(2_000L, restored.removedAt);
+            assertNull(restored.voltageTier);
             assertEquals(0, restored.maxProgress);
             assertEquals(0, restored.runSequence);
             assertNull(restored.energyPerTick);

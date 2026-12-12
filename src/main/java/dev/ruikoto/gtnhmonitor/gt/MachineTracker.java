@@ -51,8 +51,11 @@ import gregtech.api.metatileentity.BaseMetaTileEntity;
 import gregtech.api.metatileentity.implementations.MTEBasicMachine;
 import gregtech.api.metatileentity.implementations.MTEBasicMachineBronze;
 import gregtech.api.metatileentity.implementations.MTEExtendedPowerMultiBlockBase;
+import gregtech.api.metatileentity.implementations.MTEHatch;
 import gregtech.api.metatileentity.implementations.MTEMultiBlockBase;
+import gregtech.api.metatileentity.implementations.MTETieredMachineBlock;
 import gregtech.api.util.GTRecipe;
+import gregtech.api.util.GTUtility;
 import gregtech.api.util.shutdown.ShutDownReason;
 import gregtech.api.util.shutdown.ShutDownReasonRegistry;
 import gtPlusPlus.xmod.gregtech.api.metatileentity.implementations.base.MTESteamMultiBlockBase;
@@ -457,10 +460,11 @@ public final class MachineTracker implements AutoCloseable {
             tracked.id, worldId, tile.getWorldObj().provider.dimensionId, tile.xCoord, tile.yCoord, tile.zCoord,
             tile.getMetaTileID(), machine.getLocalName(), machine.getClass().getName(), Availability.LOADED, activity,
             tile.isAllowedToWork(), multi == null ? null : multi.mMachine,
-            steam ? EnergyKind.STEAM : processing ? EnergyKind.EU : EnergyKind.UNKNOWN, System.currentTimeMillis(),
+            steam ? EnergyKind.STEAM : processing ? EnergyKind.EU : EnergyKind.UNKNOWN,
+            steam ? null : voltageTier(machine), System.currentTimeMillis(),
             ++sequence, tick, Math.max(0, progress), Math.max(0, max), energy,
             parallel, tracked.runSequence,
-            running ? tracked.recipe : null, max > 0 ? tracked.pendingOutputs : Collections.emptyList());
+            running ? tracked.recipe : null, max > 0 ? tracked.pendingOutputs : Collections.emptyList(), null);
         snapshots.accept(tracked.snapshot);
         if (triggerMaintenance) {
             String reason = maintenanceReason(multi);
@@ -496,6 +500,27 @@ public final class MachineTracker implements AutoCloseable {
             if (kind == Kind.MAINTENANCE_FAILURE) tracked.lastMaintenanceReason = null;
             changeFault(tracked, Change.RECOVERED, kind, null, false);
         }
+    }
+
+    private static Integer voltageTier(IMetaTileEntity machine) {
+        if (machine instanceof MTETieredMachineBlock) return (int) ((MTETieredMachineBlock) machine).mTier;
+        if (!(machine instanceof MTEMultiBlockBase)) return null;
+        MTEMultiBlockBase multi = (MTEMultiBlockBase) machine;
+        if (!multi.mMachine) return null;
+        // GT 的 getMaxInputVoltage 会累加各仓电压；分组取有效能源仓中单仓能接受的最高电压。
+        long voltage = Math.max(highestHatchVoltage(multi.mEnergyHatches),
+            highestHatchVoltage(multi.getExoticEnergyHatches()));
+        return voltage > 0 ? (int) GTUtility.getTier(voltage) : null;
+    }
+
+    private static long highestHatchVoltage(List<? extends MTEHatch> hatches) {
+        long voltage = 0;
+        for (MTEHatch hatch : hatches) {
+            if (hatch != null && hatch.isValid()) {
+                voltage = Math.max(voltage, hatch.maxEUInput());
+            }
+        }
+        return voltage;
     }
 
     /** 检查已成型且开启维护校验的多方块是否存在任意维护缺陷（含带病运行期）。 */

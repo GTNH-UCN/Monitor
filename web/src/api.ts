@@ -78,6 +78,7 @@ export interface Machine extends DisplayIcon {
   enabled?: boolean | null
   formed?: boolean | null
   energyKind: string
+  voltageTier?: number | null
   energyPerTick?: number | string | null
   progress?: number
   maxProgress?: number
