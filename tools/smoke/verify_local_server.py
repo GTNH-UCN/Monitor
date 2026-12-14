@@ -529,6 +529,14 @@ def verify_multiblock(server: LocalServer, database: Path, web_port: int) -> str
           f"SQLite 中的多方块结构、并行、推进或耗能不正确：{snapshot}")
     check(snapshot.get("voltageTier") == detail.get("voltageTier") == 2,
           "安装 MV 能源仓的工业研磨机在运行时应归入 MV")
+    # 维护仓的内部等级是 1，但它没有额定电压。旁边的能源仓必须仍显示 MV。
+    for meta, expected in ((90, None), (42, 2)):
+        rows = server.wait_for(f"发现工业研磨机部件 {meta}", lambda: sql_rows(database,
+            "SELECT machine_id,snapshot_json FROM machines WHERE dimension=0 AND x=? AND y=? AND z=?"
+            " AND meta_id=? AND availability='LOADED'", (x + 1 if meta == 90 else x - 1, y + 1, z, meta)), seconds=15)
+        status, _, body = response(web_port, "GET", f"/api/v1/machines/{rows[0]['machine_id']}")
+        check(status == 200 and json.loads(rows[0]["snapshot_json"]).get("voltageTier") == expected
+              and json.loads(body).get("voltageTier") == expected, f"工业研磨机部件 {meta} 的电压等级错误")
     check(detail["parallel"] == detail["recipe"]["parallel"] == 2 and detail["runSequence"] == snapshot["runSequence"],
           "网页与 SQLite 的并行数或加工周期不同")
     check(any(entry["registryId"] == "minecraft:end_stone" and entry["amount"] == "1" for entry in recipe["inputs"]),

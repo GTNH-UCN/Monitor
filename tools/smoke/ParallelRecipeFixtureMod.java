@@ -44,8 +44,12 @@ public final class ParallelRecipeFixtureMod {
     private int maintenanceStage;
 
     @Mod.EventHandler
-    public void onStarted(FMLServerStartedEvent event) {
+    public void onStarted(FMLServerStartedEvent event) throws ClassNotFoundException {
         if (Boolean.getBoolean("gtnhmonitor.smoke.multiblock")) {
+            Class<?> inputs = Class.forName("dev.ruikoto.gtnhmonitor.gt.LapotronicLaserInputs");
+            if (!inputs.isAssignableFrom(Class.forName("kekztech.common.tileentities.MTELapotronicSuperCapacitor"))) {
+                throw new IllegalStateException("兰波顿超级电容未加载激光输入仓采集接口");
+            }
             FMLCommonHandler.instance().bus().register(this);
         }
     }

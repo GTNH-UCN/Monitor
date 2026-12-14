@@ -1,7 +1,8 @@
 package dev.ruikoto.gtnhmonitor.bootstrap;
 
-import java.util.Collections;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
@@ -20,9 +21,10 @@ public final class MonitorLateMixins implements ILateMixinLoader {
 
     @Override
     public List<String> getMixins(Set<String> loadedMods) {
-        return FMLLaunchHandler.side().isServer() && loadedMods.contains("gregtech")
-            ? Arrays.asList("MachineIdentityMixin", "MultiBlockShutdownMixin", "BasicMachineMixin",
-                "ProcessingLogicMixin", "SteamMultiBlockMixin")
-            : Collections.emptyList();
+        if (!FMLLaunchHandler.side().isServer() || !loadedMods.contains("gregtech")) return Collections.emptyList();
+        List<String> mixins = new ArrayList<>(Arrays.asList("MachineIdentityMixin", "MultiBlockShutdownMixin",
+            "BasicMachineMixin", "ProcessingLogicMixin", "SteamMultiBlockMixin"));
+        if (loadedMods.contains("kekztech")) mixins.add("LapotronicLaserInputsMixin");
+        return mixins;
     }
 }

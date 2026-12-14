@@ -58,6 +58,7 @@ import gregtech.api.util.GTRecipe;
 import gregtech.api.util.GTUtility;
 import gregtech.api.util.shutdown.ShutDownReason;
 import gregtech.api.util.shutdown.ShutDownReasonRegistry;
+import gtPlusPlus.xmod.gregtech.api.metatileentity.implementations.base.GTPPMultiBlockBase;
 import gtPlusPlus.xmod.gregtech.api.metatileentity.implementations.base.MTESteamMultiBlockBase;
 
 /** 游戏主线程上的已加载机器索引、状态采样和故障边沿判断。 */
@@ -503,17 +504,30 @@ public final class MachineTracker implements AutoCloseable {
     }
 
     private static Integer voltageTier(IMetaTileEntity machine) {
-        if (machine instanceof MTETieredMachineBlock) return (int) ((MTETieredMachineBlock) machine).mTier;
+        if (machine instanceof MTETieredMachineBlock) {
+            MTETieredMachineBlock block = (MTETieredMachineBlock) machine;
+            // 无供电能力的维护仓也有 mTier；无线仓和激光仓有额定电压，但不接入普通电网。
+            boolean electrical = block.isEnetInput() || block.isEnetOutput()
+                || block.maxEUInput() > 0 || block.maxEUOutput() > 0;
+            return electrical ? (int) block.mTier : null;
+        }
         if (!(machine instanceof MTEMultiBlockBase)) return null;
         MTEMultiBlockBase multi = (MTEMultiBlockBase) machine;
         if (!multi.mMachine) return null;
         // GT 的 getMaxInputVoltage 会累加各仓电压；分组取有效能源仓中单仓能接受的最高电压。
         long voltage = Math.max(highestHatchVoltage(multi.mEnergyHatches),
             highestHatchVoltage(multi.getExoticEnergyHatches()));
+        if (multi instanceof GTPPMultiBlockBase) {
+            // GT++ 的多安能源仓登记在独立列表中。
+            voltage = Math.max(voltage, highestHatchVoltage(((GTPPMultiBlockBase<?>) multi).mTecTechEnergyHatches));
+        }
+        if (multi instanceof LapotronicLaserInputs) {
+            voltage = Math.max(voltage, highestHatchVoltage(((LapotronicLaserInputs) multi).gtnhmonitor$laserInputs()));
+        }
         return voltage > 0 ? (int) GTUtility.getTier(voltage) : null;
     }
 
-    private static long highestHatchVoltage(List<? extends MTEHatch> hatches) {
+    private static long highestHatchVoltage(Iterable<? extends MTEHatch> hatches) {
         long voltage = 0;
         for (MTEHatch hatch : hatches) {
             if (hatch != null && hatch.isValid()) {
