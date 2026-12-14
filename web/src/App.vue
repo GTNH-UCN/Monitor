@@ -497,7 +497,7 @@ const isDistanceOrder = computed(() => order.value === 'distance' && Boolean(nea
 
 // 等级顺序与 GregTech 的 GTValues.VN 一致。
 const voltageTiers = ['ULV', 'LV', 'MV', 'HV', 'EV', 'IV', 'LuV', 'ZPM', 'UV', 'UHV', 'UEV', 'UIV', 'UMV', 'UXV', 'MAX', 'MAX+']
-const voltageGroupOrder = [...voltageTiers, '蒸汽', '未知电压']
+const voltageGroupOrder = [...voltageTiers.slice().reverse(), '蒸汽', '未知电压']
 
 function voltageGroupName(machine: Machine) {
   if (lower(machine.energyKind) === 'steam') return '蒸汽'

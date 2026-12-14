@@ -1101,7 +1101,7 @@ test('同电压再按型号分组，搜索、排行跳转和重新采样准确�
 
   await page.goto('/')
   const groupHeaders = page.locator('.voltage-group-header')
-  await expect(groupHeaders).toHaveText([/MV.*2 台/, /HV.*3 台/, /蒸汽.*1 台/, /未知电压.*1 台/])
+  await expect(groupHeaders).toHaveText([/HV.*3 台/, /MV.*2 台/, /蒸汽.*1 台/, /未知电压.*1 台/])
   const voltageGroup = (tier: string) => page.locator('.voltage-group').filter({
     has: page.locator('.voltage-group-header', { hasText: tier }),
   })
@@ -1121,7 +1121,7 @@ test('同电压再按型号分组，搜索、排行跳转和重新采样准确�
   await expect(hvHeader).toHaveAttribute('aria-expanded', 'false')
   const search = page.getByRole('searchbox', { name: '搜索机器' })
   await search.fill('离心机')
-  await expect(groupHeaders).toHaveText([/MV.*2 台/, /HV.*2 台/])
+  await expect(groupHeaders).toHaveText([/HV.*2 台/, /MV.*2 台/])
   await expect(hvHeader).toBeDisabled()
   await expect(hvModel).toBeDisabled()
   await expect(hvModel).toHaveAttribute('aria-expanded', 'true')
@@ -1144,7 +1144,7 @@ test('同电压再按型号分组，搜索、排行跳转和重新采样准确�
   // 同一台机器换用 IV 能源仓后，刷新应移走原卡片并重算两个电压组。
   hv.voltageTier = 5
   await page.getByRole('button', { name: '刷新', exact: true }).click()
-  await expect(groupHeaders).toHaveText([/MV.*2 台/, /HV.*2 台/, /IV.*1 台/, /蒸汽.*1 台/, /未知电压.*1 台/])
+  await expect(groupHeaders).toHaveText([/IV.*1 台/, /HV.*2 台/, /MV.*2 台/, /蒸汽.*1 台/, /未知电压.*1 台/])
   await expect(hvGroup.locator('.machine-card')).toHaveCount(2)
   await expect(voltageGroup('IV').locator('.card-name')).toHaveText(['高压一号 (离心机)'])
 })
