@@ -659,6 +659,57 @@ test('故障跳转的迟到结果不会清空另一台机器的新筛选', async
   await expect(page.locator('.machine-card')).toHaveCount(1)
 })
 
+for (const action of ['折叠', '筛选', '换仓'] as const) {
+  test(`排行跳转等待刷新期间保留当前机台的${action}结果`, async ({ page }) => {
+    await mockMonitor(page, false)
+    const target = { ...machine, energyKind: 'EU', voltageTier: 3, metaId: 421, name: '目标离心机' }
+    const neighbor = { ...target, machineId: 'a0000000-0000-4000-8000-000000000002', alias: '备用机', voltageTier: 2 }
+    let holdList = false
+    let releaseList!: () => void
+    const pendingList = new Promise<void>(resolve => { releaseList = resolve })
+    await page.route(url => url.pathname === '/api/v1/machines', async route => {
+      if (holdList) {
+        await pendingList
+        if (action === '换仓') target.voltageTier = 2
+        target.x = 200
+      }
+      return route.fulfill({ json: { items: [target, neighbor] } })
+    })
+    await page.route('**/api/v1/machines/' + target.machineId, route => route.fulfill({ json: target }))
+    await page.goto('/')
+    const grouping = page.getByRole('button', { name: '按电压和型号分组' })
+    if (await grouping.getAttribute('aria-pressed') !== 'true') await grouping.click()
+    const voltages = page.locator('.voltage-group-header')
+    const mv = voltages.filter({ hasText: 'MV' })
+    const hv = voltages.filter({ hasText: 'HV' })
+    await mv.click()
+    await page.getByRole('navigation').getByRole('button', { name: '历史与统计' }).click()
+    const rank = page.locator('.rank-list').getByRole('button').first()
+    await expect(rank).toBeVisible()
+    const listRequested = page.waitForRequest(request => new URL(request.url()).pathname === '/api/v1/machines')
+    holdList = true
+    await rank.click()
+    await listRequested
+    const search = page.getByRole('searchbox', { name: '搜索机器' })
+    if (action === '折叠') await hv.click()
+    if (action === '筛选') await search.fill('备用机')
+    releaseList()
+
+    await expect(page.getByRole('region', { name: '机器详情' }).getByText(`200, ${target.y}, ${target.z}`, { exact: true })).toBeVisible()
+    if (action === '折叠') {
+      await expect(hv).toHaveAttribute('aria-expanded', 'false')
+    } else if (action === '筛选') {
+      await expect(search).toHaveValue('备用机')
+      await expect(hv).toBeHidden()
+    } else {
+      await expect(hv).toBeHidden()
+      await expect(mv).toHaveAttribute('aria-expanded', 'true')
+      await expect(page.locator('.model-group-header')).toHaveAttribute('aria-expanded', 'true')
+      await expect(page.locator(`[data-machine-id="${target.machineId}"] .machine-card`)).toHaveAttribute('aria-pressed', 'true')
+    }
+  })
+}
+
 test('私聊告警只允许绑定玩家修改，并以服务端确认的设置为准', async ({ page }) => {
   await mockMonitor(page)
   let binding = { bound: false, enabled: false }

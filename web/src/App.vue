@@ -1076,14 +1076,33 @@ async function openMachine(machineId: string) {
   lastMonitorTab = 'machines'
   tab.value = 'machines'
   mobileDetail.value = true
-  await refresh()
-  if (tab.value !== 'machines' || selectedId.value !== machineId) return
+  const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(machineId) : machineId
+  const cardSelector = `[data-machine-id="${escaped}"]`
+  await nextTick()
+  const initialCard = document.querySelector(cardSelector)
+  initialCard?.scrollIntoView({ block: 'nearest' })
+
+  // 等待新的机器数据时，用户仍能操作列表。后续操作优先于这次定位。
+  let viewChanged = false
+  const stopWatching = watch(
+    [tab, selectedId, mobileDetail, search, status, dimension, group, machineType, energy, favoritesOnly,
+      showHidden, nearbyAnchor, nearbyRadius, groupByModel, order, density,
+      () => collapsedVoltages.value.size, () => expandedModels.value.size],
+    () => { viewChanged = true },
+    { flush: 'sync', once: true },
+  )
+  try {
+    await refresh()
+  } finally {
+    stopWatching()
+  }
+  if (viewChanged || tab.value !== 'machines' || selectedId.value !== machineId) return
   const resolved = machineMap.value.get(machineId)
-  if (resolved) revealMachine(resolved)
-  void nextTick(() => {
-    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(machineId) : machineId
-    document.querySelector(`[data-machine-id="${escaped}"]`)?.scrollIntoView({ block: 'nearest' })
-  })
+  if (!resolved || (initialCard && initialCard === document.querySelector(cardSelector))) return
+  // 首次拿到目标，或刷新后卡片换组、被筛选掉时，再按最新快照定位。
+  revealMachine(resolved)
+  await nextTick()
+  document.querySelector(cardSelector)?.scrollIntoView({ block: 'nearest' })
 }
 
 function ensureBoundAccount() {
