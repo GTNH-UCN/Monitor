@@ -108,11 +108,17 @@ final class QqApiClient implements QqTransport {
     }
 
     @Override
-    public SendResult send(Target target, String content, String replyTo, long now) {
+    public SendResult send(Target target, String content, String replyTo, long now, boolean markdown) {
         String path = target.kind == Target.Kind.GROUP ? "/v2/groups/" : "/v2/users/";
         JsonObject body = new JsonObject();
-        body.addProperty("msg_type", 0);
-        body.addProperty("content", content);
+        body.addProperty("msg_type", markdown ? 2 : 0);
+        if (markdown) {
+            JsonObject formatted = new JsonObject();
+            formatted.addProperty("content", content);
+            body.add("markdown", formatted);
+        } else {
+            body.addProperty("content", content);
+        }
         if (replyTo != null) {
             body.addProperty("msg_id", replyTo);
             body.addProperty("msg_seq", 1);

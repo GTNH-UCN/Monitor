@@ -148,8 +148,8 @@ class QqServiceTest {
         AtomicBoolean throttleFirst = new AtomicBoolean(true);
         LocalTransport transport = new LocalTransport() {
             @Override
-            public SendResult send(Target target, String content, String replyTo, long at) {
-                SendResult sent = super.send(target, content, replyTo, at);
+            public SendResult send(Target target, String content, String replyTo, long at, boolean markdown) {
+                SendResult sent = super.send(target, content, replyTo, at, markdown);
                 return "limited".equals(replyTo) && throttleFirst.compareAndSet(true, false)
                     ? new SendResult(SendResult.State.RETRY, null, "429", null, 5_000) : sent;
             }
@@ -247,8 +247,8 @@ class QqServiceTest {
         AtomicInteger checks = new AtomicInteger();
         LocalTransport transport = new LocalTransport() {
             @Override
-            public SendResult send(Target target, String content, String replyTo, long at) {
-                super.send(target, content, replyTo, at);
+            public SendResult send(Target target, String content, String replyTo, long at, boolean markdown) {
+                super.send(target, content, replyTo, at, markdown);
                 return new SendResult(SendResult.State.DELIVERY_UNKNOWN, null, "transport_unknown", null, 0);
             }
         };
@@ -394,7 +394,7 @@ class QqServiceTest {
         UUID player = UUID.randomUUID();
         LocalTransport transport = new LocalTransport() {
             @Override
-            public SendResult send(Target target, String content, String replyTo, long at) {
+            public SendResult send(Target target, String content, String replyTo, long at, boolean markdown) {
                 sending.countDown();
                 try {
                     if (!response.await(8, TimeUnit.SECONDS)) throw new IllegalStateException("未收到测试响应");
@@ -402,7 +402,7 @@ class QqServiceTest {
                     Thread.currentThread().interrupt();
                     throw new IllegalStateException(ex);
                 }
-                return super.send(target, content, replyTo, at);
+                return super.send(target, content, replyTo, at, markdown);
             }
         };
         try (Connection c = QqStoreTest.openDatabase(directory.resolve("stopping.db"))) {
@@ -544,7 +544,7 @@ class QqServiceTest {
         }
 
         @Override
-        public SendResult send(Target target, String content, String replyTo, long now) {
+        public SendResult send(Target target, String content, String replyTo, long now, boolean markdown) {
             sent.add(new Sent(target, content, replyTo));
             return new SendResult(SendResult.State.SENT, "test_message", null, null, 0);
         }

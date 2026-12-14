@@ -53,6 +53,42 @@ class QqApiClientTest {
     }
 
     @Test
+    void markdownRejectionReturnsToQueueWithoutSendingAnotherRequest() {
+        Fixture fixture = new Fixture();
+        fixture.add(200, "{\"access_token\":\"test_token\",\"expires_in\":7200}");
+        fixture.add(400, "{\"code\":40034011}");
+        fixture.add(200, "{\"id\":\"text_id\"}");
+        Target group = new Target(Target.Kind.GROUP, "group");
+        SendResult result = fixture.client.send(group, "## 通知", null, START, true);
+        assertTrue(result.markdownRejected());
+        assertEquals(2, fixture.requests.size());
+        JsonObject body = fixture.requests.get(1).body();
+        assertEquals(2, body.get("msg_type").getAsInt());
+        assertEquals("## 通知", body.getAsJsonObject("markdown").get("content").getAsString());
+        assertFalse(body.has("content"));
+        assertFalse(body.has("msg_id"));
+        assertEquals("text_id", fixture.client.send(group, "通知", null, START + 60000).messageId);
+        JsonObject fallback = fixture.requests.get(2).body();
+        assertEquals(0, fallback.get("msg_type").getAsInt());
+        assertEquals("通知", fallback.get("content").getAsString());
+        assertFalse(fallback.has("markdown"));
+
+        fixture.add(503, "{\"code\":40034011}");
+        fixture.add(200, "{}");
+        fixture.add(403, "{\"code\":40034105}");
+        fixture.add(429, "{\"code\":40034100}");
+        fixture.add(200, "{\"id\":\"markdown_id\"}");
+        for (SendResult.State state : new SendResult.State[] { SendResult.State.DELIVERY_UNKNOWN,
+            SendResult.State.DELIVERY_UNKNOWN, SendResult.State.REJECTED, SendResult.State.RETRY,
+            SendResult.State.SENT }) {
+            SendResult other = fixture.client.send(group, "## 通知", null, START + 60000, true);
+            assertEquals(state, other.state);
+            assertFalse(other.markdownRejected());
+        }
+        assertEquals(8, fixture.requests.size());
+    }
+
+    @Test
     void expiredGatewayAuthenticationAndPostFailureAreDistinguished() {
         Fixture fixture = new Fixture();
         fixture.add(200, "{\"access_token\":\"test_token\",\"expires_in\":7200}");

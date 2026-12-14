@@ -111,7 +111,7 @@ class QqGatewayTest {
         }
 
         @Override
-        public SendResult send(Target target, String content, String replyTo, long now) {
+        public SendResult send(Target target, String content, String replyTo, long now, boolean markdown) {
             throw new AssertionError("gateway should not send a message through the REST API");
         }
 

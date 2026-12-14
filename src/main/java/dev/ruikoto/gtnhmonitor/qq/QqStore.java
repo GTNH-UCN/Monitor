@@ -10,7 +10,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
-import java.time.ZoneOffset;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -35,12 +35,14 @@ public final class QqStore {
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final long CHALLENGE_MS = 10 * 60000L;
     private static final int MAX_FAULTS_PER_BATCH = 512;
-    private static final int MAX_MESSAGE_LINES = 8;
+    private static final int MAX_MESSAGE_ITEMS = 8;
+    // 群接口未公布精确长度上限。长批次收紧动态字段预算，保留所有展示项和完整指令。
+    private static final int MESSAGE_BUDGET = 2000;
     private static final int MAX_PRIVATE_TARGETS = 256;
     private static final int MAX_GROUP_TARGETS = 32;
     private static final String TERMINAL_PHASES = "('DONE','CANCELLED','EXPIRED')";
-    private static final DateTimeFormatter WHEN = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm 'UTC'")
-        .withZone(ZoneOffset.UTC);
+    private static final DateTimeFormatter WHEN = DateTimeFormatter.ofPattern("MM月dd日 HH:mm:ss")
+        .withZone(ZoneId.of("Asia/Shanghai"));
 
     private QqStore() {}
 
@@ -173,6 +175,7 @@ public final class QqStore {
         ensureColumn(connection, "qq_faults", "projected_incident", "INTEGER");
         ensureColumn(connection, "qq_batches", "personal_player", "TEXT");
         ensureColumn(connection, "qq_batches", "is_notice", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn(connection, "qq_delivery", "plain_fallback", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn(connection, "qq_dispatch", "reservation", "INTEGER");
         try (Statement sql = connection.createStatement()) {
             sql.execute("CREATE INDEX IF NOT EXISTS qq_fault_projection ON qq_faults(projected_incident)"
@@ -422,7 +425,7 @@ public final class QqStore {
             + " AND route=? AND personal_player IS ? AND is_notice=? AND send_at>=? AND expires>?"
             + " AND (SELECT COUNT(*) FROM qq_faults f WHERE f.batch=b.id)<?"
             + " ORDER BY id DESC LIMIT 1", config.appId, route, personalPlayer, notice, fault.observedAt, now,
-            notice ? MAX_MESSAGE_LINES : MAX_FAULTS_PER_BATCH);
+            notice ? MAX_MESSAGE_ITEMS : MAX_FAULTS_PER_BATCH);
         if (batch == 0) {
             // 存储不可用或 QQ 长时间离线时限制未发送批次，避免故障风暴占满监控数据库。
             if (number(connection, "SELECT COUNT(*) FROM qq_batches WHERE app=? AND phase NOT IN " + TERMINAL_PHASES,
@@ -785,12 +788,14 @@ public final class QqStore {
         execute(connection, "UPDATE qq_delivery SET state='SENDING',attempts=attempts+1,attempted_at=? WHERE id=?",
             now, work.id);
         logDispatch(connection, config.appId, work.target, now, work.id);
-        work.content = content(config.serverName, toSend, recovery, work.notice);
+        work.content = content(config.serverName, toSend, recovery, work.notice, work.markdown());
         return work;
     }
 
     static void finish(Connection connection, String app, Work work, SendResult result, long now) throws SQLException {
-        int failures = work.attempts + 1;
+        // 格式被拒的请求占用发送配额，但不消耗网络重试次数。
+        int failures = work.attempts + (work.plainFallback ? 0 : 1);
+        boolean fallback = work.markdown() && result.markdownRejected();
         execute(connection, "UPDATE qq_dispatch SET reservation=NULL WHERE app=? AND reservation=?", app, work.id);
         if (result.state == SendResult.State.TARGET_UNAVAILABLE) setAvailability(connection, app, work.target, false);
         if (result.state == SendResult.State.SENT || result.state == SendResult.State.DELIVERY_UNKNOWN) {
@@ -800,8 +805,12 @@ public final class QqStore {
             // 平台已明确未送达。释放占用，重试仍沿用同一投递任务并重新核验冷却。
             execute(connection, "UPDATE qq_cooldowns SET reservation=NULL WHERE app=? AND reservation=?", app, work.id);
         }
-        if (result.state == SendResult.State.RETRY && now >= work.expires) {
+        if ((fallback || result.state == SendResult.State.RETRY) && now >= work.expires) {
             setState(connection, work.id, "EXPIRED", "queue_expired", null, result.traceId);
+        } else if (fallback) {
+            // 保留原投递和过期时间。再次领取时重新检查配额、目标、静音及事件状态。
+            execute(connection, "UPDATE qq_delivery SET state='PENDING',plain_fallback=1,next_at=?,"
+                + " platform_code=?,trace_id=? WHERE id=?", now, result.platformCode, result.traceId, work.id);
         } else if (result.state == SendResult.State.RETRY && failures < 4) {
             long delay = Math.max(result.retryAfterMillis, 1000L << failures);
             if (delay >= work.expires - now) {
@@ -818,14 +827,14 @@ public final class QqStore {
 
     private static Work next(Connection connection, String app, long now) throws SQLException {
         try (PreparedStatement query = query(connection, "SELECT d.id,d.target_kind,d.target_id,d.openid,d.operation,"
-            + " d.attempts,d.expires,b.personal_player,b.is_notice,b.route"
+            + " d.attempts,d.expires,b.personal_player,b.is_notice,b.route,d.plain_fallback"
             + " FROM qq_delivery d JOIN qq_batches b ON b.id=d.batch"
             + " WHERE d.app=? AND d.state='PENDING' AND d.next_at<=? AND d.expires>?"
             + " ORDER BY d.next_at,d.id LIMIT 1", app, now, now); ResultSet row = query.executeQuery()) {
             return row.next() ? new Work(
                 row.getLong(1), new Target(Target.Kind.valueOf(row.getString(2)), row.getString(4)), row.getString(3),
                 row.getString(5), row.getInt(6), row.getLong(7), row.getString(8), row.getBoolean(9),
-                row.getString(10).startsWith("RULE_")) : null;
+                row.getString(10).startsWith("RULE_"), row.getBoolean(11)) : null;
         }
     }
 
@@ -863,7 +872,8 @@ public final class QqStore {
                 result.add(new Incident(
                     rows.getLong(1), UUID.fromString(rows.getString(2)), rows.getString(3), rows.getInt(4),
                     rows.getInt(5), rows.getInt(6), rows.getInt(7), kind,
-                    detail == null ? null : cleanText(detail, 80), rows.getLong(10), recovered, ruleId));
+                    detail == null ? null : cleanText(detail, 80), rows.getLong(10), recovered, ruleId,
+                    rows.getBoolean(13)));
             }
         }
         return result;
@@ -979,31 +989,98 @@ public final class QqStore {
             state, code, messageId, traceId, id);
     }
 
-    private static String content(String server, List<Incident> incidents, boolean recovery, boolean notice) {
-        long recovered = incidents.stream().filter(i -> i.recovered != null).count();
-        boolean energyOnly = !incidents.isEmpty() && incidents.stream().allMatch(i ->
+    private static String content(String server, List<Incident> incidents, boolean recovery, boolean notice,
+        boolean markdown) {
+        boolean resolved = incidents.stream().allMatch(i -> i.recovered != null);
+        boolean energyOnly = incidents.stream().allMatch(i ->
             i.kind == FaultObservation.Kind.ELECTRIC_POWER_LOSS || i.kind == FaultObservation.Kind.STEAM_SUPPLY_LOSS);
         String title;
-        if (notice) title = "机器通知";
-        else if (recovery) title = energyOnly ? "供能已恢复" : "故障已恢复";
-        else title = recovered == incidents.size() ? "短时故障已恢复" : "机器故障";
-        StringBuilder text = new StringBuilder("【").append(cleanText(server, 40)).append("】").append(title);
-        if (incidents.size() > 1) text.append("（").append(incidents.size()).append(" 条）");
-        for (int index = 0; index < Math.min(MAX_MESSAGE_LINES, incidents.size()); index++) {
+        if (notice) title = "🔔 机器通知";
+        else if (recovery) title = energyOnly ? "🟢 供能已恢复" : "🟢 故障已恢复";
+        else title = resolved ? "🟡 短时故障已恢复" : "🔴 机器故障";
+
+        int count = incidents.size();
+        StringBuilder text = new StringBuilder(markdown ? "## " : "").append(title);
+        if (count > 1) text.append("（").append(count).append(" 条）");
+        else if (!notice && !recovery && !resolved) text.append(" · ").append(faultKindLabel(incidents.get(0).kind));
+        text.append('\n').append(field(cleanText(server, 40), 40, markdown)).append(" · 北京时间");
+        int shown = Math.min(MAX_MESSAGE_ITEMS, count);
+        String footer = count > shown ? "\n\n另有 " + (count - shown) + " 条，请查看监控网页" : "";
+        int budget = (MESSAGE_BUDGET - text.length() - footer.length()) / shown;
+        for (int index = 0; index < shown; index++) {
             Incident incident = incidents.get(index);
-            text.append('\n').append(incident.name).append(" · ").append(faultKindLabel(incident.kind));
-            if (!recovery && incident.detail != null && !incident.detail.isEmpty()) {
-                text.append("（").append(incident.detail).append("）");
-            }
-            text.append(" · 维度 ").append(incident.dimension).append(" (").append(incident.x).append(", ")
-                .append(incident.y).append(", ").append(incident.z).append(") · ")
-                .append(WHEN.format(Instant.ofEpochMilli(recovery ? incident.recovered : incident.started)));
-            if (!recovery && incident.recovered != null) text.append(" · 已恢复");
+            String location = locationAndTime(incident, recovery, notice, count == 1);
+            String kind = count > 1 || notice || recovery || resolved ? " · " + faultKindLabel(incident.kind) : "";
+            String bold = markdown ? "**" : "";
+            String prefix = "\n\n" + bold + (count > 1 ? (index + 1) + ". " : "");
+            int available = budget - prefix.length() - kind.length() - bold.length() - location.length();
+            boolean detail = !recovery && incident.detail != null && !incident.detail.isEmpty();
+            String label = incident.ruleId != 0 ? "\n规则：" : "\n详情：";
+            if (detail) available -= label.length();
+            int nameLimit = detail ? Math.max(available / 2, available - incident.detail.length()) : available;
+            String name = field(incident.name, nameLimit, markdown);
+            text.append(prefix).append(name).append(kind).append(bold);
+            if (detail) text.append(label).append(field(incident.detail, available - name.length(), markdown));
+            text.append(location);
         }
-        if (incidents.size() > MAX_MESSAGE_LINES) {
-            text.append("\n另有 ").append(incidents.size() - MAX_MESSAGE_LINES).append(" 条，请查看监控网页");
+        return text.append(footer).toString();
+    }
+
+    private static String locationAndTime(Incident incident, boolean recovery, boolean notice, boolean single) {
+        StringBuilder text = new StringBuilder("\n📍 ");
+        if (incident.dimension == 0) text.append("主世界 · ");
+        else if (incident.dimension == -1) text.append("下界 · ");
+        else if (incident.dimension == 1) text.append("末地 · ");
+        text.append("维度 ").append(incident.dimension).append("｜").append(incident.x).append(", ")
+            .append(incident.y).append(", ").append(incident.z);
+        if (!recovery) {
+            text.append(notice ? "\n🕒 触发 " : "\n🕒 发生 ").append(WHEN.format(Instant.ofEpochMilli(incident.started)));
+        }
+        if (incident.recovered != null) {
+            text.append("\n🟢 已恢复 ").append(WHEN.format(Instant.ofEpochMilli(incident.recovered)))
+                .append(" · 持续 ").append(duration(incident.recovered - incident.started));
+        }
+        if (incident.removed) {
+            text.append("\n机器已移除");
+        } else if (incident.kind != FaultObservation.Kind.MACHINE_REMOVED || incident.recovered != null) {
+            if (incident.kind == FaultObservation.Kind.CHUNK_UNLOADED && incident.recovered == null) {
+                text.append("\n区块加载后可传送");
+            } else if (single) {
+                text.append("\n复制到游戏聊天栏传送");
+            }
+            text.append("\n/gtmon tp ").append(incident.machineId);
         }
         return text.toString();
+    }
+
+    private static String field(String value, int limit, boolean markdown) {
+        String text = value.replace('\u2028', ' ').replace('\u2029', ' ').trim();
+        // 独立指令行只允许由机器 UUID 生成，动态文本不能伪装成游戏命令。
+        if (text.startsWith("/")) text = "／" + text.substring(1);
+        if (markdown) {
+            // 用全角标点隔离外部文本，避免构造链接、强调、提及或额外段落。
+            String syntax = "\\`*_~[]()<>#!|";
+            StringBuilder safe = new StringBuilder(text.length());
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                safe.append(syntax.indexOf(c) >= 0 ? (char) (c + 0xfee0) : c);
+            }
+            text = safe.toString();
+        }
+        if (text.length() <= limit) return text;
+        if (limit <= 1) return "…";
+        int end = limit - 1;
+        if (Character.isHighSurrogate(text.charAt(end - 1))) end--;
+        return text.substring(0, end) + "…";
+    }
+
+    private static String duration(long millis) {
+        if (millis < 1000) return "不足 1 秒";
+        long seconds = millis / 1000;
+        StringBuilder text = new StringBuilder();
+        if (seconds >= 3600) text.append(seconds / 3600).append(" 小时 ");
+        if (seconds >= 60) text.append(seconds / 60 % 60).append(" 分 ");
+        return text.append(seconds % 60).append(" 秒").toString();
     }
 
     /** 返回故障类别的中文显示名称，供 QQ 通知与游戏内通知共用。 */
@@ -1107,10 +1184,15 @@ public final class QqStore {
         final String personalPlayer;
         final boolean notice;
         final boolean explicitRuleRoute;
+        final boolean plainFallback;
         String content;
 
+        boolean markdown() {
+            return target.kind == Target.Kind.GROUP && !plainFallback;
+        }
+
         Work(long id, Target target, String targetId, String operation, int attempts, long expires, String personalPlayer,
-            boolean notice, boolean explicitRuleRoute) {
+            boolean notice, boolean explicitRuleRoute, boolean plainFallback) {
             this.id = id;
             this.target = target;
             this.targetId = targetId;
@@ -1120,6 +1202,7 @@ public final class QqStore {
             this.personalPlayer = personalPlayer;
             this.notice = notice;
             this.explicitRuleRoute = explicitRuleRoute;
+            this.plainFallback = plainFallback;
         }
     }
 
@@ -1137,9 +1220,10 @@ public final class QqStore {
         final long started;
         final Long recovered;
         final long ruleId;
+        final boolean removed;
 
         Incident(long id, UUID machineId, String name, int dimension, int x, int y, int z, FaultObservation.Kind kind,
-            String detail, long started, Long recovered, long ruleId) {
+            String detail, long started, Long recovered, long ruleId, boolean removed) {
             this.id = id;
             this.machineId = machineId;
             this.name = name;
@@ -1152,6 +1236,7 @@ public final class QqStore {
             this.started = started;
             this.recovered = recovered;
             this.ruleId = ruleId;
+            this.removed = removed;
         }
     }
 

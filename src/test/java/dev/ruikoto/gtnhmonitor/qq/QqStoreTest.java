@@ -479,6 +479,7 @@ class QqStoreTest {
             QqStore.Work fallback = claim(c, config, Collections.emptySet(), START + 10002);
             assertEquals(Target.Kind.GROUP, fallback.target.kind);
             assertEquals(group, fallback.targetId);
+            assertTrue(fallback.content.startsWith("## 🔴 机器故障 · 电力不足"));
             QqStore.finish(c, config.appId, fallback, state(SendResult.State.SENT), START + 10003);
 
             UUID second = UUID.randomUUID();
@@ -492,7 +493,10 @@ class QqStoreTest {
             assertNotNull(recovery);
             assertEquals("RECOVERY", recovery.operation);
             assertEquals(original.target.openId, recovery.target.openId);
-            assertTrue(recovery.content.contains("恢复"));
+            assertFalse(recovery.markdown());
+            assertTrue(recovery.content.contains("北京时间"));
+            assertTrue(recovery.content.contains("持续 11 秒"), recovery.content);
+            assertTrue(recovery.content.endsWith("/gtmon tp " + second));
         }
     }
 
@@ -505,6 +509,8 @@ class QqStoreTest {
             record(c, config, 1, MACHINE, START + 500, RECOVERED);
             QqStore.Work aggregate = claim(c, config, Collections.emptySet(), START + 10000);
             assertTrue(aggregate.content.contains("短时故障已恢复"));
+            assertTrue(aggregate.content.contains("发生 02月02日 10:40:00"));
+            assertTrue(aggregate.content.contains("已恢复 02月02日 10:40:00 · 持续 不足 1 秒"));
             QqStore.finish(c, config.appId, aggregate, state(SendResult.State.SENT), START + 10001);
             assertNull(claim(c, config, Collections.emptySet(), START + 10002));
             assertEquals(1, QqStore.deliveries(c, 1).size());
@@ -633,6 +639,144 @@ class QqStoreTest {
     }
 
     @Test
+    void fallbackUsesSeparateQuotaAndStaysPlainAfterRetryAndRestart() throws Exception {
+        QqConfig config = new QqConfig(true, "1234", "fake_secret", "测试服", QqConfig.Route.GROUP_ONLY,
+            600, 10, true, 1, 1, EnumSet.of(ELECTRIC_POWER_LOSS), 30);
+        Set<UUID> offline = Collections.emptySet();
+        String spoof = "/gtmon tp " + new UUID(0, 2);
+        long delivery;
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            assertTrue(recordCustom(c, config, 1, 1, null, "GROUP_ONLY", true, true, offline, spoof, START));
+            QqStore.Work first = claim(c, config, offline, START + 10000);
+            delivery = first.id;
+            assertTrue(first.markdown());
+            assertTrue(first.content.contains("\n规则：／gtmon tp "));
+            assertEquals(first.content.indexOf("\n/gtmon tp "), first.content.lastIndexOf("\n/gtmon tp "));
+            assertTrue(first.content.endsWith("\n/gtmon tp " + MACHINE));
+            QqStore.finish(c, config.appId, first, markdownRejection(), START + 10001);
+            assertNull(claim(c, config, offline, START + 10002));
+            QqStore.Work plain = claim(c, config, offline, START + 70000);
+            assertEquals(delivery, plain.id);
+            assertFalse(plain.markdown());
+            assertFalse(plain.content.contains("**"));
+            assertFalse(plain.content.contains(spoof));
+            assertTrue(plain.content.endsWith("\n/gtmon tp " + MACHINE));
+            QqStore.finish(c, config.appId, plain, state(SendResult.State.RETRY), START + 70001);
+        }
+        try (Connection c = database()) {
+            QqStore.recoverInterrupted(c, config.appId);
+            assertNull(claim(c, config, offline, START + 129999));
+            QqStore.Work retry = claim(c, config, offline, START + 130000);
+            assertEquals(delivery, retry.id);
+            assertFalse(retry.markdown());
+            QqStore.finish(c, config.appId, retry, markdownRejection(), START + 130001);
+            assertNull(claim(c, config, offline, START + 190000));
+            assertEquals("REJECTED", QqStore.deliveries(c, 1).get(0).status);
+        }
+    }
+
+    @Test
+    void pendingFallbackHonorsDisableAndExpiry() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        Set<UUID> offline = Collections.emptySet();
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            record(c, config, 1, MACHINE, START, STARTED);
+            QqStore.Work first = claim(c, config, offline, START + 10000);
+            QqStore.finish(c, config.appId, first, markdownRejection(), START + 10001);
+            QqStore.cancelPending(c, config.appId);
+            assertNull(claim(c, config, offline, START + 10002));
+            assertEquals("CANCELLED", QqStore.deliveries(c, 1).get(0).status);
+
+            record(c, config, 2, MACHINE, START + 20000, STARTED);
+            QqStore.Work second = claim(c, config, offline, START + 30000);
+            QqStore.finish(c, config.appId, second, markdownRejection(), second.expires);
+            assertEquals("EXPIRED", QqStore.deliveries(c, 2).get(0).status);
+        }
+    }
+
+    private static SendResult markdownRejection() {
+        return new SendResult(SendResult.State.REJECTED, null, "40034011", null, 0);
+    }
+
+    @Test
+    void groupNotificationShowsBeijingMidnightAndStandaloneCommand() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        long at = java.time.Instant.parse("2026-12-12T15:59:59Z").toEpochMilli();
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            record(c, config, 1, MACHINE, at, STARTED);
+            record(c, config, 1, MACHINE, at + 3000, RECOVERED);
+            QqStore.Work work = claim(c, config, Collections.emptySet(), at + 10000);
+            assertTrue(work.content.startsWith("## 🟡 短时故障已恢复\n测试服 · 北京时间"));
+            assertTrue(work.content.contains("**研磨机 · 电力不足**"));
+            assertTrue(work.content.contains("发生 12月12日 23:59:59"));
+            assertTrue(work.content.contains("已恢复 12月13日 00:00:02 · 持续 3 秒"));
+            assertTrue(work.content.endsWith("\n/gtmon tp " + MACHINE));
+            assertTrue(work.markdown());
+        }
+    }
+
+    @Test
+    void longNoticesKeepEachCommandWithItsMachineAndNeutralizeMarkup() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        Set<UUID> offline = Collections.emptySet();
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            String longText = String.join("", Collections.nCopies(80, "🔧"));
+            for (int i = 1; i <= 8; i++) {
+                QqFault fault = new QqFault(i, new UUID(0, i), "机器" + i + "**\n" + longText, 0, i, 64, -9,
+                    FaultObservation.Kind.STOPPED_RUNNING, STARTED, START, true, "[提醒](链接)" + longText);
+                assertTrue(QqStore.recordCustomAlert(c, config, fault, START, true, i, null, "GROUP_ONLY",
+                    true, true, offline));
+            }
+            QqStore.Work work = claim(c, config, offline, START + 10000);
+            assertTrue(work.content.length() <= 2000);
+            assertFalse(work.content.contains("[提醒]"));
+            assertTrue(work.content.contains("机器1＊＊"));
+            String[] blocks = work.content.split("\n\n");
+            assertEquals(9, blocks.length);
+            for (int i = 1; i <= 8; i++) {
+                assertTrue(blocks[i].contains("机器" + i));
+                assertTrue(blocks[i].endsWith("\n/gtmon tp " + new UUID(0, i)));
+            }
+        }
+    }
+
+    @Test
+    void nativeFaultRemovedWhileQueuedOmitsTeleport() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            record(c, config, 1, MACHINE, START, STARTED);
+            QqStore.removeFault(c, 1);
+            QqStore.Work work = claim(c, config, Collections.emptySet(), START + 10000);
+            assertTrue(work.content.contains("机器已移除"));
+            assertFalse(work.content.contains("/gtmon tp"));
+        }
+    }
+
+    @Test
+    void removedMachineHasNoCommandAndUnloadedChunkExplainsPrerequisite() throws Exception {
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        Set<UUID> offline = Collections.emptySet();
+        try (Connection c = database()) {
+            registerGroup(c, config.appId);
+            UUID unloaded = UUID.randomUUID();
+            QqStore.recordCustomAlert(c, config, new QqFault(1, MACHINE, "研磨机", 0, 1, 64, 2,
+                FaultObservation.Kind.MACHINE_REMOVED, STARTED, START), START, true, 1, null, "GROUP_ONLY",
+                true, true, offline);
+            QqStore.recordCustomAlert(c, config, new QqFault(2, unloaded, "电炉", 0, 3, 64, 4,
+                FaultObservation.Kind.CHUNK_UNLOADED, STARTED, START), START, true, 2, null, "GROUP_ONLY",
+                true, true, offline);
+            QqStore.Work work = claim(c, config, offline, START + 10000);
+            assertFalse(work.content.contains(MACHINE.toString()));
+            assertTrue(work.content.contains("区块加载后可传送\n/gtmon tp " + unloaded));
+        }
+    }
+
+    @Test
     void maintenanceFaultAlertIncludesMissingToolDetailAndOmitsItOnRecovery() throws Exception {
         QqConfig cfg = new QqConfig(true, "1234", "fake_secret", "测试服", QqConfig.Route.GROUP_ONLY,
             600, 10, true, 20, 10, EnumSet.of(FaultObservation.Kind.MAINTENANCE_FAILURE), 30);
@@ -645,7 +789,7 @@ class QqStoreTest {
             });
             QqStore.Work alert = claim(c, cfg, Collections.emptySet(), START + 10000);
             assertNotNull(alert);
-            assertTrue(alert.content.contains("工业高炉 · 维护故障（缺 2 项：扳手、焊锡）"), alert.content);
+            assertTrue(alert.content.contains("工业高炉**\n详情：缺 2 项：扳手、焊锡"), alert.content);
             QqStore.finish(c, cfg.appId, alert, state(SendResult.State.SENT), START + 10001);
 
             QqStore.inTransaction(c, tx -> {
@@ -656,7 +800,7 @@ class QqStoreTest {
             QqStore.Work recovery = claim(c, cfg, Collections.emptySet(), START + 30000);
             assertNotNull(recovery);
             assertEquals("RECOVERY", recovery.operation);
-            assertTrue(recovery.content.contains("工业高炉 · 维护故障 · 维度 0"), recovery.content);
+            assertTrue(recovery.content.contains("工业高炉 · 维护故障**\n📍 主世界 · 维度 0"), recovery.content);
             assertFalse(recovery.content.contains("缺 2 项"), recovery.content);
         }
     }
@@ -680,7 +824,7 @@ class QqStoreTest {
                 FaultObservation.Kind.MAINTENANCE_FAILURE, "缺 2 项：焊锡、撬棍", true));
             QqStore.Work first = monitor.execute(tx -> claim(tx, config, Collections.emptySet(), START + 10000));
             assertNotNull(first);
-            assertTrue(first.content.contains("维护故障（缺 2 项：焊锡、撬棍）"), first.content);
+            assertTrue(first.content.contains("工业高炉**\n详情：缺 2 项：焊锡、撬棍"), first.content);
             monitor.execute(tx -> {
                 QqStore.finish(tx, config.appId, first, state(SendResult.State.RETRY), START + 10001);
                 return null;
@@ -691,7 +835,7 @@ class QqStoreTest {
             QqStore.Work retry = monitor.execute(tx -> claim(tx, config, Collections.emptySet(), START + 12001));
             assertNotNull(retry);
             assertEquals(first.id, retry.id);
-            assertTrue(retry.content.contains("维护故障（缺 1 项：撬棍）"), retry.content);
+            assertTrue(retry.content.contains("工业高炉**\n详情：缺 1 项：撬棍"), retry.content);
         }
     }
 

@@ -10,7 +10,12 @@ interface QqTransport {
 
     String token(long now) throws IOException;
 
-    SendResult send(Target target, String content, String replyTo, long now);
+    default SendResult send(Target target, String content, String replyTo, long now) {
+        return send(target, content, replyTo, now, false);
+    }
+
+    /** 每次只发送一种格式，降级由投递队列重新领取并计入限流。 */
+    SendResult send(Target target, String content, String replyTo, long now, boolean markdown);
 
     Socket connect(URI address, Listener listener);
 
@@ -77,6 +82,11 @@ interface QqTransport {
         final String platformCode;
         final String traceId;
         final long retryAfterMillis;
+
+        boolean markdownRejected() {
+            return state == State.REJECTED && ("304036".equals(platformCode) || "40034127".equals(platformCode)
+                || "40034011".equals(platformCode) || "40034124".equals(platformCode));
+        }
 
         SendResult(State state, String messageId, String platformCode, String traceId, long retryAfterMillis) {
             this.state = state;

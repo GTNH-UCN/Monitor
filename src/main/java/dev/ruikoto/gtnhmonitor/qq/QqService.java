@@ -629,7 +629,7 @@ public final class QqService implements AutoCloseable {
         if (now < work.expires && !closing && faultSendingEnabled) {
             // 开始发送后如果调用失败则按送达未知记录。未调用发送时保留 null，归还领取占用的配额。
             sendResult = new SendResult(SendResult.State.DELIVERY_UNKNOWN, null, "client_error", null, 0);
-            sendResult = transport.send(work.target, work.content, null, now);
+            sendResult = transport.send(work.target, work.content, null, now, work.markdown());
         }
         flushResult(time.getAsLong());
     }
