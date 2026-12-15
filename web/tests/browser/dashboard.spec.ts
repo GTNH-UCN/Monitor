@@ -242,6 +242,26 @@ test('会话失效后只应用迟到的全局隐藏配置', async ({ page }) => 
   await expect(personalCard).toBeVisible()
 })
 
+test('能耗流向换号后立即按新账号的个人隐藏规则汇总', async ({ page }) => {
+  await mockMonitor(page)
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '能耗流向', exact: true }).click()
+  await page.getByRole('button', { name: '蒸汽', exact: true }).click()
+  await expect(page.locator('.consumer')).toHaveCount(1)
+
+  await page.route('**/api/v1/auth/me', route => route.fulfill({ json: {
+    accountId: 'second', username: 'Beth', role: 'viewer', csrfToken: 'second-token', playerId: 'player2', qqBound: true,
+  } }))
+  await page.route('**/api/v1/hidden', route => route.fulfill({ json: {
+    globalModels: [], personal: [{ id: 1, scope: 'MACHINE', targetKey: machine.machineId }],
+  } }))
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Beth', exact: true })).toBeVisible()
+  await expect(page.locator('.energy header')).toContainText('0 种 · 0 台')
+  await expect(page.locator('.consumer')).toHaveCount(0)
+})
+
 test('会话读取失败后保留原个人隐藏规则，直到同一账号重新确认', async ({ page }) => {
   await mockMonitor(page)
   await page.goto('/')

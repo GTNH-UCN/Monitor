@@ -1050,7 +1050,8 @@ async function refresh(forceMeta = true) {
   }
   pollError.value = cycleError
   if (fetchMeta && metaOk) lastMetaRefreshAt = nowMs
-  if (tab.value !== page || changedAccount && user.value && (page === 'machines' || page === 'rules' || page === 'settings')) {
+  if (tab.value !== page || changedAccount && user.value
+    && (page === 'machines' || page === 'flow' || page === 'rules' || page === 'settings')) {
     void refresh(true)
     return
   }
