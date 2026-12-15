@@ -347,7 +347,7 @@ public final class MachineTracker implements AutoCloseable {
 
     private Tracked findForProgress(BaseMetaTileEntity tile) {
         Tracked tracked = byTile.get(tile);
-        if (tracked != null) return tracked;
+        if (tracked != null) return tracked.metaId == tile.getMetaTileID() ? tracked : findOrAdd(tile, false);
         UUID previous = ((TrackedMachineIdentity) tile).gtnhmonitor$getId();
         if (previous == null || (faultsRestored.getAsBoolean() && storedFaults.apply(previous).isEmpty())) {
             MachineSnapshot prior = pendingMachine(tile);

@@ -794,7 +794,7 @@ final class MonitorRuntime implements AutoCloseable {
                         if (live.containsKey(snapshot.machineId) || missing.containsKey(snapshot.machineId)) continue;
                         if (snapshot.availability != MachineSnapshot.Availability.REMOVED) {
                             UUID current = occupants.putIfAbsent(new Position(snapshot), snapshot.machineId);
-                            if (current != null) {
+                            if (current != null && !current.equals(snapshot.machineId)) {
                                 deferReplacement(current, snapshot.machineId);
                                 continue;
                             }
@@ -1275,13 +1275,16 @@ final class MonitorRuntime implements AutoCloseable {
                     for (FaultWrite write : queued.getOrDefault(snapshot.machineId, Collections.emptyList())) {
                         recordFault(db, cfg, now, gapThreshold, write, chat);
                     }
-                    if (!MachineIdentities.archive(sql, snapshot, now)) rejected.add(snapshot.machineId);
+                    if (!MachineIdentities.archive(sql, snapshot, db.runId(), now)) rejected.add(snapshot.machineId);
                 }
             }
             db.recordSnapshots(batch.subList(start, batch.size()), gapThreshold);
             IdentityCache refreshed = new IdentityCache(sql, worldId);
             refreshed.aliases.forEach((old, current) -> {
-                if (!aliases.containsKey(old)) changes.put(old, current);
+                // 同批换号后又确认空位时，历史仍归属于最终 UUID，但通知和活动状态必须撤销。
+                if (!aliases.containsKey(old)) {
+                    changes.put(old, current != null && refreshed.aliases.containsKey(current) ? null : current);
+                }
             });
             if (!changes.isEmpty()) active.putAll(MonitorHistory.activeKinds(sql, worldId));
             // 扫描证据过期时保留最新持久快照，不能把未确认的归档当作成功。

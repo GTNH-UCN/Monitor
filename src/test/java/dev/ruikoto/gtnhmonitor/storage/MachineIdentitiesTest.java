@@ -17,6 +17,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -210,11 +211,11 @@ class MachineIdentitiesTest {
             sql.execute("INSERT INTO alert_rule_targets VALUES(1,'" + a + "','旧'),(1,'" + b + "','保留'),"
                 + "(1,'" + c + "','换型'),(2,'" + a + "','旧'),(4,'" + a + "','型号')");
             sql.execute("CREATE TRIGGER reject_archive BEFORE DELETE ON alert_rules BEGIN SELECT raise(ABORT,'test'); END");
-            assertThrows(SQLException.class, () -> MachineIdentities.archive(db, old, 10));
+            assertThrows(SQLException.class, () -> MachineIdentities.archive(db, old, 11, 10));
             assertEquals(0, count(sql, "SELECT count(*) FROM machine_identity"));
             assertEquals(5, count(sql, "SELECT count(*) FROM alert_rule_targets"));
             sql.execute("DROP TRIGGER reject_archive");
-            assertTrue(MachineIdentities.archive(db, old, 10));
+            assertTrue(MachineIdentities.archive(db, old, 11, 10));
             assertEquals(2, count(sql, "SELECT count(*) FROM alert_rules"));
             assertEquals(1, count(sql, "SELECT count(*) FROM alert_rules WHERE id=1 AND target_key='" + b
                 + "' AND target_label='保留 等 2 项' AND trigger_at=0"));
@@ -273,6 +274,21 @@ class MachineIdentitiesTest {
     }
 
     @Test
+    void clockRollbackStillAllowsConfirmedUnloadInSameRunOnly() throws Exception {
+        try (Connection db = database()) {
+            MachineSnapshot first = machine(5, 22, 1000, LOADED);
+            MachineSnapshot unloaded = first.withAvailability(Availability.UNLOADED, 900, 1001, 20);
+            new SnapshotHistory(db).record(Arrays.asList(first, unloaded), 11, 100, true);
+            assertFalse(MachineIdentities.archive(db, unloaded, 12, 1001));
+            assertTrue(MachineIdentities.archive(db, unloaded, 11, 1001));
+            MachineSnapshot rebuilt = machine(5, 22, 1002, LOADED);
+            new SnapshotHistory(db).record(Collections.singletonList(rebuilt), 12, 100, true);
+            assertEquals(0, MachineIdentities.reconcile(db, 1003));
+            assertEquals(first.machineId, MonitorHistory.canonicalId(db, first.machineId));
+        }
+    }
+
+    @Test
     void archiveRejectsStaleObservationsAndRemovalTemporarilyReservesPurgedIds() throws Exception {
         try (Connection db = database(); Statement sql = db.createStatement()) {
             MachineSnapshot old = machine(3, 3, 10, LOADED);
@@ -280,9 +296,9 @@ class MachineIdentitiesTest {
             MachineSnapshot removed = machine(4, 4, 30, REMOVED);
             SnapshotHistory history = new SnapshotHistory(db);
             history.record(Arrays.asList(last, removed), 11, 100, false);
-            assertFalse(MachineIdentities.archive(db, old, 30));
-            assertTrue(MachineIdentities.archive(db, last, 30));
-            assertFalse(MachineIdentities.archive(db, last, 31));
+            assertFalse(MachineIdentities.archive(db, old, 11, 30));
+            assertTrue(MachineIdentities.archive(db, last, 11, 30));
+            assertFalse(MachineIdentities.archive(db, last, 11, 31));
             sql.execute("DELETE FROM machines WHERE availability='REMOVED'");
             Map<UUID, UUID> retired = MachineIdentities.aliases(db, world);
             assertEquals(2, retired.size());

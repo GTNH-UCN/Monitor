@@ -347,6 +347,32 @@ class MonitorRuntimeTest {
     }
 
     @Test
+    void archiveAfterRekeyInOneBatchCancelsQueuedNativeAlertsButKeepsHistory() throws Exception {
+        Path server = Files.createDirectory(base.resolve("archive-notify"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot old = machine(world, 1, now);
+        MachineSnapshot next = machine(world, 1, now).withAvailability(Availability.UNLOADED, now + 1, 10, 2);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.publish(old);
+            runtime.fault(old, new FaultObservation(old.machineId, 4, 1, now, FaultObservation.Change.STARTED,
+                FaultObservation.Kind.ELECTRIC_POWER_LOSS, "power_loss"));
+            runtime.publish(next);
+            runtime.archiveMissing(next);
+            runStorageTick(runtime, now + 2);
+            assertNull(runtime.storageError());
+            assertEquals(next.machineId, runtime.currentId(old.machineId));
+            assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
+            assertTrue(runtime.openKinds(next.machineId).isEmpty());
+            assertTrue(runtime.read(sql -> MonitorHistory.activeKinds(sql, world)).isEmpty());
+        }
+    }
+
+    @Test
     void rejectedArchiveRestoresTheMoreRecentPersistedSnapshot() throws Exception {
         Path server = Files.createDirectory(base.resolve("identity-stale"));
         Path config = server.resolve("gtnhmonitor.json");

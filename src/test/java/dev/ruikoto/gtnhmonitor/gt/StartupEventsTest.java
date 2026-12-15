@@ -68,6 +68,18 @@ class StartupEventsTest {
     }
 
     @Test
+    void replacingMetaInPlaceDoesNotSuppressTheNewMachinesFirstFault() {
+        buffer.fault(tile, 21, 1, 201, Change.STARTED, Kind.ELECTRIC_POWER_LOSS, "power", false);
+        buffer.fault(tile, 22, 2, 202, Change.STARTED, Kind.ELECTRIC_POWER_LOSS, "power", false);
+        assertNull(buffer.poll().tile());
+        assertTrue(buffer.pending(tile));
+        buffer.recipe(tile, 21, 3, 203, recipe, 1);
+        assertNull(buffer.poll().tile());
+        assertSame(tile, buffer.poll().tile());
+        assertFalse(buffer.pending(tile));
+    }
+
+    @Test
     void interruptsOnlyTheAffectedTileAndKeepsOrderingDuringReplay() {
         Object other = new Object();
         buffer.interruptRecipe(tile);

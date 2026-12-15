@@ -160,15 +160,20 @@ final class InGameAlerts {
 
     /** 只改尚未领取的消息。已取出的消息仍按原事件编号登记送达，不重发。 */
     synchronized void reconcileIdentities(Map<UUID, UUID> changes, List<Alert> committed) {
-        enqueueAll(committed);
-        if (changes.isEmpty() || pending.isEmpty()) return;
+        if (closed) return;
+        if (changes.isEmpty()) {
+            enqueueAll(committed);
+            return;
+        }
+        // 新消息完成身份核对前绝不进入可领取队列，旧消息仍排在新消息前面。
         List<Alert> queued = new ArrayList<>();
         pending.drainTo(queued);
+        queued.addAll(committed);
         for (Alert alert : queued) {
-            if (!changes.containsKey(alert.machineId)) pending.add(alert);
+            if (!changes.containsKey(alert.machineId)) pending.offer(alert);
             else {
                 UUID current = changes.get(alert.machineId);
-                if (current != null) pending.add(new Alert(alert.incidentId, current, alert.machineName,
+                if (current != null) pending.offer(new Alert(alert.incidentId, current, alert.machineName,
                     alert.dimension, alert.x, alert.y, alert.z, alert.kind, alert.change, alert.detail,
                     alert.observedAt, alert.recipient, alert.notice, alert.ruleId));
             }

@@ -38,7 +38,18 @@ final class StartupEvents<T> {
         if (state != null) state.tail.interruptedAfter = true;
     }
 
+    private State<T> stateFor(T tile, int meta) {
+        State<T> state = states.get(tile);
+        // 原地替换 MTE 可以不经过 invalidate。旧型号事件不能参与新型号去重或在换回时复活。
+        if (state != null && state.tail.meta != meta) {
+            invalidate(tile);
+            return null;
+        }
+        return state;
+    }
+
     void recipe(T tile, int meta, long tick, long now, RecipeSnapshot recipe, int parallel) {
+        State<T> state = stateFor(tile, meta);
         if (recipe == null || events.size() >= MAX_EVENTS) {
             interruptRecipe(tile);
             gaps.accept(now, true);
@@ -52,7 +63,7 @@ final class StartupEvents<T> {
             gaps.accept(now, true);
             return;
         }
-        State<T> state = states.computeIfAbsent(tile, State::new);
+        if (state == null) state = states.computeIfAbsent(tile, State::new);
         state.tail = new Event<>(state, meta, tick, now, recipe, parallel, null, null, null, false, (int) cost);
         events.addLast(state.tail);
         bytes += (int) cost;
@@ -68,7 +79,7 @@ final class StartupEvents<T> {
     }
 
     void fault(T tile, int meta, long tick, long now, Change change, Kind kind, String reason, boolean preserve) {
-        State<T> state = states.get(tile);
+        State<T> state = stateFor(tile, meta);
         // 正常扣能和推进每 tick 都会触发，连续同一信号仅保留首个边沿。
         if (state != null && state.change == change && state.kind == kind && state.preserve == preserve) return;
         long cost = textSize(reason);

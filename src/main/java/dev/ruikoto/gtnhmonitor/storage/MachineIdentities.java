@@ -75,15 +75,21 @@ public final class MachineIdentities {
     }
 
     /** 仅在区块已完成扫描且原位置为空时调用。位置已变更或已有新观测时忽略过期请求。 */
-    public static boolean archive(Connection connection, MachineSnapshot old, long now) throws SQLException {
+    public static boolean archive(Connection connection, MachineSnapshot old, long runId, long now) throws SQLException {
         return MonitorDatabase.transact(connection, () -> {
+            // 同一运行内按序号识别卸载快照。时钟回拨时 observed_at 会被钳制到上次时间。
+            // 旧运行恢复的 UNKNOWN 仍需比对数据库中的原始时间，避免误认跨轮重复的序号。
             try (PreparedStatement query = connection.prepareStatement(CANDIDATES + AT_POSITION
-                + " AND machine_id=? AND meta_id=? AND observed_at=? AND sequence=? AND availability<>'REMOVED'")) {
+                + " AND machine_id=? AND meta_id=? AND sequence=? AND availability<>'REMOVED'"
+                + " AND (observed_at=? OR (run_id=? AND availability='UNLOADED' AND observed_at>?))")) {
                 bindPosition(query, old, 1);
                 query.setString(6, old.machineId.toString());
                 query.setInt(7, old.metaId);
-                query.setLong(8, old.observedAt);
-                query.setLong(9, old.sequence);
+                query.setLong(8, old.sequence);
+                query.setLong(9, old.observedAt);
+                if (old.availability == MachineSnapshot.Availability.UNLOADED) query.setLong(10, runId);
+                else query.setNull(10, java.sql.Types.INTEGER);
+                query.setLong(11, old.observedAt);
                 try (ResultSet rows = query.executeQuery()) {
                     if (!rows.next()) return false;
                 }
