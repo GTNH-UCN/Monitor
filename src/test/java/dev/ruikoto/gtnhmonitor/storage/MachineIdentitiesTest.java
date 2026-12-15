@@ -124,7 +124,7 @@ class MachineIdentitiesTest {
             MachineSnapshot latest = machine(7, 22, 42, LOADED);
             new SnapshotHistory(db).record(Arrays.asList(stale, removed, latest), 11, 100, false);
             sql.execute("DELETE FROM machines WHERE availability='REMOVED'");
-            assertEquals(1, MachineIdentities.reconcilePosition(db, latest, 100));
+            assertEquals(1, MachineIdentities.reconcilePosition(db, latest, 100, 5_000));
             assertEquals(1, count(sql, "SELECT count(*) FROM machine_identity WHERE reason='DISMANTLED'"));
             assertEquals(0, count(sql, "SELECT count(*) FROM machine_identity WHERE current_id IS NOT NULL"));
         }
@@ -137,7 +137,7 @@ class MachineIdentitiesTest {
         long now = SnapshotHistory.DAY + 31;
         try (MonitorDatabase db = MonitorDatabase.open(directory.resolve("test.db"), 1)) {
             db.recordSnapshots(Arrays.asList(a, b), 5000);
-            db.execute(sql -> MachineIdentities.reconcilePosition(sql, b, 21));
+            db.execute(sql -> MachineIdentities.reconcilePosition(sql, b, 21, 5_000));
             db.recordSnapshot(b.withAvailability(REMOVED, 30, 30, 30));
             db.maintenance(now, 7, 30, 512L << 20);
             db.execute(sql -> {
@@ -219,7 +219,7 @@ class MachineIdentitiesTest {
             assertEquals(2, count(sql, "SELECT count(*) FROM alert_rules"));
             assertEquals(1, count(sql, "SELECT count(*) FROM alert_rules WHERE id=1 AND target_key='" + b
                 + "' AND target_label='保留 等 2 项' AND trigger_at=0"));
-            assertEquals(1, MachineIdentities.reconcilePosition(db, newer, 11));
+            assertEquals(1, MachineIdentities.reconcilePosition(db, newer, 11, 5_000));
             assertEquals(1, count(sql, "SELECT count(*) FROM alert_rules WHERE id=1 AND target_label='保留'"));
             // 已经升级的数据库可能仍留有归档前的规则；启动核对必须在没有新冲突时也能修复。
             sql.execute(insert + " VALUES(5,'stale','MACHINE','" + a + "','STOPPED_RUNNING','a','a',10)");
@@ -253,13 +253,13 @@ class MachineIdentitiesTest {
                 + " VALUES(1,'test','MACHINE','" + old + "','STOPPED_RUNNING','a','a',10)");
             sql.execute("INSERT INTO alert_rule_targets VALUES(1,'" + old + "','old'),(1,'" + current + "','new')");
             sql.execute("CREATE TRIGGER fail_move BEFORE UPDATE ON alert_rules BEGIN SELECT raise(ABORT,'test'); END");
-            assertThrows(SQLException.class, () -> MachineIdentities.reconcilePosition(db, b, 100));
+            assertThrows(SQLException.class, () -> MachineIdentities.reconcilePosition(db, b, 100, 5_000));
             assertEquals(2, count(sql, "SELECT count(*) FROM favorites"));
             assertEquals(0, count(sql, "SELECT count(*) FROM machine_identity"));
             sql.execute("DROP TRIGGER fail_move");
-            assertEquals(1, MachineIdentities.reconcilePosition(db, b, 100));
+            assertEquals(1, MachineIdentities.reconcilePosition(db, b, 100, 5_000));
             history.record(Arrays.asList(c), 12, 100, true);
-            assertEquals(1, MachineIdentities.reconcilePosition(db, c, 101));
+            assertEquals(1, MachineIdentities.reconcilePosition(db, c, 101, 5_000));
             assertEquals(c.machineId, MachineIdentities.aliases(db, world).get(a.machineId));
             assertEquals(c.machineId, MachineIdentities.aliases(db, world).get(b.machineId));
             assertEquals(1, count(sql, "SELECT count(*) FROM machine_labels WHERE machine_id='" + c.machineId
@@ -270,6 +270,22 @@ class MachineIdentitiesTest {
             assertEquals(1, count(sql, "SELECT count(*) FROM alert_rule_targets"));
             assertEquals(1, count(sql, "SELECT count(*) FROM alert_rules a JOIN alert_rule_targets t"
                 + " ON a.target_key=t.target_key WHERE a.target_key='" + c.machineId + "' AND a.target_label='new'"));
+        }
+    }
+
+    @Test
+    void rekeyInOneRunUsesTheCurrentSamplingThresholdAndPriorAvailability() throws Exception {
+        try (Connection db = database()) {
+            SnapshotHistory history = new SnapshotHistory(db);
+            for (int x = 0; x < 3; x++) {
+                MachineSnapshot old = machine(x, 22, 100, x == 2 ? LOADED : Availability.UNLOADED);
+                MachineSnapshot current = machine(x, 22, x == 0 ? 10100 : 10101, LOADED);
+                history.record(Arrays.asList(old, current), 11, 10_000, true);
+                assertEquals(1, MachineIdentities.reconcilePosition(db, current, 11000, 10_000));
+                List<MonitorHistory.Gap> gaps = MonitorHistory.history(db, current.machineId, 1, 11000, 10, null, null).gaps;
+                assertEquals(x == 0 ? 0 : 1, gaps.size());
+                if (x != 0) assertEquals(x == 1 ? "chunk_unloaded" : "sampling_gap", gaps.get(0).reason);
+            }
         }
     }
 

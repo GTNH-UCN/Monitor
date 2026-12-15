@@ -62,7 +62,8 @@ public final class MachineIdentities {
     public static int reconcile(Connection connection, long now) throws SQLException {
         return MonitorDatabase.transact(connection, () -> {
             // 首次导入的历史证据可能已有数月，必须先参与本轮核对。
-            int changes = reconcileRows(connection, null, now);
+            // 旧运行未保存采样配置。仅标记超过允许的最大采样间隔的同轮缺口。
+            int changes = reconcileRows(connection, null, now, 60_000L);
             update(connection, "DELETE FROM machine_identity WHERE reason='REMOVED' AND recorded_at<?"
                 + " AND NOT EXISTS(SELECT 1 FROM machines WHERE machine_id=old_id)", now - 30L * SnapshotHistory.DAY);
             return changes;
@@ -70,8 +71,9 @@ public final class MachineIdentities {
     }
 
     /** 位置的实际占用发生变化后，在快照写入事务内复核。 */
-    public static int reconcilePosition(Connection connection, MachineSnapshot snapshot, long now) throws SQLException {
-        return MonitorDatabase.transact(connection, () -> reconcileRows(connection, snapshot, now));
+    public static int reconcilePosition(Connection connection, MachineSnapshot snapshot, long now, long gapThreshold)
+        throws SQLException {
+        return MonitorDatabase.transact(connection, () -> reconcileRows(connection, snapshot, now, gapThreshold));
     }
 
     /** 仅在区块已完成扫描且原位置为空时调用。位置已变更或已有新观测时忽略过期请求。 */
@@ -109,7 +111,8 @@ public final class MachineIdentities {
         query.setInt(start + 4, snapshot.z);
     }
 
-    private static int reconcileRows(Connection connection, MachineSnapshot position, long now) throws SQLException {
+    private static int reconcileRows(Connection connection, MachineSnapshot position, long now, long gapThreshold)
+        throws SQLException {
         // 先关闭游标再改身份表，避免遍历时 NOT EXISTS 的结果变化。只暂存冲突，不复制历史快照。
         List<Decision> decisions = new ArrayList<>();
         String where = position == null ? "" : AT_POSITION;
@@ -159,10 +162,13 @@ public final class MachineIdentities {
                 // 历史映射扁平化到最新身份，停采区间只跨相邻两代，不能盖住中间机器的正常采样。
                 if (decision.current != null) {
                     update(connection, "INSERT INTO data_gaps(machine_id,from_at,to_at,reason)"
-                        + " SELECT a.machine_id,a.observed_at,b.first_seen,'server_restart' FROM machines a,machines b"
-                        + " WHERE a.machine_id=? AND b.machine_id=? AND a.observed_at<b.first_seen"
-                        + " AND EXISTS(SELECT 1 FROM server_runs r WHERE r.id>a.run_id AND r.id<=b.run_id"
-                        + " AND r.started_at<=b.first_seen)", decision.old, decision.adjacent);
+                        + " SELECT machine_id,observed_at,first_seen,CASE WHEN restarted THEN 'server_restart'"
+                        + " WHEN availability='UNLOADED' THEN 'chunk_unloaded' ELSE 'sampling_gap' END"
+                        + " FROM (SELECT a.machine_id,a.observed_at,a.availability,b.first_seen,"
+                        + " EXISTS(SELECT 1 FROM server_runs r WHERE r.id>a.run_id AND r.id<=b.run_id"
+                        + " AND r.started_at<=b.first_seen) AS restarted FROM machines a,machines b"
+                        + " WHERE a.machine_id=? AND b.machine_id=? AND a.observed_at<b.first_seen)"
+                        + " WHERE restarted OR first_seen-observed_at>?", decision.old, decision.adjacent, gapThreshold);
                 }
                 writer.retire(decision.old, decision.current, decision.reason);
                 targets.put(decision.old, decision.current);

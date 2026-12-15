@@ -158,7 +158,7 @@ class MachineBatchApiTest {
                 // 仅写入数据库，模拟请求开始时仍使用旧映射的情况。
                 MonitorRuntime.await(runtime.write(sql -> {
                     runtime.ensureRuleMachine(snapshot);
-                    if (id.equals(current)) assertEquals(1, MachineIdentities.reconcilePosition(sql, snapshot, now + seq));
+                    if (id.equals(current)) assertEquals(1, MachineIdentities.reconcilePosition(sql, snapshot, now + seq, 5_000));
                     return null;
                 }));
                 if (id.equals(old)) {

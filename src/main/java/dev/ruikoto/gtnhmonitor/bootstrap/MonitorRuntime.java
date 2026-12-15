@@ -1269,7 +1269,7 @@ final class MonitorRuntime implements AutoCloseable {
                     for (FaultWrite write : queued.getOrDefault(prior, Collections.emptyList())) {
                         recordFault(db, cfg, now, gapThreshold, write, chat);
                     }
-                    MachineIdentities.reconcilePosition(sql, snapshot, now);
+                    MachineIdentities.reconcilePosition(sql, snapshot, now, gapThreshold);
                 }
                 if (archive != null) {
                     for (FaultWrite write : queued.getOrDefault(snapshot.machineId, Collections.emptyList())) {
