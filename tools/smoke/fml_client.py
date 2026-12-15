@@ -81,14 +81,20 @@ def handshake(connection: socket.socket, port: int, next_state: int) -> None:
 
 
 def installed_mods(port: int) -> dict[str, str]:
-    with socket.create_connection((HOST, port), timeout=20) as connection, connection.makefile("rb") as stream:
-        handshake(connection, port, 1)
-        send(connection, 0)
-        packet, payload = receive(stream)
-        if packet != 0:
-            raise RuntimeError(f"预期 Minecraft 状态包，实际收到 {packet:#x}")
-        status = json.loads(read_string(payload))
-    information = status.get("modinfo") or {}
+    # Monitor 数据库就绪后，FML 可能还未将模组清单发布到服务端状态包。
+    deadline = time.monotonic() + 10
+    while True:
+        with socket.create_connection((HOST, port), timeout=20) as connection, connection.makefile("rb") as stream:
+            handshake(connection, port, 1)
+            send(connection, 0)
+            packet, payload = receive(stream)
+            if packet != 0:
+                raise RuntimeError(f"预期 Minecraft 状态包，实际收到 {packet:#x}")
+            status = json.loads(read_string(payload))
+        information = status.get("modinfo") or {}
+        if information or time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
     if information.get("type") != "FML":
         raise RuntimeError("服务端状态没有公布 FML 模组清单")
     mods = {entry["modid"]: str(entry["version"]) for entry in information.get("modList", [])}

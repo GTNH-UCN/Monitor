@@ -31,6 +31,38 @@ class CustomAlertEvaluatorTest {
     Path base;
 
     @Test
+    void indexesOverlappingMachineAndModelRulesInOrderAndRetriesOnlyOncePerPass() throws Exception {
+        UUID id = UUID.randomUUID();
+        MachineSnapshot machine = snap(id, UUID.randomUUID(), 1140, Availability.LOADED, Activity.IDLE, null, 1_000);
+        Map<UUID, MachineSnapshot> live = Collections.singletonMap(id, machine);
+        List<MonitorHistory.AlertRule> rules = new ArrayList<>();
+        UUID actor = UUID.randomUUID();
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("indexed-alerts.db"), 1_000)) {
+            db.recordSnapshot(machine);
+            rules.add(db.execute(c -> MonitorHistory.createAlertRule(c, "交叉目标", "MODEL",
+                Arrays.asList(new MonitorHistory.AlertRuleTarget("meta:1140", null),
+                    new MonitorHistory.AlertRuleTarget("class:GtMachine", null)),
+                "PROLONGED_IDLE", 0, null, true, true, actor, 1_000)));
+            rules.add(db.execute(c -> MonitorHistory.createAlertRule(c, "单机", "MACHINE", id.toString(), null,
+                "PROLONGED_IDLE", 0, null, true, true, actor, 1_000)));
+            rules.add(db.execute(c -> MonitorHistory.createAlertRule(c, "仅匹配类", "MODEL", "class:GtMachine", null,
+                "PROLONGED_IDLE", 0, null, true, true, actor, 1_000)));
+        }
+        CustomAlertEvaluator evaluator = new CustomAlertEvaluator();
+        List<String> attempts = new ArrayList<>();
+        CustomAlertEvaluator.RuleTransitionHandler rejected = (m, ruleId, rule, event) -> {
+            attempts.add(rule.name);
+            return false;
+        };
+        evaluator.evaluate(rules, live, 1_000, rejected, ignored -> {});
+        assertEquals(Arrays.asList("交叉目标", "单机", "仅匹配类"), attempts);
+        Collections.reverse(rules);
+        attempts.clear();
+        evaluator.evaluate(rules, live, 2_000, rejected, ignored -> {});
+        assertEquals(Arrays.asList("仅匹配类", "单机", "交叉目标"), attempts);
+    }
+
+    @Test
     void stoppedRunningRuleDebouncesShortGapsFiresAfterGraceAndRecovers() throws Exception {
         UUID world = UUID.randomUUID();
         UUID pump = UUID.randomUUID();

@@ -148,6 +148,7 @@ class LocalServer:
                     "-Xmx" + self.heap,
                     "-XX:ActiveProcessorCount=4",
                     "-Dfml.readTimeout=180",
+                    *(["-Xlog:gc,safepoint:stdout:time,uptime"] if "tick_perf" in self.scenarios else []),
                     "-Duser.language=en",
                     *(f"-Dgtnhmonitor.smoke.{scenario}=true" for scenario in self.scenarios),
                     "@java9args.txt",
@@ -338,6 +339,15 @@ def verify_display_pack(port: int, machine_id: str) -> str:
     rows = json.loads(body)["items"]
     check(any(row.get("machineId") == machine_id and row.get("display") == display for row in rows),
           "机器列表未展示详情对应的中文和双材质图标")
+    status, _, body = response(port, "GET", "/api/v1/fleet")
+    page = json.loads(body)
+    check(status == 200 and len(page["catalog"]) == len(page["states"]), "机器目录与状态数量不符")
+    position = next(i for i, entry in enumerate(page["catalog"]) if entry["machineId"] == machine_id)
+    check(page["catalog"][position].get("display") == display, "机器目录和详情的材质不一致")
+    status, _, body = response(port, "GET", "/api/v1/fleet?catalog=" + page["catalogVersion"])
+    update = json.loads(body)
+    check(status == 200 and "catalog" not in update and update["states"][position]["availability"] == "LOADED",
+          "目录未变化时应仅返回对应的机器状态")
     variants = display.get("icons", {})
     check(variants.get("vanilla") != variants.get("modernity"), "此研磨机的原版与 Modernity 图标应不同")
     for variant in ("vanilla", "modernity"):
@@ -398,7 +408,7 @@ def recorded_recipe(database: Path) -> sqlite3.Row | None:
 
 def build_fixture(fixture: Path, javac: Path, output: Path, scenarios: tuple[str, ...]) -> Path:
     filenames = {"steam": "SteamFixtureMod.java", "multiblock": "ParallelRecipeFixtureMod.java",
-                 "teleport": "TeleportFixtureMod.java"}
+                 "teleport": "TeleportFixtureMod.java", "tick_perf": "TickPerformanceFixtureMod.java"}
     sources = [Path(__file__).resolve().with_name(filenames[scenario]) for scenario in scenarios]
     classes = output / "fixture-classes"
     classes.mkdir()
@@ -424,6 +434,52 @@ def build_fixture(fixture: Path, javac: Path, output: Path, scenarios: tuple[str
         for entry in classes.rglob("*.class"):
             archive.write(entry, entry.relative_to(classes).as_posix())
     return jar
+
+
+def measure_ticks(server: LocalServer, database: Path) -> None:
+    print("布置 1,000 台 LV 研磨机，预热 200 tick，测量后续 2,400 tick", flush=True)
+    for index in range(1000):
+        server.command(
+            f"setblock {index % 40 - 20} 160 {index // 40 - 12} gregtech:gt.blockmachines 0 replace "
+            f"{{mID:{MACERATOR_LV}s,nbtVersion:{GT_NBT_VERSION},mStoredEnergy:8000L,mWorks:0b,"
+            f"Inventory:[{{IntSlot:5,id:{END_STONE}s,Count:64b,Damage:0s}}]}}"
+        )
+        if index % 50 == 49:
+            time.sleep(0.1)
+    server.wait_for(
+        "发现全部性能测试机器",
+        lambda: sql_rows(database, "SELECT count(*) AS n FROM machines WHERE dimension=0 AND y=160 "
+                         "AND availability='LOADED' AND meta_id=301 AND run_id=(SELECT max(id) FROM server_runs)")[0]["n"]
+        == 1000,
+        seconds=90,
+    )
+    server.command("setblock 0 161 0 minecraft:wool 1")
+    match = server.wait_for(
+        "实机采集开销测量",
+        lambda: re.search(r"GTMon Tick Fixture: results (\{[^\n]+\})", server.tail()),
+        seconds=360,
+    )
+    report = json.loads(match[1])
+    # 持续供电且配方不变。首轮提交和首次扣能之间即使恰好被采样，也不应拆出单独的加工段。
+    recipe_counts = sql_rows(database, """
+        SELECT count(*) AS machines, sum(commits) AS commits, min(commits) AS minimum, sum(segments) AS segments
+        FROM (
+            SELECT b.machine_key, sum(b.entries) AS commits, count(DISTINCT b.segment_id) AS segments
+            FROM recipe_blocks b
+            JOIN recipe_machines r ON r.id=b.machine_key
+            JOIN machines m ON m.machine_id=r.machine_id
+            WHERE m.dimension=0 AND m.y=160 AND m.meta_id=301 AND b.run_id=(SELECT max(id) FROM server_runs)
+            GROUP BY b.machine_key
+        )
+    """)[0]
+    report["recipes"] = dict(recipe_counts)
+    (server.log.parent / "tick-performance.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"实机采集统计 {report}", flush=True)
+    check(report["ticks"] == 2400 and report["min_active"] >= 900, "性能测试样本不足或存在加工未推进的采样窗口")
+    check(recipe_counts["machines"] == 1000 and recipe_counts["minimum"] >= 6, "测试机器的配方提交数不足")
+    check(recipe_counts["segments"] == 1000, "连续加工同一配方的机器出现了多余的加工段")
 
 
 def verify_steam(server: LocalServer, database: Path) -> None:
@@ -527,6 +583,8 @@ def verify_multiblock(server: LocalServer, database: Path, web_port: int) -> str
     check(snapshot["formed"] and snapshot["parallel"] == 2 and snapshot["runSequence"] > 0
           and 0 < snapshot["progress"] < snapshot["maxProgress"] and snapshot["energyPerTick"] < 0,
           f"SQLite 中的多方块结构、并行、推进或耗能不正确：{snapshot}")
+    check(detail.get("consumptionPerTick") == str(-int(detail["energyPerTick"])),
+          "工业研磨机的多方块耗电未正确转为正数")
     check(snapshot.get("voltageTier") == detail.get("voltageTier") == 2,
           "安装 MV 能源仓的工业研磨机在运行时应归入 MV")
     # 维护仓的内部等级是 1，但它没有额定电压。旁边的能源仓必须仍显示 MV。
@@ -734,8 +792,57 @@ def verify_teleport(server: LocalServer, database: Path, game_port: int, web_por
           "拒绝危险区域并完成主世界与末地往返", flush=True)
 
 
+def verify_tst_coverage(coverage: list[dict]) -> None:
+    baseline = Path(__file__).with_name("tst-0.8.6-coverage.json")
+    expected = json.loads(baseline.read_text(encoding="utf-8"))
+    actual = {}
+    for row in coverage:
+        if row["machineClass"].startswith("com.Nxer.TwistSpaceTechnology."):
+            key = str(row["metaId"])
+            check(key not in actual, f"TST 重复注册型号 {key}")
+            actual[key] = [row["machineClass"], row["adapter"], row["recipe"]]
+    missing = sorted(expected.keys() - actual.keys())
+    added = sorted(actual.keys() - expected.keys())
+    changed = sorted(key for key in expected.keys() & actual.keys() if expected[key] != actual[key])
+    check(not (missing or added or changed),
+          f"TST 0.8.6 注册清单不匹配，缺失 {missing}，新增 {added}，类或分类变化 {changed}")
+    print(f"TST 0.8.6 的 {len(actual)} 个型号、机器类、适配器及配方分类与基线一致", flush=True)
+
+
+def verify_structure_fault(server: LocalServer, database: Path, web_port: int, machine_id: str) -> None:
+    # 重启后首次采样可能仍为 BLOCKED，等 GT 完成结构检查再核对故障。
+    def fault_visible():
+        status, _, body = response(web_port, "GET", f"/api/v1/machines/{machine_id}")
+        check(status == 200, f"读取 BloodyHell 详情失败，HTTP {status}")
+        detail = json.loads(body)
+        return (detail.get("machineId") == machine_id and detail.get("formed") is False
+                and detail.get("activity") == "FAULTED" and detail.get("faultKind") == "STRUCTURE_INCOMPLETE"
+                and faults(database, machine_id))
+
+    records = server.wait_for("BloodyHell 网页和数据库记录结构不完整", fault_visible, seconds=45)
+    check(len(records) == 1 and records[0]["kind"] == "STRUCTURE_INCOMPLETE"
+          and records[0]["gt_reason"] == "structure_incomplete" and records[0]["ended_at"] is None,
+          f"BloodyHell 结构故障重复、原因错误或提前恢复，记录数 {len(records)}")
+    print("BloodyHell 未成型，网页和数据库均已记录结构不完整", flush=True)
+
+
+def verify_bloody_hell(server: LocalServer, database: Path, web_port: int) -> str:
+    rows = server.wait_for("发现 TST BloodyHell 控制器", lambda: sql_rows(database,
+        "SELECT machine_id FROM machines WHERE dimension=0 AND x=12 AND y=64 AND z=0 AND meta_id=19061"
+        " AND availability='LOADED' AND run_id=(SELECT max(id) FROM server_runs)"), seconds=60)
+    machine_id = rows[0]["machine_id"]
+    status, _, body = response(web_port, "GET", f"/api/v1/machines/{machine_id}")
+    detail = json.loads(body)
+    check(status == 200 and detail.get("metaId") == 19061 and detail.get("availability") == "LOADED"
+          and detail.get("machineClass", "").endswith(".TST_BloodyHell")
+          and [detail.get(key) for key in ("dimension", "x", "y", "z")] == [0, 12, 64, 0]
+          and detail.get("activity") not in (None, "UNKNOWN"), "BloodyHell 的网页身份、位置或状态错误")
+    print(f"BloodyHell {machine_id} 已采样，状态 {detail['activity']}", flush=True)
+    return machine_id
+
+
 def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runtime: bool,
-        javac: Path, scenarios: tuple[str, ...], display_pack: Path | None = None) -> None:
+        javac: Path, scenarios: tuple[str, ...], display_pack: Path | None = None, tst: bool = False) -> None:
     check(fixture == FIXTURE and fixture == FIXTURE.resolve(), "只允许操作已明确授权的 .local/gtnh-test-server")
     check(all((fixture / name).resolve() == fixture / name for name in ("mods", "config")),
           "隔离实例的 MOD 和配置目录必须在实例内")
@@ -805,7 +912,9 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
         multiblock_id = None
         shutil.copyfile(jar, jar_destination)
         print(f"隔离实例和日志：{output}", flush=True)
-        with LocalServer(java, fixture, output / "start.log", heap, scenarios=scenarios) as first:
+        tick_scenario = ("tick_perf",) if "tick_perf" in scenarios else ()
+        initial_scenarios = scenarios if only_runtime else tuple(s for s in scenarios if s != "tick_perf")
+        with LocalServer(java, fixture, output / "start.log", heap, scenarios=initial_scenarios) as first:
             first.ready(timeout)
             viewer = verify_http(web_port)
             # 先把生成式状态设置到已加载的主世界出生点，再在该出生点完成 FML 握手。
@@ -820,6 +929,8 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             )
             print(f"FML 探针公布 {count} 个其他模组，未公布 Monitor，已进入 Join Game", flush=True)
             if only_runtime:
+                if tick_scenario:
+                    measure_ticks(first, database)
                 return
             fixture_position = " ".join(map(str, COORDINATES))
             first.command(
@@ -849,6 +960,8 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             check(detail.get("machineId") == machine_id and "energyPerTick" not in detail,
                   "供能失败的机器仍显示当前耗能")
             check(detail.get("voltageTier") == 1, "缺电的 LV 研磨机应保留 LV 等级")
+            check(detail.get("machineTypeKey") == "basicmachine.macerator" and detail.get("machineTypeName") == "研磨机",
+                  "研磨机未按跨电压种类分类")
             verify_guest_fault(web_port, machine_id, incident_id, "current", machine_name)
             verify_acknowledgement_requires_binding(web_port, viewer, incident_id)
             print("访客可读真实电力故障，未完成绑定的账号无法确认", flush=True)
@@ -872,26 +985,56 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             check(status == 200 and any(event.get("activity") == "RUNNING" and event.get("recipe")
                                        for event in json.loads(body)["events"]),
                   f"访客查询真实配方历史失败，HTTP {status}")
-            print("已供电 LV 研磨机实际启动末地石加工，访客可查看配方历史", flush=True)
+            def committed_history():
+                status, _, body = response(web_port, "GET",
+                    f"/api/v1/recipes?machineId={committed['machine_id']}&q=end_stone")
+                check(status == 200, f"访客查询逐次配方失败，HTTP {status}")
+                return [row for row in json.loads(body)["items"] if row["source"] == "commit"]
+
+            runs = first.wait_for("逐次配方提交持久化", committed_history, seconds=15)
+            check(len(runs) == 1 and runs[0]["recipe"]["parallel"] == 1, "研磨机提交重复或并行数错误")
+            status, _, body = response(web_port, "GET",
+                f"/api/v1/recipes?view=segments&machineId={committed['machine_id']}&q=end_stone")
+            segments = [row for row in json.loads(body)["items"] if row["source"] == "commit"]
+            check(status == 200 and len(segments) == 1 and segments[0]["count"] == 1
+                  and segments[0]["segmentId"] == runs[0]["segmentId"], "合并加工段与逐次提交不一致")
+            status, _, body = response(web_port, "GET",
+                f"/api/v1/recipes?view=runs&segmentId={segments[0]['segmentId']}&recipeId={segments[0]['recipeId']}")
+            check(status == 200 and [row["id"] for row in json.loads(body)["items"]] == [runs[0]["id"]],
+                  "展开加工段未能还原原始提交")
+            print("已供电 LV 研磨机实际启动末地石加工，访客可查看合并和逐次配方历史", flush=True)
             if "steam" in scenarios:
                 verify_steam(first, database)
             if "multiblock" in scenarios:
                 multiblock_id = verify_multiblock(first, database, web_port)
                 verify_maintenance(first, database, web_port, multiblock_id)
                 verify_hatch_upgrade(first, database, multiblock_id)
+            coverage_path = output / "machine-coverage.json"
             if "teleport" in scenarios:
                 verify_teleport(first, database, game_port, web_port,
-                                output / "machine-coverage.json" if display_pack is not None else None)
+                                coverage_path if display_pack is not None or tst else None)
+            if tst:
+                coverage = json.loads(coverage_path.read_text(encoding="utf-8"))
+                verify_tst_coverage(coverage)
+                first.command("setblock 12 64 0 gregtech:gt.blockmachines 0 replace "
+                              f"{{mID:19061s,nbtVersion:{GT_NBT_VERSION},mWorks:0b}}")
+                bloody_hell_id = verify_bloody_hell(first, database, web_port)
 
-        with LocalServer(java, fixture, output / "restart.log", heap) as second:
+        with LocalServer(java, fixture, output / "restart.log", heap, scenarios=tick_scenario) as second:
             second.ready(timeout)
             viewer_profile(web_port, viewer)
+            if tst:
+                check(verify_bloody_hell(second, database, web_port) == bloody_hell_id, "重启后 BloodyHell 身份改变")
+                verify_structure_fault(second, database, web_port, bloody_hell_id)
             loaded = second.wait_for("重启后重新发现测试机器", lambda: live_machine(database), seconds=90)
             check(
                 loaded["machine_id"] == machine_id and loaded["world_id"] == world_id
                 and loaded["run_id"] != machine["run_id"],
                 "服务器重启后机器 UUID 或世界 UUID 未保留",
             )
+            restarted_runs = committed_history()
+            check(len(restarted_runs) == 1 and restarted_runs[0]["id"] == runs[0]["id"]
+                  and not restarted_runs[0]["running"], "重启后逐次配方丢失、重复或沿用运行状态")
             original_faults = faults(database, machine_id)
             check(
                 len(original_faults) == 1 and original_faults[0]["id"] == incident_id
@@ -941,6 +1084,10 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                     seconds=45,
                 )
                 print("重启保留工业研磨机身份、成型结构与上轮配方历史", flush=True)
+            if tick_scenario:
+                measure_ticks(second, database)
+        if tst:
+            check(len(faults(database, bloody_hell_id)) == 1, "停服前 BloodyHell 出现重复故障")
         runs = sql_rows(database, "SELECT id,stopped_at FROM server_runs ORDER BY id")
         check(len(runs) == 2 and all(row["stopped_at"] for row in runs), "数据库未写入两次正常停服时间")
         print("两次本地停服均通过游戏控制台完成", flush=True)
@@ -961,21 +1108,27 @@ def main() -> None:
     parser.add_argument("--heap", default="4G", help="Java 测试实例堆，默认 4G")
     parser.add_argument("--startup-timeout", type=int, default=240)
     parser.add_argument("--runtime-only", action="store_true", help="仅验证启动、HTTP 和 FML 握手")
+    parser.add_argument("--tick-perf", action="store_true", help="增加 1,000 台实机，预热后测量 2,400 tick 的监控开销")
     parser.add_argument("--steam", action="store_true", help="另验证 GT 蒸汽控制器真实缺汽分支")
     parser.add_argument("--multiblock", action="store_true", help="另验证成型工业研磨机的真实并行加工")
     parser.add_argument("--teleport", action="store_true", help="另以真实 FML 玩家验证两种安全传送及拒绝场景")
+    parser.add_argument("--tst", action="store_true", help="验证已安装的 TST 0.8.6，复用传送探针读取管理清单")
     parser.add_argument("--display-pack", type=Path, help="验证指定双材质外置资源包的真实机器中文与缓存")
     parser.add_argument("--javac", type=Path, default=Path(shutil.which("javac") or Path.home() / "tools/jdk25/bin/javac"),
                         help="测试探针使用的 JDK javac")
     args = parser.parse_args()
+    if args.tst:
+        args.teleport = True
     scenarios = tuple(name for name in ("steam", "multiblock", "teleport") if getattr(args, name))
     if args.runtime_only and (scenarios or args.display_pack):
         parser.error("--runtime-only 不能与额外实机验证同时使用")
+    if args.tick_perf:
+        scenarios += ("tick_perf",)
     display_pack = args.display_pack.resolve() if args.display_pack else None
     if display_pack is not None and not display_pack.is_dir():
         parser.error("--display-pack 必须是资源包目录")
     run(FIXTURE.resolve(), args.java.resolve(), args.jar.resolve(), args.heap, args.startup_timeout, args.runtime_only,
-        args.javac.resolve(), scenarios, display_pack)
+        args.javac.resolve(), scenarios, display_pack, args.tst)
     print("隔离实例原配置与 MOD JAR 已恢复。正版身份握手需由真实玩家验收。", flush=True)
 
 

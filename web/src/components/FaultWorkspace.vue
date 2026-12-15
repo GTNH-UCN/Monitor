@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+import { useRowWindow } from '../useRowWindow'
 import type { Fault, User } from '../api'
 import { deliveryName, deliveryReason, dimensionName, duration, faultEndLabel, faultId, faultName, lower, shortTime } from '../display'
 import UiIcon from './UiIcon.vue'
 
-defineProps<{
+const props = defineProps<{
   title: string
   faults: Fault[]
   selectedFaultId: string
@@ -25,6 +27,7 @@ defineProps<{
   machineLabel: (machineId: string, storedName?: string) => string
 }>()
 
+const {list, visible, before, after} = useRowWindow(computed(() => props.faults), faultId, 74, 6)
 defineEmits<{
   choose: [id: string]
   loadMore: []
@@ -66,9 +69,10 @@ function maintenanceDetail(fault: Fault) {
         <p>此处没有符合条件的故障记录。</p>
       </div>
 
-      <div v-else class="fault-list-body">
+      <div v-else ref="list" class="fault-list-body">
+        <div v-if="before" aria-hidden="true" :style="{height: before+'px'}"/>
         <button
-          v-for="fault in faults"
+          v-for="fault in visible" :data-row="faultId(fault)"
           :key="faultId(fault)"
           type="button"
           class="fault-row"
@@ -96,6 +100,7 @@ function maintenanceDetail(fault: Fault) {
             <span class="subtle number" style="font-size: 11px">{{ duration((fault.endedAt ?? now) - fault.startedAt) }}</span>
           </span>
         </button>
+        <div v-if="after" aria-hidden="true" :style="{height: after+'px'}"/>
       </div>
 
       <p v-if="hasLocalFilter && activeCursor" class="empty" style="padding: 12px">筛选仅匹配已载入记录。</p>

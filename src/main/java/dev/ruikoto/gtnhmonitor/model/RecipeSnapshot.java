@@ -1,8 +1,9 @@
 package dev.ruikoto.gtnhmonitor.model;
 
-import java.util.ArrayList;
+import java.util.AbstractList;
 import java.util.Collections;
 import java.util.List;
+import java.util.RandomAccess;
 
 /** 与本次实际加工关联的基础配方。数量字符串保留整数精度，概率以万分比表示。 */
 public final class RecipeSnapshot {
@@ -16,10 +17,30 @@ public final class RecipeSnapshot {
     public RecipeSnapshot(String recipeId, List<Resource> inputs, List<Resource> outputs, int durationTicks,
         int energyPerTick) {
         this.recipeId = recipeId;
-        this.inputs = Collections.unmodifiableList(new ArrayList<>(inputs));
-        this.outputs = Collections.unmodifiableList(new ArrayList<>(outputs));
+        this.inputs = immutableResources(inputs);
+        this.outputs = immutableResources(outputs);
         this.durationTicks = durationTicks;
         this.energyPerTick = energyPerTick;
+    }
+
+    /** 只复用本模块已冻结的资源列表，外部传入的可变列表和只读视图仍需复制。 */
+    public static List<Resource> immutableResources(List<Resource> source) {
+        if (source.isEmpty()) return Collections.emptyList();
+        return source instanceof FrozenResources ? source : new FrozenResources(source);
+    }
+
+    private static final class FrozenResources extends AbstractList<Resource> implements RandomAccess {
+        private final Resource[] entries;
+
+        FrozenResources(List<Resource> source) {
+            entries = source.toArray(new Resource[source.size()]);
+        }
+
+        @Override
+        public Resource get(int index) { return entries[index]; }
+
+        @Override
+        public int size() { return entries.length; }
     }
 
     public static final class Resource {

@@ -28,6 +28,7 @@ import java.util.Iterator;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
@@ -48,6 +49,8 @@ import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Activity;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Availability;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.EnergyKind;
+import dev.ruikoto.gtnhmonitor.model.RecipeCommit;
+import dev.ruikoto.gtnhmonitor.model.RecipeSnapshot;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 
@@ -86,6 +89,37 @@ class MonitorRuntimeTest {
             MonitorRuntime.await(next.reload());
             assertEquals(649, next.live().size());
             assertTrue(next.live().values().stream().allMatch(row -> row.availability == Availability.UNKNOWN));
+        }
+    }
+
+    @Test
+    void guestRecipeQueryReadsCommittedRunsAndReportsInvalidCursors() throws Exception {
+        Path server = Files.createDirectory(base.resolve("recipe-api"));
+        Path config = server.resolve("gtnhmonitor.json");
+        int port = availableLoopbackPort();
+        Files.write(config, ("{\"web\":{\"port\":" + port + "}}").getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        UUID machine = UUID.randomUUID();
+        long now = System.currentTimeMillis() - 1000;
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            RecipeSnapshot template = new RecipeSnapshot("api", Collections.emptyList(),
+                Collections.singletonList(new RecipeSnapshot.Resource("item", "gt:test", 0, null,
+                    "产物", "3", "item", 10000)), 40, 32);
+            runtime.recipeCommitted(new RecipeCommit(machine, world, 1, 2, now, template, 2));
+            runStorageTick(runtime, now + 100);
+            String path = "/api/v1/recipes?machineId=" + machine + "&q=gt%3Atest&limit=40";
+            JsonArray rows = getJson(port, path).getAsJsonArray("items");
+            assertEquals(1, rows.size());
+            assertEquals("commit", rows.get(0).getAsJsonObject().get("source").getAsString());
+            assertEquals(2, rows.get(0).getAsJsonObject().getAsJsonObject("recipe").get("parallel").getAsInt());
+            HttpURLConnection bad = request(port, path + "&cursor=invalid");
+            try {
+                assertEquals(400, bad.getResponseCode());
+            } finally {
+                bad.disconnect();
+            }
         }
     }
 
@@ -223,6 +257,52 @@ class MonitorRuntimeTest {
     }
 
     @Test
+    void manualBackupFinishesAuditWhenWriterQueueIsFull() throws Exception {
+        Path server = Files.createDirectory(base.resolve("backup-busy"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            MonitorRuntime.await(runtime.reload());
+            CountDownLatch writerBusy = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            Path backups = runtime.config().databasePath.resolveSibling("backups");
+            var result = runtime.backup(null, () -> {
+                runtime.submit(() -> {
+                    writerBusy.countDown();
+                    return release.await(5, TimeUnit.SECONDS);
+                });
+                return true;
+            });
+            try {
+                assertTrue(writerBusy.await(3, TimeUnit.SECONDS));
+                for (int i = 0; i < 64; i++) assertFalse(runtime.submit(() -> true).isCompletedExceptionally());
+                assertTrue(runtime.submit(() -> true).isCompletedExceptionally());
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                boolean published = false;
+                while (!published && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                    if (Files.isDirectory(backups)) {
+                        try (DirectoryStream<Path> copies = Files.newDirectoryStream(backups, "*.db")) {
+                            published = copies.iterator().hasNext();
+                        }
+                    }
+                }
+                assertTrue(published);
+            } finally {
+                release.countDown();
+            }
+            assertTrue(Files.isRegularFile(MonitorRuntime.await(result)));
+            assertEquals("done", runtime.read(db -> {
+                try (Statement query = db.createStatement();
+                    ResultSet logs = query.executeQuery("SELECT result FROM audit_events WHERE action='backup_storage'")) {
+                    assertTrue(logs.next());
+                    return logs.getString(1);
+                }
+            }));
+        }
+    }
+
+    @Test
     void failedManualBackupKeepsAutomaticDueTimeAndAutomaticFailureRetries() throws Exception {
         Path server = Files.createDirectory(base.resolve("backup-retry"));
         Path config = server.resolve("gtnhmonitor.json");
@@ -234,12 +314,14 @@ class MonitorRuntimeTest {
             assertThrows(java.io.IOException.class, () -> MonitorRuntime.await(runtime.backup(null, () -> true)));
             long due = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(2);
             runStorageTick(runtime, due);
+            assertThrows(java.io.IOException.class, () -> MonitorRuntime.await(runtime.lastBackup()));
             assertNotNull(runtime.storageError());
 
             Files.delete(backups);
             runStorageTick(runtime, due + 1);
             assertFalse(Files.exists(backups));
             runStorageTick(runtime, due + TimeUnit.MINUTES.toMillis(10));
+            assertTrue(Files.exists(MonitorRuntime.await(runtime.lastBackup())));
             assertNull(runtime.storageError());
             try (DirectoryStream<Path> backupFiles = Files.newDirectoryStream(backups, "*.db")) {
                 Iterator<Path> files = backupFiles.iterator();

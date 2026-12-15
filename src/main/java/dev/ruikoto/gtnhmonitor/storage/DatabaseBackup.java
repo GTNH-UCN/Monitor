@@ -1,6 +1,7 @@
 package dev.ruikoto.gtnhmonitor.storage;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -40,6 +41,7 @@ final class DatabaseBackup {
 
     static Path create(Path source, Path directory, long now, int keep) throws IOException, SQLException {
         if (now < 0 || keep < 1 || keep > 30) throw new IllegalArgumentException("无效的备份保留策略");
+        checkInterrupted();
         Path target = targetDirectory(source, directory);
         MonitorDatabase.createPrivateDirectories(target);
         String name = PREFIX + STAMP.format(Instant.ofEpochMilli(now)) + "-" + UUID.randomUUID();
@@ -47,9 +49,19 @@ final class DatabaseBackup {
         Path published = target.resolve(name + ".db");
         try {
             try (Connection reader = MonitorDatabase.openReader(source)) {
+                // 分页复制期间固定 SQLite 读快照，避免单写线程每次提交都让在线备份从头开始。
+                // 校验临时副本前即释放快照，缩短阻塞 WAL 回收的时间。
+                reader.setAutoCommit(false);
+                try (Statement pin = reader.createStatement();
+                    ResultSet identity = pin.executeQuery("SELECT server_id FROM monitor_identity WHERE id=1")) {
+                    if (!identity.next()) throw new SQLException("备份源缺少监控服务器标识");
+                }
+                checkInterrupted();
                 int code = reader.unwrap(SQLiteConnection.class).getDatabase()
                     .backup("main", pending.toString(), null, 50, 40, 1024);
+                checkInterrupted();
                 if (code != 0) throw new SQLException("SQLite 备份未完成，状态码 " + code);
+                reader.commit();
             }
             // 私有临时副本已写完，且不会再被修改。用 immutable 校验，避免生成无法随副本发布的 WAL 辅助文件。
             SQLiteConfig validation = new SQLiteConfig();
@@ -62,6 +74,8 @@ final class DatabaseBackup {
                     throw new SQLException("SQLite 备份完整性检查失败");
                 }
             }
+            // 原生复制和校验可能晚于停服等待上限才返回，此时只清理临时副本。
+            checkInterrupted();
             Files.move(pending, published, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException | SQLException | RuntimeException error) {
             try {
@@ -76,6 +90,10 @@ final class DatabaseBackup {
         copies.remove(published);
         for (int i = keep - 1; i < copies.size(); i++) Files.deleteIfExists(copies.get(i));
         return published;
+    }
+
+    private static void checkInterrupted() throws InterruptedIOException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("监控备份已中断");
     }
 
     static Long lastCompletedAt(Path source, Path directory) throws IOException {

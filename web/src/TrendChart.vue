@@ -42,6 +42,22 @@ function rgba(hex: string, alpha: number) {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`
 }
 
+let frame = 0
+let resizePending = false
+let dataPending = false
+function schedule(resizeOnly = false) {
+  if (resizeOnly) resizePending = true
+  else dataPending = true
+  if (frame || document.hidden) return
+  frame = requestAnimationFrame(() => {
+    frame = 0
+    if (resizePending) chart?.resize()
+    if (dataPending) update()
+    resizePending = dataPending = false
+  })
+}
+function redraw() { schedule() }
+
 function update() {
   if (!element.value || !chart) return
   const css = getComputedStyle(element.value)
@@ -143,21 +159,21 @@ onMounted(async () => {
   await nextTick()
   if (!element.value) return
   chart = init(element.value)
-  resize = new ResizeObserver(() => {
-    chart?.resize()
-    update()
-  })
+  document.addEventListener('visibilitychange', redraw)
+  resize = new ResizeObserver(() => schedule(true))
   resize.observe(element.value)
   const app = element.value.closest('.app')
   if (app) {
-    themeObserver = new MutationObserver(update)
+    themeObserver = new MutationObserver(redraw)
     themeObserver.observe(app, { attributes: true, attributeFilter: ['data-theme', 'style'] })
   }
   update()
 })
 
-watch(() => [props.points, props.label], update)
+watch(() => [props.points, props.label], redraw)
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', redraw)
+  cancelAnimationFrame(frame)
   resize?.disconnect()
   themeObserver?.disconnect()
   chart?.dispose()

@@ -40,7 +40,17 @@ public final class GregTechObservations {
     }
 
     public static void onBasicEnergy(MTEBasicMachine machine, boolean success) {
-        dispatch(tracker -> tracker.basicEnergy(machine, success));
+        // 运行中的每台单方块每 tick 都会经过此处，直接调用，避免为每次成功扣能创建捕获对象。
+        MachineTracker tracker = observer;
+        if (tracker == null || !tracker.onServerThread()) return;
+        long start = System.nanoTime();
+        try {
+            tracker.basicEnergy(machine, success);
+        } catch (RuntimeException ex) {
+            report(ex);
+        } finally {
+            tracker.recordHookTime(System.nanoTime() - start);
+        }
     }
 
     public static void onSteamUsage(MTEMultiBlockBase machine, int amount) {

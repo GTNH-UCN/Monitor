@@ -5,7 +5,7 @@ import {
   type IconPack, type Machine, type Page, type User,
 } from './api'
 import {
-  builtinFaultKindOptions, coordinates, deliveryName, deliveryReason, dimensionName,
+  builtinFaultKindOptions, coordinates, deliveryName, deliveryReason, dimensionName, duration, quantity,
   isAccountBound, lower, machineModelKey, machineModelOptions, machineName,
   machineOptionLabel, missingBindingsText, qqRouteOptions, shortTime, validTheme,
   type ThemeColors,
@@ -28,6 +28,21 @@ type HealthSummary = {
   storageReady?: boolean
   droppedMachines?: number
   droppedFaults?: number
+  droppedRecipes?: number
+  lowRecipeSpace?: boolean
+  backupBytes?: number
+  backupRunning?: boolean
+  pendingMachines?: number
+  pendingRecipes?: number
+  sampling?: { machines: number; awaitingDiscovery: number; p95Nanos: number; p99Nanos: number;
+    maxNanos: number; overBudgetTicks: number; sampleLagTicks: number; hookP95Nanos: number;
+    discoveryP95Nanos: number; sampleP95Nanos: number }
+  storage?: { totalDataBytes: number; fileBytes: number; walBytes: number }
+  recipes?: {
+    dataBytes: number; budgetBytes: number; retentionDays: number; runs: number; templates: number
+    blocks: number; firstAt: number; lastAt: number; evicted: number; expired: number
+    pendingMigration: number; migrationFailed?: boolean; perSecond: number; corrupt: number
+  }
   qqConfigState?: string
   displayAssets?: { gtnh?: string; icons?: number; resources?: number }
   qq?: { enabled?: boolean; gatewayReady?: boolean; route?: string; notificationsEnabled?: boolean; state?: string }
@@ -190,6 +205,11 @@ const validAlerts = computed(() => {
 const parsedHealth = computed<HealthSummary | null>(() =>
   health.value && typeof health.value === 'object' ? (health.value as HealthSummary) : null,
 )
+
+const ms = (nanos: number) => (nanos / 1e6).toFixed(3)
+const sampling = computed(() => parsedHealth.value?.sampling)
+const recipeStats = computed(() => parsedHealth.value?.recipes)
+const diskSize = (n?: number) => n == null ? '—' : (n / 1048576).toLocaleString('zh-CN', {maximumFractionDigits: 2}) + ' MiB'
 
 function sameAlertDraft(left: AlertConfig | null, right: AlertConfig | null) {
   if (!left || !right) return left === right
@@ -1122,6 +1142,10 @@ onBeforeUnmount(() => {
                 {{ parsedHealth.storageReady ? '就绪' : '异常' }}
               </strong>
             </div>
+            <div v-if="parsedHealth.droppedRecipes && !recipeStats" class="health-tile">
+              <span>本次运行配方队列丢失</span>
+              <strong class="fault-text">{{ parsedHealth.droppedRecipes }} 条</strong>
+            </div>
             <div v-if="parsedHealth.displayAssets" class="health-tile">
               <span>显示资源包</span>
               <strong>{{ parsedHealth.displayAssets.icons ?? 0 }} 图标</strong>
@@ -1132,6 +1156,34 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <template v-if="recipeStats">
+            <h3>配方历史存储</h3>
+            <p v-if="parsedHealth?.lowRecipeSpace" class="inline-warning" role="alert">磁盘可用空间不足 64 MiB，配方明细暂停写入。空间恢复后自动继续。</p>
+            <div class="health-grid">
+              <div class="health-tile"><span>明细占用 / 独立预算</span>
+                <strong>{{diskSize(recipeStats.dataBytes)}} / {{diskSize(recipeStats.budgetBytes)}}</strong></div>
+              <div class="health-tile"><span>记录跨度 / 保留上限</span>
+                <strong>{{recipeStats.firstAt ? duration(recipeStats.lastAt - recipeStats.firstAt) : '—'}} / {{recipeStats.retentionDays}} 天</strong></div>
+              <div class="health-tile"><span>现有提交 / 近期写入</span>
+                <strong>{{quantity(recipeStats.runs)}} / {{recipeStats.perSecond?.toFixed(1)}} 次/秒</strong></div>
+              <div class="health-tile"><span>模板 / 压缩块</span>
+                <strong>{{quantity(recipeStats.templates)}} / {{quantity(recipeStats.blocks)}}</strong></div>
+              <div class="health-tile"><span>容量淘汰 / 正常过期</span>
+                <strong>{{quantity(recipeStats.evicted)}} / {{quantity(recipeStats.expired)}} 条</strong></div>
+              <div class="health-tile"><span>本次队列丢失 / 损坏块</span>
+                <strong :class="{'fault-text': parsedHealth?.droppedRecipes || recipeStats.corrupt}">
+                  {{quantity(parsedHealth?.droppedRecipes)}} 条 / {{quantity(recipeStats.corrupt)}} 块</strong></div>
+            </div>
+            <p v-if="recipeStats.migrationFailed" class="inline-warning" role="alert">旧版明细迁移失败，后台将重试。请检查服务端日志。</p>
+            <p v-if="recipeStats.pendingMigration" class="muted">旧版明细迁移中，剩余 {{quantity(recipeStats.pendingMigration)}} 条</p>
+            <p v-if="parsedHealth?.storage" class="muted">全库有效数据 {{diskSize(parsedHealth.storage.totalDataBytes)}} · 主文件 {{diskSize(parsedHealth.storage.fileBytes)}} · WAL {{diskSize(parsedHealth.storage.walBytes)}} · 备份 {{diskSize(parsedHealth.backupBytes)}}</p>
+          </template>
+          <template v-if="sampling?.maxNanos != null">
+            <strong>主线程采集 · 最近 200 tick</strong>
+            <p class="muted">{{sampling.machines}} 台 · P95 {{ms(sampling.p95Nanos)}} ms · P99 {{ms(sampling.p99Nanos)}} ms · 最大 {{ms(sampling.maxNanos)}} ms · 超预算 {{sampling.overBudgetTicks}} tick</p>
+            <p class="muted">P95　采样 {{ms(sampling.sampleP95Nanos)}} ms · 回调 {{ms(sampling.hookP95Nanos)}} ms · 发现 {{ms(sampling.discoveryP95Nanos)}} ms</p>
+            <p class="muted">待发现 {{sampling.awaitingDiscovery}} · 采样延迟 {{sampling.sampleLagTicks}} tick · 待写机器 {{parsedHealth?.pendingMachines}} · 待写配方 {{parsedHealth?.pendingRecipes}} {{parsedHealth?.backupRunning ? '· 备份中' : ''}}</p>
+          </template>
           <details v-if="health" class="settings-details" @toggle="scheduleMasonry">
             <summary>模块状态</summary>
             <pre class="health-state">{{ JSON.stringify(health, null, 2) }}</pre>

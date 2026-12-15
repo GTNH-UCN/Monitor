@@ -1,7 +1,6 @@
 package dev.ruikoto.gtnhmonitor.model;
 
 import java.util.UUID;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -110,8 +109,8 @@ public final class MachineSnapshot {
         this.parallel = removed ? 0 : parallel;
         this.runSequence = removed ? 0 : runSequence;
         this.recipe = removed ? null : recipe;
-        this.pendingOutputs = removed || pendingOutputs == null || pendingOutputs.isEmpty() ? Collections.emptyList()
-            : Collections.unmodifiableList(new ArrayList<>(pendingOutputs));
+        this.pendingOutputs = removed || pendingOutputs == null ? Collections.emptyList()
+            : RecipeSnapshot.immutableResources(pendingOutputs);
         this.removedAt = removedAt;
     }
 

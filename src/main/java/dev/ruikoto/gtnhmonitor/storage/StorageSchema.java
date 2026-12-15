@@ -7,7 +7,7 @@ import java.sql.Statement;
 
 final class StorageSchema {
 
-    static final int VERSION = 7;
+    static final int VERSION = 9;
 
     private StorageSchema() {}
 
@@ -36,9 +36,87 @@ final class StorageSchema {
                 if (version < 5) versionFive(sql);
                 if (version < 6) versionSix(sql);
                 if (version < 7) versionSeven(sql);
+                if (version < 8) versionEight(sql);
+                if (version < 9) versionNine(sql);
                 sql.execute("PRAGMA user_version=" + VERSION);
             });
         }
+    }
+
+    private static void versionNine(Statement sql) throws SQLException {
+        // 字典独立于机器首次采样入库，避免高频加工提交等待状态写入。
+        sql.execute("CREATE TABLE recipe_machines(id INTEGER PRIMARY KEY,machine_id TEXT NOT NULL,"
+            + "world_id TEXT NOT NULL, UNIQUE(machine_id,world_id))");
+        sql.execute("CREATE TABLE recipe_templates(id INTEGER PRIMARY KEY,recipe_id TEXT NOT NULL UNIQUE"
+            + " REFERENCES recipe_snapshots(id),json_bytes INTEGER NOT NULL)");
+        sql.execute("CREATE TABLE recipe_blocks(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + "machine_key INTEGER NOT NULL REFERENCES recipe_machines(id) ON DELETE CASCADE,"
+            + "template_key INTEGER NOT NULL REFERENCES recipe_templates(id),run_id INTEGER NOT NULL REFERENCES server_runs(id),"
+            + "segment_id INTEGER NOT NULL,parallel INTEGER,boundary INTEGER NOT NULL,"
+            + "first_at INTEGER NOT NULL,last_at INTEGER NOT NULL,first_sequence INTEGER NOT NULL,last_sequence INTEGER NOT NULL,"
+            + "entries INTEGER NOT NULL CHECK(entries BETWEEN 1 AND 1024),"
+            + "payload BLOB NOT NULL CHECK(length(payload)<=32768))");
+        sql.execute("CREATE INDEX recipe_block_time ON recipe_blocks(last_at)");
+        sql.execute("CREATE INDEX recipe_block_start ON recipe_blocks(first_at)");
+        sql.execute("CREATE INDEX recipe_block_segment ON recipe_blocks(segment_id,last_at)");
+        sql.execute("CREATE INDEX recipe_block_machine ON recipe_blocks(machine_key,last_at)");
+        sql.execute("CREATE INDEX recipe_block_sequence ON recipe_blocks(machine_key,run_id,last_sequence)");
+        sql.execute("CREATE INDEX recipe_block_template ON recipe_blocks(template_key,last_at)");
+        // 写入时累加有效字节估算，低频维护时用 dbstat 对齐表和索引实际使用的页面。
+        sql.execute("CREATE TABLE recipe_stats(singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+            + "last_run INTEGER DEFAULT 0,last_sequence INTEGER DEFAULT 0,retention_days INTEGER DEFAULT 30,"
+            + "budget_bytes INTEGER DEFAULT 1073741824,logical_bytes INTEGER DEFAULT 0,json_bytes INTEGER DEFAULT 0,"
+            + "measured_bytes INTEGER DEFAULT 0,measured_logical INTEGER DEFAULT 0,"
+            + "runs INTEGER DEFAULT 0,blocks INTEGER DEFAULT 0,templates INTEGER DEFAULT 0,pending INTEGER DEFAULT 0,"
+            + "evicted INTEGER DEFAULT 0,expired INTEGER DEFAULT 0,corrupt INTEGER DEFAULT 0,"
+            + "evicted_through INTEGER DEFAULT -1,expired_through INTEGER DEFAULT -1,rolling INTEGER DEFAULT 0)");
+        sql.execute("INSERT INTO recipe_stats(singleton,pending,logical_bytes)"
+            + " SELECT 1,count(*),count(*)*352 FROM recipe_runs");
+        sql.execute("CREATE TRIGGER recipe_legacy_remove AFTER DELETE ON recipe_runs BEGIN"
+            + " UPDATE recipe_stats SET pending=pending-1,logical_bytes=logical_bytes-352; END");
+        sql.execute("CREATE TRIGGER recipe_machine_add AFTER INSERT ON recipe_machines BEGIN"
+            + " UPDATE recipe_stats SET logical_bytes=logical_bytes+192; END");
+        sql.execute("CREATE TRIGGER recipe_machine_remove AFTER DELETE ON recipe_machines BEGIN"
+            + " UPDATE recipe_stats SET logical_bytes=logical_bytes-192; END");
+        sql.execute("CREATE TRIGGER recipe_template_add AFTER INSERT ON recipe_templates BEGIN"
+            + " UPDATE recipe_stats SET templates=templates+1,logical_bytes=logical_bytes+192,"
+            + " json_bytes=json_bytes+NEW.json_bytes; END");
+        sql.execute("CREATE TRIGGER recipe_template_remove AFTER DELETE ON recipe_templates BEGIN"
+            + " UPDATE recipe_stats SET templates=templates-1,logical_bytes=logical_bytes-192,"
+            + " json_bytes=json_bytes-OLD.json_bytes;"
+            + " DELETE FROM recipe_snapshots WHERE id=OLD.recipe_id"
+            + " AND NOT EXISTS(SELECT 1 FROM machines WHERE recipe_id=OLD.recipe_id)"
+            + " AND NOT EXISTS(SELECT 1 FROM machine_state_events WHERE recipe_id=OLD.recipe_id)"
+            + " AND NOT EXISTS(SELECT 1 FROM recipe_runs WHERE recipe_id=OLD.recipe_id); END");
+        sql.execute("CREATE TRIGGER recipe_block_add AFTER INSERT ON recipe_blocks BEGIN"
+            + " UPDATE recipe_stats SET runs=runs+NEW.entries,blocks=blocks+1,"
+            + " logical_bytes=logical_bytes+224+length(NEW.payload); END");
+        sql.execute("CREATE TRIGGER recipe_block_append AFTER UPDATE OF payload ON recipe_blocks BEGIN"
+            + " UPDATE recipe_stats SET runs=runs+NEW.entries-OLD.entries,"
+            + " logical_bytes=logical_bytes+length(NEW.payload)-length(OLD.payload); END");
+        sql.execute("CREATE TRIGGER recipe_block_remove AFTER DELETE ON recipe_blocks BEGIN"
+            + " UPDATE recipe_stats SET runs=runs-OLD.entries,blocks=blocks-1,"
+            + " logical_bytes=logical_bytes-224-length(OLD.payload);"
+            + " DELETE FROM recipe_templates WHERE id=OLD.template_key AND NOT EXISTS"
+            + " (SELECT 1 FROM recipe_blocks WHERE template_key=OLD.template_key);"
+            + " DELETE FROM recipe_machines WHERE id=OLD.machine_key AND NOT EXISTS"
+            + " (SELECT 1 FROM recipe_blocks WHERE machine_key=OLD.machine_key); END");
+    }
+
+    private static void versionEight(Statement sql) throws SQLException {
+        // 旧状态事件没有提交序号，只能作为观测结果；新事件可与同一轮的精确记录去重。
+        sql.execute("ALTER TABLE machine_state_events ADD COLUMN recipe_sequence INTEGER");
+        sql.execute("CREATE TABLE recipe_runs (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + " machine_id TEXT NOT NULL, world_id TEXT NOT NULL, run_id INTEGER NOT NULL REFERENCES server_runs(id),"
+            + " sequence INTEGER NOT NULL, game_tick INTEGER NOT NULL, started_at INTEGER NOT NULL,"
+            + " recipe_id TEXT NOT NULL REFERENCES recipe_snapshots(id), parallel INTEGER, UNIQUE(run_id,sequence))");
+        sql.execute("CREATE INDEX recipe_run_time ON recipe_runs(started_at,id)");
+        sql.execute("CREATE INDEX recipe_machine_time ON recipe_runs(machine_id,started_at,id)");
+        sql.execute("CREATE INDEX recipe_run_template ON recipe_runs(recipe_id)");
+        // 单独存放逐次明细缺口，不中断机器运行时间累计。
+        sql.execute("CREATE TABLE recipe_gaps (id INTEGER PRIMARY KEY, from_at INTEGER NOT NULL,"
+            + " to_at INTEGER NOT NULL, reason TEXT NOT NULL)");
+        sql.execute("CREATE INDEX recipe_gap_time ON recipe_gaps(to_at)");
     }
 
     private static void versionSeven(Statement sql) throws SQLException {

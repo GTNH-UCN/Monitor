@@ -5,8 +5,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 import com.google.gson.Gson;
 
@@ -20,6 +22,14 @@ final class SnapshotHistory {
     static final long MINUTE = 60_000L;
     static final long QUARTER = 15 * MINUTE;
     static final long DAY = 24 * 60 * MINUTE;
+    // 复用已绑定的列，在 SQLite 内生成恢复快照。配方和待输出物品不进入每轮写入的 JSON。
+    private static final String STATE_JSON = "json_object('machineId',?1,'worldId',?2,'dimension',?3,"
+        + "'x',?4,'y',?5,'z',?6,'metaId',?7,'name',?8,'machineClass',?9,'observedAt',?11,"
+        + "'sequence',?13,'availability',?14,'activity',?15,"
+        + "'enabled',json(CASE ?16 WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END),"
+        + "'formed',json(CASE ?17 WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END),"
+        + "'energyKind',?18,'energyPerTick',?19,'voltageTier',?22,'removedAt',?25,'gameTick',?26,"
+        + "'progress',?27,'maxProgress',?28,'parallel',?29,'runSequence',?30,'pendingOutputs',json_array())";
     private final Connection connection;
 
     SnapshotHistory(Connection connection) {
@@ -27,7 +37,9 @@ final class SnapshotHistory {
     }
 
     void record(List<MachineSnapshot> snapshots, long runId, long maxGap, boolean tracking) throws SQLException {
-        final String latest = "SELECT m.*, l.group_id AS current_group_id,g.name AS current_group_name"
+        final String latest = "SELECT m.observed_at,m.run_id,m.sequence,m.availability,m.activity,m.enabled,m.formed,"
+            + "m.energy_kind,m.energy_per_tick,m.recipe_id,m.tracking,m.group_id,m.group_name,"
+            + "l.group_id AS current_group_id,g.name AS current_group_name"
             + " FROM machines m LEFT JOIN machine_labels l USING(machine_id)"
             + " LEFT JOIN public_groups g ON g.id=l.group_id WHERE m.machine_id=?";
         try (PreparedStatement select = connection.prepareStatement(latest);
@@ -35,7 +47,8 @@ final class SnapshotHistory {
                 "INSERT INTO machines(machine_id,world_id,dimension,x,y,z,meta_id,name,machine_class,first_seen,"
                     + "observed_at,run_id,sequence,availability,activity,enabled,formed,energy_kind,energy_per_tick,"
                     + "recipe_id,tracking,snapshot_json,group_id,group_name,removed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,"
-                    + "?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(machine_id) DO UPDATE SET world_id=excluded.world_id,"
+                    + "?,?,?,?,?,?,?,?,?," + STATE_JSON + ",?23,?24,?25)"
+                    + " ON CONFLICT(machine_id) DO UPDATE SET world_id=excluded.world_id,"
                     + "dimension=excluded.dimension,x=excluded.x,y=excluded.y,z=excluded.z,meta_id=excluded.meta_id,"
                     + "name=excluded.name,machine_class=excluded.machine_class,observed_at=excluded.observed_at,"
                     + "run_id=excluded.run_id,sequence=excluded.sequence,availability=excluded.availability,"
@@ -49,7 +62,8 @@ final class SnapshotHistory {
                 "INSERT INTO recipe_snapshots(id,recipe_json) VALUES(?,?) ON CONFLICT(id) DO NOTHING");
             PreparedStatement event = connection.prepareStatement(
                 "INSERT INTO machine_state_events(machine_id,observed_at,run_id,sequence,game_tick,availability,"
-                    + "activity,enabled,formed,energy_kind,recipe_id,group_id,group_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+                    + "activity,enabled,formed,energy_kind,recipe_id,group_id,group_name,recipe_sequence)"
+                    + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
             PreparedStatement gaps = connection.prepareStatement(
                 "SELECT 1 FROM data_gaps WHERE (machine_id=? OR machine_id IS NULL) AND from_at<? AND to_at>? LIMIT 1");
             PreparedStatement gap = connection.prepareStatement(
@@ -67,6 +81,7 @@ final class SnapshotHistory {
                     + " VALUES(?,?,?,?,?,?) ON CONFLICT(machine_id,started_at) DO UPDATE SET"
                     + " observed_ms=observed_ms+excluded.observed_ms,running_ms=running_ms+excluded.running_ms,"
                     + " unknown_ms=unknown_ms+excluded.unknown_ms,unloaded_ms=unloaded_ms+excluded.unloaded_ms")) {
+            Set<String> savedTemplates = new HashSet<>();
             for (MachineSnapshot snapshot : snapshots) {
                 final String machineId = snapshot.machineId.toString();
                 Previous previous = previous(select, machineId);
@@ -91,13 +106,13 @@ final class SnapshotHistory {
                 String groupName = previous == null ? null : previous.currentGroupName;
                 boolean changed = tracking && (previous == null || previous.runId != runId
                     || !previous.tracking || previous.differs(snapshot, recipeId, groupId, groupName));
-                if (recipeId != null && changed) {
+                if (recipeId != null && changed && savedTemplates.add(recipeId)) {
                     recipe.setString(1, recipeId);
                     recipe.setString(2, GSON.toJson(snapshot.recipe));
                     recipe.executeUpdate();
                 }
-                saveSnapshot(save, snapshot, now, runId, recipeId, tracking, groupId, groupName);
-                if (changed) stateEvent(event, snapshot, now, runId, recipeId, groupId, groupName);
+                saveSnapshot(save, snapshot, machineId, now, runId, recipeId, tracking, groupId, groupName);
+                if (changed) stateEvent(event, snapshot, machineId, now, runId, recipeId, groupId, groupName);
             }
         }
     }
@@ -164,9 +179,9 @@ final class SnapshotHistory {
         }
     }
 
-    private static void saveSnapshot(PreparedStatement save, MachineSnapshot s, long at, long runId, String recipeId,
-        boolean tracking, Long groupId, String groupName) throws SQLException {
-        save.setString(1, s.machineId.toString());
+    private static void saveSnapshot(PreparedStatement save, MachineSnapshot s, String machineId, long at, long runId,
+        String recipeId, boolean tracking, Long groupId, String groupName) throws SQLException {
+        save.setString(1, machineId);
         save.setString(2, s.worldId.toString());
         save.setInt(3, s.dimension);
         save.setInt(4, s.x);
@@ -187,22 +202,23 @@ final class SnapshotHistory {
         setLong(save, 19, s.energyPerTick);
         save.setString(20, recipeId);
         save.setBoolean(21, tracking);
-        // 快照只有运行信息。配方独立保存，避免每次采样重复写入大量物品数据。
-        Long removedAt = s.availability == Availability.REMOVED ? (s.removedAt != null ? s.removedAt : at) : null;
-        MachineSnapshot state = new MachineSnapshot(s.machineId, s.worldId, s.dimension, s.x, s.y, s.z, s.metaId,
-            s.name, s.machineClass, s.availability, s.activity, s.enabled, s.formed, s.energyKind, s.voltageTier,
-            at, s.sequence, s.gameTick, s.progress, s.maxProgress, s.energyPerTick, s.parallel, s.runSequence, null,
-            java.util.Collections.emptyList(), removedAt);
-        save.setString(22, GSON.toJson(state));
+        if (s.voltageTier == null) save.setNull(22, Types.INTEGER);
+        else save.setInt(22, s.voltageTier);
         setLong(save, 23, groupId);
         save.setString(24, groupName);
+        Long removedAt = s.availability == Availability.REMOVED ? (s.removedAt != null ? s.removedAt : at) : null;
         setLong(save, 25, removedAt);
+        save.setLong(26, s.gameTick);
+        save.setInt(27, s.progress);
+        save.setInt(28, s.maxProgress);
+        save.setInt(29, s.parallel);
+        save.setLong(30, s.runSequence);
         save.executeUpdate();
     }
 
-    private static void stateEvent(PreparedStatement event, MachineSnapshot s, long at, long runId, String recipeId,
-        Long groupId, String groupName) throws SQLException {
-        event.setString(1, s.machineId.toString());
+    private static void stateEvent(PreparedStatement event, MachineSnapshot s, String machineId, long at, long runId,
+        String recipeId, Long groupId, String groupName) throws SQLException {
+        event.setString(1, machineId);
         event.setLong(2, at);
         event.setLong(3, runId);
         event.setLong(4, s.sequence);
@@ -215,6 +231,7 @@ final class SnapshotHistory {
         event.setString(11, recipeId);
         setLong(event, 12, groupId);
         event.setString(13, groupName);
+        setLong(event, 14, recipeId == null || s.runSequence <= 0 ? null : s.runSequence);
         event.executeUpdate();
     }
 

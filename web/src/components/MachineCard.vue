@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import FleetName from './FleetName.vue'
 import { computed } from 'vue'
 import type { IconPack, Machine } from '../api'
 import {
-  dimensionName, faultKindName, lower, machineHasFault, machineName, machineNameParts, machineState,
+  currentConsumption, dimensionName, faultKindName, lower, machineHasFault, machineName, machineState,
   progressPercent, quantity, resourceIcon, stateName,
 } from '../display'
 import AssetIcon from './AssetIcon.vue'
@@ -20,7 +21,7 @@ const props = defineProps<{
 }>()
 
 defineEmits<{
-  select: [id: string]
+  select: [id: string, event: MouseEvent]
   toggleFavorite: [id: string]
 }>()
 
@@ -31,13 +32,13 @@ const alertBadge = computed(() => {
   return faultKindName(props.machine.faultKind)
 })
 const title = computed(() => machineName(props.machine))
-const nameParts = computed(() => machineNameParts(props.machine))
 const icon = computed(() => resourceIcon(props.machine, props.iconPack))
 const progress = computed(() => lower(props.machine.availability) === 'loaded' ? progressPercent(props.machine) : null)
 const energyKind = computed(() => lower(props.machine.energyKind))
 const energyText = computed(() => {
-  if (props.machine.energyPerTick == null) return ''
-  const raw = String(props.machine.energyPerTick)
+  const consumption = currentConsumption(props.machine)
+  if (consumption == null) return ''
+  const raw = String(consumption)
   if (raw === '0') return ''
   const unit = energyKind.value === 'eu' ? 'EU/t' : energyKind.value === 'steam' ? 'mB/t' : ''
   return `${quantity(raw)} ${unit}`.trim()
@@ -56,16 +57,14 @@ const distanceText = computed(() => {
       :class="{ 'is-hidden-machine': !!hiddenReason, 'has-alert': hasFault && state !== 'faulted' }"
       :data-state="state"
       :aria-pressed="selected"
-      @click="$emit('select', machine.machineId)"
+      :aria-label="[title, dimensionName(machine.dimension), groupName, hiddenReason, alertBadge, machine.recipeSummary, energyText, stateName(state)].filter(Boolean).join(' · ')"
+      @click="$emit('select', machine.machineId, $event)"
     >
       <template v-if="layout === 'grid'">
         <div class="card-head">
           <AssetIcon :src="icon" size="lg" fallback="machine" />
           <div class="card-title-group">
-            <strong class="card-name" :title="title">
-              <template v-if="nameParts.original">{{ nameParts.primary }}<span class="card-original-name"> ({{ nameParts.original }})</span></template>
-              <template v-else>{{ nameParts.primary }}</template>
-            </strong>
+            <FleetName class="card-name" :machine="machine" />
             <span class="card-sub">
               <span class="card-dim">{{ dimensionName(machine.dimension) }}</span>
               <span v-if="distanceText" class="tag-chip distance-chip">{{ distanceText }}</span>
@@ -97,10 +96,7 @@ const distanceText = computed(() => {
       <template v-else>
         <AssetIcon :src="icon" size="md" fallback="machine" />
         <div class="card-title-group">
-          <strong class="card-name" :title="title">
-            <template v-if="nameParts.original">{{ nameParts.primary }}<span class="card-original-name"> ({{ nameParts.original }})</span></template>
-            <template v-else>{{ nameParts.primary }}</template>
-          </strong>
+          <FleetName class="card-name" :machine="machine" />
           <span class="card-sub">
             <span class="card-dim">{{ dimensionName(machine.dimension) }}</span>
             <span v-if="distanceText" class="tag-chip distance-chip">{{ distanceText }}</span>

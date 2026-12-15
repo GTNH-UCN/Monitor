@@ -1,50 +1,53 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
-  ApiError, clearApiCache, isAccessExpired, isUnauthorized, items, message, request, setAccessExpiredHandler,
+  ApiError, clearApiCache, fetchFleet, isAccessExpired, isUnauthorized, items, message, request, setAccessExpiredHandler,
   type AlertRule, type Fault, type Group, type HiddenConfig, type History, type IconPack, type Machine,
   type Overview, type Page, type PlayerLocation, type QuickAlertRequest, type User,
 } from './api'
 import {
   coordinates, dimensionName, faultId, faultName, isAccountBound, lightSurface, lower,
   machineHasFault, machineModelKey, machineModelOptions, machineName, machineOptionLabel, machineState,
-  matchesMachine, matchesSearchText, missingBindingsText, resourceIcon, shortTime, stateName, validTheme,
+  machineMatcher, matchesMachine, matchesSearchText, warmMachineSearch, missingBindingsText, shortTime, stateName, validTheme,
   type ThemeColors,
 } from './display'
-import AssetIcon from './components/AssetIcon.vue'
-import FaultWorkspace from './components/FaultWorkspace.vue'
-import MachineCard from './components/MachineCard.vue'
+import FleetWindow, { type ModelBucket } from './components/FleetWindow.vue'
+import FleetNavigation from './components/FleetNavigation.vue'
+import type { BatchPatch } from './BatchBar.vue'
 import SearchableSelect, { type SelectOption } from './components/SearchableSelect.vue'
 import TimeRangeBar, { type TimeRange } from './components/TimeRangeBar.vue'
 import UiIcon, { type IconName } from './components/UiIcon.vue'
-import AlertsPage, { type AlertDraftSeed } from './AlertsPage.vue'
-import AuditPage from './AuditPage.vue'
-import AuthDialog from './AuthDialog.vue'
-import MachineDetail from './MachineDetail.vue'
-import SettingsPage from './SettingsPage.vue'
-import SilencePage, { type Silence } from './SilencePage.vue'
+import type { AlertDraftSeed } from './AlertsPage.vue'
+import type { Silence } from './SilencePage.vue'
 
+const AlertsPage = defineAsyncComponent(() => import('./AlertsPage.vue'))
+const AuditPage = defineAsyncComponent(() => import('./AuditPage.vue'))
+const AuthDialog = defineAsyncComponent(() => import('./AuthDialog.vue'))
+const BatchBar = defineAsyncComponent(() => import('./BatchBar.vue'))
+const Energy = defineAsyncComponent(() => import('./Energy.vue'))
+const FaultWorkspace = defineAsyncComponent(() => import('./components/FaultWorkspace.vue'))
+const MachineDetail = defineAsyncComponent(() => import('./MachineDetail.vue'))
+const RecipeHistory = defineAsyncComponent(() => import('./RecipeHistory.vue'))
+const SettingsPage = defineAsyncComponent(() => import('./SettingsPage.vue'))
+const SilencePage = defineAsyncComponent(() => import('./SilencePage.vue'))
 const TrendChart = defineAsyncComponent(() => import('./TrendChart.vue'))
 
-type Tab = 'machines' | 'faults' | 'alerts' | 'history' | 'silences' | 'settings' | 'audit'
+type Tab = 'machines' | 'faults' | 'rules' | 'history' | 'flow' | 'settings' | 'audit'
 type Theme = 'dark' | 'light' | 'custom'
 type Rank = { machineId: string; machinePresent?: boolean; name?: string; observedMs?: number; runningMs?: number; faultCount?: number }
 type Statistics = { from: number; to: number; days?: { startedAt: number; faultCount?: number }[]; machineRanks?: Rank[] }
 
 const utcDayMs = 86400000
 const titles: Record<Tab, string> = {
-  machines: '机器', faults: '当前故障', alerts: '通知规则', history: '历史与统计', silences: '静音规则', settings: '设置', audit: '操作日志',
+  machines: '机器', faults: '当前故障', rules: '通知与静音', history: '历史与统计', flow: '能耗流向', settings: '设置', audit: '操作日志',
 }
 const tabIcons: Record<Tab, IconName> = {
-  machines: 'cpu', faults: 'alert', alerts: 'bell', history: 'chart', silences: 'bell-off', audit: 'audit', settings: 'settings',
+  machines: 'cpu', faults: 'alert', rules: 'bell', history: 'chart', flow: 'bolt', audit: 'audit', settings: 'settings',
 }
 const accountBound = computed(() => isAccountBound(user.value))
 const tabs = computed<Tab[]>(() => {
-  if (!user.value) return ['machines', 'faults', 'history', 'silences', 'settings']
-  const list: Tab[] = ['machines', 'faults']
-  if (accountBound.value) list.push('alerts')
-  list.push('history', 'silences')
-  if (accountBound.value || user.value.role === 'admin') list.push('audit')
+  const list: Tab[] = ['machines', 'faults', 'flow', 'history', 'rules']
+  if (accountBound.value || user.value?.role === 'admin') list.push('audit')
   list.push('settings')
   return list
 })
@@ -74,8 +77,28 @@ const themeStyle = computed(() => theme.value === 'custom' ? {
   'color-scheme': lightSurface(palette.value.panel) ? 'light' : 'dark',
 } : {})
 
-const density = ref<'grid' | 'list'>(saved('layout') === 'list' ? 'list' : 'grid')
-const groupByModel = ref(saved('groupByModel') !== '0')
+// 保留已有布局偏好，新用户默认打开紧凑列表。
+const fullNames = ref(saved('fullNames') === '1')
+watch(fullNames, value => save('fullNames', value ? '1' : '0'))
+const previousLayout = saved('layout')
+const previousGrouping = saved('groupByModel')
+const newLayout = previousLayout === null && previousGrouping === null && saved('compact') === null
+const compact = ref((saved('compact') ?? (newLayout ? '1' : '0')) === '1')
+const multi = ref(false)
+const checked = ref(new Set<string>())
+const applying = ref(false)
+let anchorId = ''
+const ruleView = ref<'alerts' | 'silences'>('alerts')
+const recipeView = ref(false)
+const recipeHistory = ref<InstanceType<typeof RecipeHistory>>()
+const recipeMachine = ref('')
+const density = ref<'grid' | 'list'>(newLayout || previousLayout === 'list' ? 'list' : 'grid')
+const groupByModel = ref(!newLayout && previousGrouping !== '0')
+watch([compact, density, groupByModel], () => {
+  save('compact', compact.value ? '1' : '0')
+  save('layout', density.value)
+  save('groupByModel', groupByModel.value ? '1' : '0')
+})
 const collapsedVoltages = ref(new Set<string>())
 const expandedModels = ref(new Set<string>())
 const iconPack = ref<IconPack>(saved('iconPack') === 'modernity' ? 'modernity' : 'vanilla')
@@ -91,10 +114,10 @@ const nearbyAnchor = ref<PlayerLocation | null>(null)
 const nearbyLoading = ref(false)
 const previousOrderBeforeNearby = ref<string | null>(null)
 
-watch(density, value => save('layout', value))
-watch(groupByModel, value => save('groupByModel', value ? '1' : '0'))
 watch(iconPack, value => save('iconPack', value))
-watch(split, value => save('split', String(value)))
+watch([split, draggingSplit], ([value, dragging]) => {
+  if (!dragging) save('split', String(value))
+})
 watch(nearbyRadius, value => save('nearbyRadius', String(value)))
 
 function syncBodyBackground() {
@@ -126,7 +149,7 @@ const loginNotice = ref('')
 const silences = ref<Silence[]>([])
 const silencePending = ref(false)
 const silenceResetToken = ref(0)
-const hiddenConfig = ref<HiddenConfig>({ globalModels: [], personal: [] })
+const hiddenConfig = shallowRef<HiddenConfig>({ globalModels: [], personal: [] })
 const showHidden = ref(false)
 const alertRules = ref<AlertRule[]>([])
 const alertRulePending = ref(false)
@@ -147,14 +170,43 @@ const detailError = ref('')
 const hint = ref('')
 const tab = ref<Tab>('machines')
 const overview = ref<Overview | null>(null)
-const machines = ref<Machine[]>([])
-const groups = ref<Group[]>([])
-const favorites = ref(new Set<string>())
-const currentFaults = ref<Fault[]>([])
-const pastFaults = ref<Fault[]>([])
+const fleet = ref<InstanceType<typeof FleetWindow>>()
+// 接口快照只读。进度更新不应使名称索引、筛选和分组失效，卡片始终按 ID 取最新遥测。
+const machines = shallowRef<Machine[]>([])
+const catalog = shallowRef<Machine[]>([])
+const operating = shallowRef<Machine[]>([])
+const collator = new Intl.Collator('zh-CN')
+
+function publishMachines(next: Machine[]) {
+  const prev = machines.value
+  if (next === prev) return
+  let catalogChanged = prev.length !== next.length
+  let stateChanged = false
+  for (let i = 0; !catalogChanged && i < next.length; i++) {
+    const a = prev[i], b = next[i]
+    if (a === b) continue
+    catalogChanged = a.machineId !== b.machineId || a.alias !== b.alias || a.name !== b.name
+      || a.display?.name !== b.display?.name || a.machineClass !== b.machineClass || a.modelKey !== b.modelKey
+      || a.metaId !== b.metaId || a.dimension !== b.dimension || a.x !== b.x || a.y !== b.y || a.z !== b.z
+      || a.energyKind !== b.energyKind || a.voltageTier !== b.voltageTier || a.groupId !== b.groupId
+      || (lower(a.availability) === 'removed') !== (lower(b.availability) === 'removed')
+    if (a.availability !== b.availability || a.activity !== b.activity || a.faultKind !== b.faultKind) stateChanged = true
+  }
+  if (catalogChanged) {
+    catalog.value = next
+    warmMachineSearch(next)
+  }
+  if (catalogChanged || stateChanged) operating.value = next
+  machines.value = next
+}
+const groups = shallowRef<Group[]>([])
+const favorites = shallowRef(new Set<string>())
+const currentFaults = shallowRef<Fault[]>([])
+const pastFaults = shallowRef<Fault[]>([])
 const faultCursor = ref('')
 const pastFaultCursor = ref('')
 const faultPages = [1, 1]
+const faultRevisions = ['', '']
 const faultRequests = [0, 0]
 const faultAppending = ref([false, false])
 const statistics = ref<Statistics | null>(null)
@@ -201,6 +253,7 @@ function setFaultGroup(value: string | string[]) {
 }
 
 function clearFaultSelection() {
+  faultRead?.abort()
   faultEpoch++
   selectedFaultTab = null
   selectedFaultId.value = ''
@@ -220,6 +273,10 @@ let pollTimer: ReturnType<typeof setTimeout> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
 let hintTimer: ReturnType<typeof setTimeout> | undefined
 let mastheadObserver: ResizeObserver | null = null
+let refreshRead: AbortController | undefined
+let detailRead: AbortController | undefined
+let faultRead: AbortController | undefined
+let inspectTimer: number | undefined
 let refreshEpoch = 0
 let detailEpoch = 0
 let faultEpoch = 0
@@ -269,17 +326,24 @@ function hiddenReason(machine: Machine) {
   return ''
 }
 
-const hiddenCount = computed(() => machines.value.filter(m => hiddenReason(m) !== '').length)
-const hiddenNonRemovedCount = computed(() =>
-  machines.value.filter(m => lower(m.availability) !== 'removed' && hiddenReason(m) !== '').length,
-)
+const hiddenCounts = computed(() => {
+  let removed = 0, hidden = 0
+  for (const m of catalog.value) {
+    if (lower(m.availability) === 'removed') removed++
+    else if (hiddenReason(m)) hidden++
+  }
+  return { total: removed + hidden, hidden }
+})
 const unloadedCount = computed(() => {
   if (overview.value?.unloaded != null) return overview.value.unloaded
-  if (!machines.value.length && overview.value?.discovered !== 0) return null
-  return machines.value.filter(machine => lower(machine.availability) === 'unloaded').length
+  if (!catalog.value.length && overview.value?.discovered !== 0) return null
+  return operating.value.filter(machine => lower(machine.availability) === 'unloaded').length
 })
-const browserDimensions = computed(() => [...new Set(machines.value.map(machine => machine.dimension))].sort((a, b) => a - b))
-const browserModels = computed(() => machineModelOptions(machines.value))
+const browserDimensions = computed(() => [...new Set(catalog.value.map(machine => machine.dimension))].sort((a, b) => a - b))
+const browserModels = computed(() => {
+  const tiers = new Map(catalog.value.map(m => [machineModelKey(m), voltageGroupName(m)]))
+  return machineModelOptions(catalog.value).map(m => ({ ...m, label: m.label + ' · ' + tiers.get(m.key) }))
+})
 const dimensionSelectOptions = computed<SelectOption[]>(() => [
   { value: '', label: '所有维度' },
   ...browserDimensions.value.map(dim => ({ value: String(dim), label: dimensionName(dim), sublabel: `DIM ${dim}` })),
@@ -298,7 +362,13 @@ const modelFilterSelectOptions = computed<SelectOption[]>(() => [
     searchText: `${item.label} ${item.key}`,
   })),
 ])
-const machineMap = computed(() => new Map(machines.value.map(machine => [machine.machineId, machine])))
+function byMachineId(rows: Machine[]) {
+  const map = new Map<string, Machine>()
+  for (const m of rows) map.set(m.machineId, m)
+  return map
+}
+const machineMap = computed(() => byMachineId(machines.value))
+const catalogMap = computed(() => byMachineId(catalog.value))
 const selected = computed(() => detail.value?.machineId === selectedId.value ? detail.value : machineMap.value.get(selectedId.value))
 function machineDistance(machine: Machine): number | null {
   const anchor = nearbyAnchor.value
@@ -361,7 +431,7 @@ const nearbyInRangeCount = computed(() => {
   if (!anchor) return 0
   const radius = nearbyRadius.value
   let count = 0
-  for (const machine of machines.value) {
+  for (const machine of catalog.value) {
     if (!(showHidden.value || status.value === 'removed' || !hiddenReason(machine))) continue
     const dist = machineDistance(machine)
     if (dist !== null && dist <= radius) count++
@@ -387,14 +457,14 @@ function resetMachineFilters() {
 }
 
 function knownMachineName(id: string, storedName?: string) {
-  const machine = machineMap.value.get(id)
+  const machine = catalogMap.value.get(id)
   if (!machine) return storedName || '机器 ' + id.slice(0, 8)
   if (machine.alias?.trim() || machine.display?.name?.trim()) return machineName(machine)
   return storedName || machineName(machine)
 }
 
 function hasMachineSnapshot(row: { machineId: string; machinePresent?: boolean; availability?: string }) {
-  return row.machinePresent ?? (machineMap.value.has(row.machineId)
+  return row.machinePresent ?? (catalogMap.value.has(row.machineId)
     || ['loaded', 'unloaded', 'removed'].includes(lower(row.availability)))
 }
 
@@ -429,7 +499,7 @@ function resetFaultFilters(refreshList = true) {
   if (setFaultGroup('') && refreshList) void refresh()
 }
 const visibleFaults = computed(() => faultList.value.filter(fault => {
-  const machine = machineMap.value.get(fault.machineId)
+  const machine = catalogMap.value.get(fault.machineId)
   const text = [fault.machineName, fault.name, faultName(fault), machine?.alias, machine?.display?.name,
     machine?.name, fault.gtReason].filter(Boolean).join(' ')
   return (!faultText.value || matchesSearchText(text, faultText.value))
@@ -439,54 +509,52 @@ const visibleFaults = computed(() => faultList.value.filter(fault => {
     && (!faultSilence.value || !!fault.silenced === (faultSilence.value === 'yes'))
 }))
 
+// 中文排序开销较高，复用按名称排列的下标。后续的稳定排序保留同名机器的接口顺序。
+const nameOrder = computed(() => {
+  const labels = catalog.value.map(machineName)
+  return labels.map((_, i) => i).sort((i, j) => collator.compare(labels[i], labels[j]))
+})
+const orderedMachines = computed(() => {
+  const orders = order.value
+  const current = operating.value
+  const rows = orders === 'recent' ? [...machines.value] : nameOrder.value.map(i => current[i])
+  if (orders === 'distance' && nearbyAnchor.value) {
+    const distances = new Map<string, number>()
+    for (const m of rows) distances.set(m.machineId, machineDistance(m) ?? Number.POSITIVE_INFINITY)
+    return rows.sort((a, b) => {
+      const diff = distances.get(a.machineId)! - distances.get(b.machineId)!
+      return Math.abs(diff) > 1e-4 ? diff : 0
+    })
+  }
+  if (orders === 'recent') rows.sort((a, b) => b.observedAt - a.observedAt)
+  if (orders === 'status') rows.sort((a, b) => machineState(a).localeCompare(machineState(b)))
+  if (!favorites.value.size) return rows
+  const first: Machine[] = [], rest: Machine[] = []
+  for (const m of rows) (favorites.value.has(m.machineId) ? first : rest).push(m)
+  return first.concat(rest)
+})
 const visibleMachines = computed(() => {
   const anchor = nearbyAnchor.value
   const radius = nearbyRadius.value
-  const rows = machines.value.filter(machine => {
+  const match = search.value.trim() ? machineMatcher(search.value) : null
+  const indexed = catalogMap.value
+  const state = status.value, dim = dimension.value, model = machineType.value, groupId = group.value
+  const fuel = energy.value, onlyFavorites = favoritesOnly.value, all = showHidden.value || state === 'removed'
+  return orderedMachines.value.filter(machine => {
     if (anchor) {
       const dist = machineDistance(machine)
       if (dist === null || dist > radius) return false
     }
-    return (showHidden.value || status.value === 'removed' || !hiddenReason(machine))
-      && matchesMachine(machine, search.value)
-      && (!status.value || (status.value === 'faulted' ? machineHasFault(machine) : machineState(machine) === status.value))
-      && (!dimension.value || String(machine.dimension) === dimension.value)
-      && (!group.value || String(machine.groupId) === group.value)
-      && (!machineType.value || machineModelKey(machine) === machineType.value)
-      && (!energy.value || lower(machine.energyKind) === energy.value)
-      && (!favoritesOnly.value || favorites.value.has(machine.machineId))
-  })
-  return rows.sort((left, right) => {
-    if (order.value === 'distance' && anchor) {
-      const dl = machineDistance(left) ?? Number.POSITIVE_INFINITY
-      const dr = machineDistance(right) ?? Number.POSITIVE_INFINITY
-      if (Math.abs(dl - dr) > 1e-4) return dl - dr
-      return machineName(left).localeCompare(machineName(right), 'zh-CN')
-    }
-    const favDiff = Number(favorites.value.has(right.machineId)) - Number(favorites.value.has(left.machineId))
-    if (favDiff) return favDiff
-    if (order.value === 'recent') return right.observedAt - left.observedAt
-    if (order.value === 'status') {
-      const comparison = machineState(left).localeCompare(machineState(right))
-      if (comparison) return comparison
-    }
-    return machineName(left).localeCompare(machineName(right), 'zh-CN')
+    return (all || !hiddenReason(machine))
+      && (!state || (state === 'faulted' ? machineHasFault(machine) : machineState(machine) === state))
+      && (!dim || String(machine.dimension) === dim)
+      && (!groupId || String(machine.groupId) === groupId)
+      && (!model || machineModelKey(machine) === model)
+      && (!fuel || lower(machine.energyKind) === fuel)
+      && (!onlyFavorites || favorites.value.has(machine.machineId))
+      && (!match || match(indexed.get(machine.machineId)!))
   })
 })
-
-interface ModelBucket {
-  key: string
-  label: string
-  icon?: string
-  items: Machine[]
-  favorites: number
-  running: number
-  faulted: number
-  blocked: number
-  idle: number
-  unloaded: number
-  hidden: number
-}
 
 function modelBucketKey(machine: Machine) {
   const label = machine.display?.name || machine.name || '未知机器'
@@ -508,6 +576,7 @@ function voltageGroupName(machine: Machine) {
 const visibleModelCount = computed(() => new Set(visibleMachines.value.map(modelBucketKey)).size)
 
 const voltageGroups = computed(() => {
+  if (!groupByModel.value) return []
   const byVoltage = new Map<string, Machine[]>()
   for (const machine of visibleMachines.value) {
     const voltage = voltageGroupName(machine)
@@ -521,6 +590,12 @@ const voltageGroups = computed(() => {
   })
 })
 
+// 巡检顺序与屏幕上的电压、型号分区一致，定位折叠区域中的机器时自动展开。
+const navigationRows = computed(() => groupByModel.value
+  ? voltageGroups.value.flatMap(tier => tier.sections.flatMap(section =>
+    [...section.groups, ...section.singles].flatMap(bucket => bucket.items)))
+  : visibleMachines.value)
+
 function modelBuckets(machines: Machine[], voltage: string): ModelBucket[] {
   const map = new Map<string, ModelBucket>()
   for (const machine of machines) {
@@ -528,7 +603,7 @@ function modelBuckets(machines: Machine[], voltage: string): ModelBucket[] {
     const key = `${voltage}:${modelBucketKey(machine)}`
     let bucket = map.get(key)
     if (!bucket) {
-      bucket = { key, label, icon: resourceIcon(machine, iconPack.value), items: [], favorites: 0, running: 0, faulted: 0, blocked: 0, idle: 0, unloaded: 0, hidden: 0 }
+      bucket = { key, label, items: [], favorites: 0, running: 0, faulted: 0, blocked: 0, idle: 0, unloaded: 0, hidden: 0 }
       map.set(key, bucket)
     }
     bucket.items.push(machine)
@@ -546,13 +621,13 @@ function modelBuckets(machines: Machine[], voltage: string): ModelBucket[] {
       const da = machineDistance(a.items[0]) ?? Number.POSITIVE_INFINITY
       const db = machineDistance(b.items[0]) ?? Number.POSITIVE_INFINITY
       if (Math.abs(da - db) > 1e-4) return da - db
-      return a.label.localeCompare(b.label, 'zh-CN')
+      return collator.compare(a.label, b.label)
     })
   }
   return [...map.values()].sort((a, b) =>
     (Number(b.favorites > 0) - Number(a.favorites > 0))
     || (b.items.length - a.items.length)
-    || a.label.localeCompare(b.label, 'zh-CN'),
+    || collator.compare(a.label, b.label),
   )
 }
 
@@ -599,6 +674,14 @@ function isModelGroupExpanded(key: string) {
   return searchExpandsGroups.value || expandedModels.value.has(key)
 }
 
+// Shift 选中两个端点之间已展开的机器。巡检可自动展开，批量全选则包含所有匹配项。
+const expandedRows = computed(() => groupByModel.value
+  ? voltageGroups.value.flatMap(tier => !isVoltageGroupExpanded(tier.voltage) ? [] : tier.sections.flatMap(section => [
+      ...section.groups.flatMap(bucket => isModelGroupExpanded(bucket.key) ? bucket.items : []),
+      ...section.singles.map(bucket => bucket.items[0]),
+    ]))
+  : visibleMachines.value)
+
 function toggleModelGroup(key: string) {
   const next = new Set(expandedModels.value)
   if (next.has(key)) next.delete(key)
@@ -642,7 +725,7 @@ function applyRange(next: number | TimeRange | null) {
   appliedRange.value = next
   if (typeof next === 'number') editingRange.value = false
   resetFaultList(true)
-  detailEpoch++
+  cancelDetail()
   lastDetailHistoryAt = 0
   clearMachineHistory()
   historyLoading.value = tab.value === 'machines' && Boolean(selectedId.value)
@@ -666,31 +749,45 @@ function clickKpi(kind: 'all' | 'unloaded' | 'running' | 'faulted') {
   else if (kind === 'unloaded') status.value = status.value === 'unloaded' ? '' : 'unloaded'
 }
 
+let finishResize: (() => void) | undefined
 function startSplitResize(event: PointerEvent) {
   const container = (event.currentTarget as HTMLElement | null)?.parentElement
   if (!container) return
+  finishResize?.()
   draggingSplit.value = true
   const rect = container.getBoundingClientRect()
+  let frame = 0, latest = split.value
+  const commit = () => {
+    frame = 0
+    split.value = latest
+  }
   const onMove = (move: PointerEvent) => {
     const pct = Math.round(((move.clientX - rect.left) / rect.width) * 100)
-    split.value = Math.max(40, Math.min(70, pct))
+    latest = Math.max(40, Math.min(70, pct))
+    if (!frame) frame = requestAnimationFrame(commit)
   }
   const onUp = () => {
+    cancelAnimationFrame(frame)
+    commit()
     draggingSplit.value = false
     window.removeEventListener('pointermove', onMove)
     window.removeEventListener('pointerup', onUp)
     window.removeEventListener('pointercancel', onUp)
+    finishResize = undefined
   }
+  finishResize = onUp
   window.addEventListener('pointermove', onMove)
   window.addEventListener('pointerup', onUp)
   window.addEventListener('pointercancel', onUp)
 }
 
-async function listMachines() {
+async function listMachines(signal: AbortSignal) {
   const result: Machine[] = []
   let after = ''
   for (let pageIndex = 0; pageIndex < 100; pageIndex++) {
-    const page = await request<Page<Machine>>('/machines?limit=500&sort=id' + (after ? '&after=' + encodeURIComponent(after) : ''))
+    signal.throwIfAborted()
+    const path = '/machines?limit=500&sort=id' + (after ? '&after=' + encodeURIComponent(after) : '')
+    const page = await request<Page<Machine>>(path, 'GET', undefined, undefined, signal)
     result.push(...items(page))
     if (!page.nextCursor || page.nextCursor === after) return result
     after = page.nextCursor
@@ -702,6 +799,8 @@ async function listFaults(
   past: boolean, append = false, epoch?: number, time = buildRange(), onFailure: (ex: unknown) => void = noteFailure,
 ) {
   const index = past ? 1 : 0
+  // 追加页独立于自动刷新，避免新轮询中断用户的“加载更多”。
+  const signal = append ? undefined : refreshRead?.signal
   const cursor = past ? pastFaultCursor : faultCursor
   if (faultAppending.value[index] || (append && !cursor.value)) return
   const requestId = ++faultRequests[index]
@@ -713,17 +812,28 @@ async function listFaults(
   try {
     const result = new Map((append ? target.value : []).map(row => [faultId(row), row]))
     let next = append ? cursor.value : ''
+    let revision = append ? faultRevisions[index] : ''
     let fetched = 0
     do {
       if (next) query.set('cursor', next)
-      const response = await request<Page<Fault> | Fault[]>('/faults?' + query)
+      const response = await request<(Page<Fault> & {revision?: string}) | Fault[]>('/faults?' + query, 'GET', undefined, undefined, signal)
       if (requestId !== faultRequests[index] || epoch !== undefined && epoch !== refreshEpoch) return
+      const version = Array.isArray(response) ? '' : response.revision ?? ''
+      if (!append && fetched === 0) {
+        revision = version
+        // 深翻页时保留已读范围。历史窗口向前滚动越过尾项、静音到期或后页变化均重新分页。
+        if (version && version === faultRevisions[index] && faultPages[index] > 1
+          && !Array.isArray(response) && response.nextCursor && items(response).length === 100
+          && (!past || (target.value.at(-1)?.startedAt ?? 0) >= time[0])
+          && items(response).every((row, i) => target.value[i] && faultId(row) === faultId(target.value[i]))) return
+      } else if (version !== revision) revision = ''
       for (const row of items(response)) result.set(faultId(row), row)
       next = Array.isArray(response) ? '' : response.nextCursor ?? ''
       fetched++
     } while (!append && next && fetched < faultPages[index])
     target.value = [...result.values()]
     cursor.value = next
+    faultRevisions[index] = revision
     faultPages[index] = append ? Math.min(25, faultPages[index] + 1) : fetched
   } catch (ex) {
     if (requestId === faultRequests[index] && (epoch === undefined || epoch === refreshEpoch)) onFailure(ex)
@@ -737,6 +847,8 @@ function markAccessExpired() {
   accessExpired.value = true
   pollError.value = '外层访问授权已过期，请刷新页面重新完成验证。'
   refreshEpoch++
+  cancelDetail()
+  faultRead?.abort()
   clearTimeout(pollTimer)
 }
 
@@ -765,6 +877,7 @@ function updateUser(next: User | null) {
   const previous = user.value
   const changedAccount = previous?.csrfToken !== next?.csrfToken || previous?.accountId !== next?.accountId
   const changedBinding = isAccountBound(previous) !== isAccountBound(next) || previous?.playerId !== next?.playerId
+  if (changedAccount || changedBinding) endBatch()
   if (changedAccount) {
     clearApiCache()
     lastMetaRefreshAt = 0
@@ -781,10 +894,11 @@ function updateUser(next: User | null) {
   if (!isAccountBound(next)) {
     alertRules.value = []
     alertDraftSeed.value = null
-    if (tab.value === 'alerts') tab.value = lastMonitorTab
+    ruleView.value = 'silences'
   }
   if (!isAccountBound(next) && tab.value === 'audit' && next?.role !== 'admin') tab.value = lastMonitorTab
   if (changedAccount || previous?.role !== next?.role) {
+    faultRead?.abort()
     faultEpoch++
     faultDetailLoading.value = false
     if (faultDetail.value) faultDetail.value = { ...faultDetail.value, deliveries: undefined, notification: undefined }
@@ -822,6 +936,10 @@ function onPasswordChanged() {
 async function refresh(forceMeta = true) {
   if (accessExpired.value) return
   const epoch = ++refreshEpoch
+  refreshRead?.abort()
+  refreshRead = new AbortController()
+  const { signal } = refreshRead
+  const read = <T,>(path: string) => request<T>(path, 'GET', undefined, undefined, signal)
   clearTimeout(pollTimer)
   let cycleError = ''
   const recordCycleFailure = (ex: unknown) => {
@@ -831,33 +949,38 @@ async function refresh(forceMeta = true) {
   const page = tab.value
   const startingUser = user.value
   const time = buildRange()
-  const monitorPage = page !== 'settings' && page !== 'audit' && page !== 'alerts'
-  const needsMachines = page !== 'audit' || !machines.value.length
+  const statsPage = page === 'history' && !recipeView.value
+  const monitorPage = page !== 'settings' && page !== 'audit' && page !== 'rules'
   const startingBound = isAccountBound(startingUser)
   const nowMs = Date.now()
   const fetchMeta = forceMeta || !lastMetaRefreshAt || (nowMs - lastMetaRefreshAt >= META_POLL_MS)
-  const fetchAlertRules = page === 'alerts' && startingBound
+  const fetchAlertRules = page === 'rules' && startingBound
   const fetchIdentity = fetchMeta || !sessionChecked || page === 'settings' || (Boolean(startingUser) && !startingBound)
   let metaOk = true
   let identityConfirmed = false
+  // 非监控页只用机器目录。旧服务端分别读列表与概览，单项失败时仍可使用另一项。
+  const needsMachines = monitorPage || page !== 'audit' && (fetchMeta || !machines.value.length)
+  const snapshot = needsMachines ? fetchFleet(signal) : Promise.resolve(null)
   const monitoring = Promise.allSettled([
-    monitorPage ? request<Overview>('/overview') : Promise.resolve(null),
-    needsMachines ? listMachines() : Promise.resolve(null),
-    fetchMeta ? request<Group[] | Page<Group>>('/groups') : Promise.resolve(null),
+    monitorPage ? snapshot.then(result => result?.overview ?? read<Overview>('/overview')) : Promise.resolve(null),
+    needsMachines ? snapshot.then(result => result?.machines ?? listMachines(signal)) : Promise.resolve(null),
+    fetchMeta ? read<Group[] | Page<Group>>('/groups') : Promise.resolve(null),
     page === 'faults' ? listFaults(false, false, epoch, time, recordCycleFailure) : Promise.resolve(),
-    page === 'history' ? listFaults(true, false, epoch, time, recordCycleFailure) : Promise.resolve(),
-    page === 'history' ? request<Statistics>('/statistics' + rangeQuery(time)) : Promise.resolve(null),
-    page === 'silences' ? request<Silence[] | Page<Silence>>('/silences') : Promise.resolve(null),
-    fetchMeta ? request<HiddenConfig>('/hidden') : Promise.resolve(null),
+    statsPage ? listFaults(true, false, epoch, time, recordCycleFailure) : Promise.resolve(),
+    statsPage ? read<Statistics>('/statistics' + rangeQuery(time)) : Promise.resolve(null),
+    page === 'rules' ? read<Silence[] | Page<Silence>>('/silences') : Promise.resolve(null),
+    fetchMeta ? read<HiddenConfig>('/hidden') : Promise.resolve(null),
   ] as const).then(([summary, list, groupResult, , , stats, rules, hiddenResult]) => {
     if (epoch !== refreshEpoch) return
     if (summary.status === 'fulfilled') { if (summary.value) overview.value = summary.value }
     else recordCycleFailure(summary.reason)
-    if (list.status === 'fulfilled') { if (list.value) machines.value = list.value }
+    if (list.status === 'fulfilled') { if (list.value) publishMachines(list.value) }
     else recordCycleFailure(list.reason)
-    if (groupResult.status === 'fulfilled') { if (groupResult.value) groups.value = items(groupResult.value) }
+    if (groupResult.status === 'fulfilled') {
+      if (groupResult.value) groups.value = items(groupResult.value)
+    }
     else { metaOk = false; recordCycleFailure(groupResult.reason) }
-    if (stats.status === 'fulfilled') { if (page === 'history') statistics.value = stats.value }
+    if (stats.status === 'fulfilled') { if (statsPage) statistics.value = stats.value }
     else if (page === 'history') recordCycleFailure(stats.reason)
     if (rules.status === 'fulfilled') { if (rules.value) silences.value = items(rules.value) }
     else recordCycleFailure(rules.reason)
@@ -873,9 +996,9 @@ async function refresh(forceMeta = true) {
   })
   const identityCheck = (fetchIdentity || fetchMeta || fetchAlertRules)
     ? Promise.allSettled([
-        fetchIdentity && (startingUser || !sessionChecked) ? request<User>('/auth/me') : Promise.resolve(null),
-        fetchMeta && page === 'machines' && startingBound ? request<string[] | Page<string>>('/me/favorites') : Promise.resolve(null),
-        fetchAlertRules ? request<AlertRule[] | Page<AlertRule>>('/alert-rules') : Promise.resolve(null),
+        fetchIdentity && (startingUser || !sessionChecked) ? read<User>('/auth/me') : Promise.resolve(null),
+        fetchMeta && page === 'machines' && startingBound ? read<string[] | Page<string>>('/me/favorites') : Promise.resolve(null),
+        fetchAlertRules ? read<AlertRule[] | Page<AlertRule>>('/alert-rules') : Promise.resolve(null),
       ] as const).then(([identity, favoriteResult, alertRuleResult]) => {
         if (epoch !== refreshEpoch) return false
         let nextUser = startingUser
@@ -898,7 +1021,10 @@ async function refresh(forceMeta = true) {
           && nextUser?.csrfToken === startingUser?.csrfToken) nextUser = null
         const changedAccount = updateUser(nextUser)
         if (!changedAccount) {
-          if (favoriteResult.status === 'fulfilled' && favoriteResult.value) favorites.value = new Set(items(favoriteResult.value))
+          if (favoriteResult.status === 'fulfilled' && favoriteResult.value) {
+            const ids = items(favoriteResult.value)
+            if (ids.length !== favorites.value.size || ids.some(id => !favorites.value.has(id))) favorites.value = new Set(ids)
+          }
           if (favoriteResult.status === 'rejected' && !unauthorized(favoriteResult.reason)
             && !(favoriteResult.reason instanceof ApiError && favoriteResult.reason.code === 'account_binding_required')) {
             metaOk = false
@@ -924,12 +1050,12 @@ async function refresh(forceMeta = true) {
   }
   pollError.value = cycleError
   if (fetchMeta && metaOk) lastMetaRefreshAt = nowMs
-  if (tab.value !== page || changedAccount && user.value && (page === 'machines' || page === 'alerts' || page === 'settings')) {
+  if (tab.value !== page || changedAccount && user.value && (page === 'machines' || page === 'rules' || page === 'settings')) {
     void refresh(true)
     return
   }
-  if (page === 'machines' && selectedId.value) await loadDetail(time, true, forceMeta)
-  if ((page === 'faults' || page === 'history') && selectedFaultId.value) await loadFault(selectedFaultId.value)
+  if (page === 'machines' && mobileDetail.value && selectedId.value && !inspectTimer) await loadDetail(time, true, forceMeta)
+  if ((page === 'faults' || statsPage) && selectedFaultId.value) await loadFault(selectedFaultId.value)
   if (page === 'settings' && fetchMeta && !forceMeta) void settings.value?.reload()
   if (epoch === refreshEpoch && !accessExpired.value) {
     pollTimer = setTimeout(() => void refresh(false), document.visibilityState === 'hidden' ? HIDDEN_POLL_MS : FOREGROUND_POLL_MS)
@@ -944,6 +1070,7 @@ async function manualRefresh() {
   try {
     await refresh(true)
     if (!accessExpired.value) {
+      await recipeHistory.value?.reload()
       audit.value?.reload()
       await settings.value?.reload()
     }
@@ -964,49 +1091,142 @@ function clearMachineHistory() {
   machineFaultsError.value = ''
 }
 
+function cancelDetail() {
+  detailEpoch++
+  clearTimeout(inspectTimer)
+  inspectTimer = undefined
+  detailRead?.abort()
+  detailRead = undefined
+  historyLoading.value = false
+}
+watch(mobileDetail, open => {
+  if (open) return
+  cancelDetail()
+  if (window.innerWidth <= 820 && tab.value === 'machines' && selectedId.value && !multi.value) {
+    void fleet.value?.locate(selectedId.value)
+  }
+}, { flush: 'post' })
+
 async function loadDetail(time = buildRange(), silent = false, forceHistory = !silent) {
   const id = selectedId.value
   if (!id) return
   const epoch = ++detailEpoch
+  detailRead?.abort()
+  detailRead = new AbortController()
+  const { signal } = detailRead
+  const read = <T,>(path: string) => request<T>(path, 'GET', undefined, undefined, signal)
   const nowMs = Date.now()
   const fetchHistory = forceHistory || lastDetailHistoryId !== id || !history.value
     || (nowMs - lastDetailHistoryAt >= DETAIL_HISTORY_POLL_MS)
   if (fetchHistory && (!silent || !history.value)) historyLoading.value = true
   const faultUrl = `/faults?state=all&machineId=${encodeURIComponent(id)}&from=${time[0]}&to=${time[1]}&limit=100`
-  const results = await Promise.allSettled([
-    request<Machine>('/machines/' + id),
-    fetchHistory ? request<History>('/machines/' + id + '/history' + rangeQuery(time)) : Promise.resolve(null),
-    fetchHistory ? request<Page<Fault> | Fault[]>(faultUrl) : Promise.resolve(null),
-  ] as const)
+  // 实时详情先到即可展示，长区间历史查询不会阻塞本机配方。
+  const snapshot = read<Machine>('/machines/' + id)
+  const historyRead = fetchHistory ? Promise.allSettled([
+    read<History>('/machines/' + id + '/history' + rangeQuery(time)),
+    read<Page<Fault> | Fault[]>(faultUrl),
+  ] as const) : null
+  try {
+    const machine = await snapshot
+    if (epoch !== detailEpoch || id !== selectedId.value) return
+    detail.value = machine
+  } catch (error) {
+    if (epoch !== detailEpoch || id !== selectedId.value) return
+    if (error instanceof ApiError && error.status === 404) {
+      cancelDetail()
+      selectedId.value = ''
+      detail.value = null
+      clearMachineHistory()
+      mobileDetail.value = false
+      actionError.value = '暂无可查看的机器快照。'
+      return
+    }
+    noteFailure(error)
+  }
+  if (!historyRead) return
+  const [historyResult, faultsResult] = await historyRead
   if (epoch !== detailEpoch || id !== selectedId.value) return
   historyLoading.value = false
-  const [detailResult, historyResult, faultsResult] = results
-  if (detailResult.status === 'fulfilled') detail.value = detailResult.value
-  else if (detailResult.reason instanceof ApiError && detailResult.reason.status === 404) {
-    selectedId.value = ''
-    detail.value = null
-    clearMachineHistory()
-    mobileDetail.value = false
-    actionError.value = '暂无可查看的机器快照。'
-    return
-  } else noteFailure(detailResult.reason)
-  if (fetchHistory) {
-    if (historyResult.status === 'fulfilled' && faultsResult.status === 'fulfilled') {
-      lastDetailHistoryAt = nowMs
-      lastDetailHistoryId = id
-    }
-    detailError.value = historyResult.status === 'rejected' ? message(historyResult.reason) : ''
-    machineFaultsError.value = faultsResult.status === 'rejected' ? message(faultsResult.reason) : ''
-    if (historyResult.status === 'fulfilled' && historyResult.value) history.value = historyResult.value
-    if (faultsResult.status === 'fulfilled' && faultsResult.value) {
-      const val = faultsResult.value
-      machineFaults.value = items(val)
-      machineFaultsCursor.value = Array.isArray(val) ? '' : (val.nextCursor ?? '')
-    }
+  if (historyResult.status === 'fulfilled' && faultsResult.status === 'fulfilled') {
+    lastDetailHistoryAt = nowMs
+    lastDetailHistoryId = id
+  }
+  detailError.value = historyResult.status === 'rejected' ? message(historyResult.reason) : ''
+  machineFaultsError.value = faultsResult.status === 'rejected' ? message(faultsResult.reason) : ''
+  if (historyResult.status === 'fulfilled') history.value = historyResult.value
+  if (faultsResult.status === 'fulfilled') {
+    const val = faultsResult.value
+    machineFaults.value = items(val)
+    machineFaultsCursor.value = Array.isArray(val) ? '' : (val.nextCursor ?? '')
   }
 }
 
-function choose(id: string) {
+const flowBoard = computed(() => ({
+  machines: machines.value.filter(m => !hiddenReason(m)), voltage: voltageGroupName, iconPack: iconPack.value, choose: openMachine,
+}))
+
+const board = computed(() => ({
+  fullNames: fullNames.value, density: density.value, grouped: groupByModel.value, compact: compact.value, selected: selectedId.value,
+  multi: multi.value, checked: checked.value, groups: groupMap.value,
+  favorites: favorites.value, iconPack: iconPack.value, hidden: hiddenReason,
+  distance: nearbyAnchor.value ? machineDistance : undefined,
+  voltage: voltageGroupName, choose, favorite, check,
+}))
+
+function beginBatch() {
+  if (!ensureBoundAccount()) return false
+  actionError.value = ''
+  multi.value = true
+  mobileDetail.value = false
+  return true
+}
+function endBatch() {
+  checked.value = new Set()
+  anchorId = ''
+  multi.value = false
+}
+function canSelect(id: string) {
+  return machineMap.value.get(id)?.availability !== 'REMOVED' || checked.value.has(id)
+}
+
+function toggleSet(ids: string[]) {
+  ids = ids.filter(canSelect)
+  const remove = ids.every(id => checked.value.has(id))
+  for (const id of ids) {
+    if (remove) checked.value.delete(id)
+    else checked.value.add(id)
+  }
+}
+function check(id: string, range: boolean) {
+  if (applying.value || !canSelect(id) || !multi.value && !beginBatch()) return
+  if (range && anchorId) {
+    const ids = expandedRows.value.map(m => m.machineId).filter(canSelect)
+    const a = ids.indexOf(anchorId), b = ids.indexOf(id)
+    if (a >= 0 && b >= 0) {
+      for (const item of ids.slice(Math.min(a,b), Math.max(a,b)+1)) checked.value.add(item)
+      return
+    }
+  }
+  anchorId = id
+  toggleSet([id])
+}
+async function applyBatch(patch: BatchPatch) {
+  if (applying.value) return
+  applying.value = true
+  try {
+    if (await mutation('/machines/batch','POST',patch)) {
+      endBatch()
+      flashHint('批量编辑已应用，共选择 ' + patch.ids.length + ' 台机器')
+    } else if (accountBound.value && multi.value) await refresh()
+  } finally { applying.value = false }
+}
+function showRecipes(id = '') {
+  recipeMachine.value = id
+  recipeView.value = true
+  if (tab.value !== 'history') go('history', true)
+}
+function choose(id: string, navigating = false) {
+  cancelDetail()
   if (selectedId.value !== id) {
     detail.value = null
     clearMachineHistory()
@@ -1014,7 +1234,23 @@ function choose(id: string) {
   lastDetailHistoryAt = 0
   selectedId.value = id
   mobileDetail.value = true
-  void loadDetail()
+  if (navigating) {
+    // 连按时立即展示本地摘要，停在目标机台后再读取配方和历史。
+    historyLoading.value = true
+    inspectTimer = window.setTimeout(() => {
+      inspectTimer = undefined
+      void loadDetail()
+    }, 90)
+  } else void loadDetail()
+}
+
+async function inspect(id: string) {
+  const machine = machineMap.value.get(id)
+  if (!machine) return
+  revealMachine(machine)
+  choose(id, true)
+  await nextTick()
+  if (id === selectedId.value) await fleet.value?.locate(id)
 }
 
 function openFaultFromMachine(fault: Fault) {
@@ -1032,10 +1268,10 @@ function openFaultFromMachine(fault: Fault) {
   faultDetail.value = null
   faultDetailError.value = ''
   lastMonitorTab = targetTab
+  recipeView.value = false
   tab.value = targetTab
   mobileDetail.value = true
-  ++detailEpoch
-  historyLoading.value = false
+  cancelDetail()
   void loadFault(id)
   void refresh()
 }
@@ -1076,11 +1312,8 @@ async function openMachine(machineId: string) {
   lastMonitorTab = 'machines'
   tab.value = 'machines'
   mobileDetail.value = true
-  const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(machineId) : machineId
-  const cardSelector = `[data-machine-id="${escaped}"]`
   await nextTick()
-  const initialCard = document.querySelector(cardSelector)
-  initialCard?.scrollIntoView({ block: 'nearest' })
+  const initialCard = await fleet.value?.locate(machineId)
 
   // 等待新的机器数据时，用户仍能操作列表。后续操作优先于这次定位。
   let viewChanged = false
@@ -1098,11 +1331,11 @@ async function openMachine(machineId: string) {
   }
   if (viewChanged || tab.value !== 'machines' || selectedId.value !== machineId) return
   const resolved = machineMap.value.get(machineId)
-  if (!resolved || (initialCard && initialCard === document.querySelector(cardSelector))) return
+  if (!resolved || (initialCard && initialCard.isConnected)) return
   // 首次拿到目标，或刷新后卡片换组、被筛选掉时，再按最新快照定位。
   revealMachine(resolved)
   await nextTick()
-  document.querySelector(cardSelector)?.scrollIntoView({ block: 'nearest' })
+  await fleet.value?.locate(machineId)
 }
 
 function ensureBoundAccount() {
@@ -1139,7 +1372,8 @@ function createAlertForMachine(machine: Machine) {
     targetKey: machine.machineId,
     targetLabel: machineName(machine),
   }
-  go('alerts')
+  ruleView.value = 'alerts'
+  go('rules')
 }
 
 async function changeAlertRule(path: string, method: string, data?: unknown, onSaved?: () => void) {
@@ -1171,9 +1405,11 @@ async function createQuickAlert(data: QuickAlertRequest): Promise<AlertRule | nu
 
 async function loadFault(id: string) {
   const epoch = ++faultEpoch
+  faultRead?.abort()
+  faultRead = new AbortController()
   faultDetailLoading.value = true
   try {
-    const view = await request<Fault>('/faults/' + id)
+    const view = await request<Fault>('/faults/' + id, 'GET', undefined, undefined, faultRead.signal)
     if (epoch !== faultEpoch || selectedFaultId.value !== id) return
     faultDetail.value = view
     faultDetailError.value = ''
@@ -1196,13 +1432,16 @@ function chooseFault(id: string) {
   void loadFault(id)
 }
 
-function go(next: Tab) {
-  if (next === 'machines' || next === 'faults' || next === 'history' || next === 'silences') lastMonitorTab = next
+function go(next: Tab, recipes = false) {
+  if (tab.value !== next) flashHint('')
+  if (next === 'history') recipeView.value = recipes
+  if (next === 'rules' && tab.value !== 'rules') ruleView.value = accountBound.value ? 'alerts' : 'silences'
+  if (next === 'machines' || next === 'faults' || next === 'history' || next === 'flow') lastMonitorTab = next
   tab.value = next
   mobileDetail.value = false
   if (next !== 'machines') {
-    ++detailEpoch
-    historyLoading.value = false
+    if (multi.value) endBatch()
+    cancelDetail()
   }
   if (selectedFaultTab && selectedFaultTab !== next) clearFaultSelection()
   void refresh()
@@ -1263,16 +1502,25 @@ function resetFaultList(past: boolean) {
   cursor.value = ''
   faultRequests[index]++
   faultPages[index] = 1
+  faultRevisions[index] = ''
   faultAppending.value[index] = false
 }
 
 function onKeydown(event: KeyboardEvent) {
+  if (document.querySelector('dialog[open]')) return
+  if (event.key === 'Escape' && !event.defaultPrevented && tab.value === 'machines' && multi.value && !mobileDetail.value && !applying.value) {
+    endBatch()
+    return
+  }
   if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
     const tag = (event.target as HTMLElement | null)?.tagName
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
     if (tab.value === 'machines' && machineSearchInput.value) {
       event.preventDefault()
       machineSearchInput.value.focus()
+    } else if (tab.value === 'flow' || tab.value === 'history' && recipeView.value) {
+      event.preventDefault()
+      document.querySelector<HTMLInputElement>('.energy input, .recipe-history .query input[type=search]')?.focus()
     } else if ((tab.value === 'faults' || tab.value === 'history') && faultSearchInput.value) {
       event.preventDefault()
       faultSearchInput.value.focus()
@@ -1282,7 +1530,16 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 
+function syncClock() {
+  clearInterval(clockTimer)
+  if (!document.hidden) {
+    now.value = Date.now()
+    clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
+  }
+}
+
 function onVisibilityChange() {
+  syncClock()
   if (document.visibilityState === 'visible') void refresh()
 }
 
@@ -1294,7 +1551,7 @@ function updateHeaderHeight() {
 
 onMounted(() => {
   setAccessExpiredHandler(markAccessExpired)
-  clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
+  syncClock()
   window.addEventListener('keydown', onKeydown)
   document.addEventListener('visibilitychange', onVisibilityChange)
   if (mastheadEl.value && typeof ResizeObserver !== 'undefined') {
@@ -1313,7 +1570,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   refreshEpoch++
-  detailEpoch++
+  refreshRead?.abort()
+  cancelDetail()
+  faultRead?.abort()
+  finishResize?.()
   faultEpoch++
 })
 </script>
@@ -1398,7 +1658,7 @@ onBeforeUnmount(() => {
             <div class="kpi-label">已发现机器</div>
             <div class="kpi-value">{{ overview?.discovered ?? '—' }}</div>
             <div class="kpi-meta">
-              {{ hiddenNonRemovedCount > 0 ? `含 ${hiddenNonRemovedCount} 台已隐藏` : '全部存活台数' }}
+              {{ hiddenCounts.hidden > 0 ? `含 ${hiddenCounts.hidden} 台已隐藏` : '全部存活台数' }}
             </div>
           </div>
           <span class="kpi-icon"><UiIcon name="cpu" :size="18" /></span>
@@ -1529,7 +1789,7 @@ onBeforeUnmount(() => {
                 @click="showHidden = !showHidden"
               >
                 <UiIcon :name="showHidden ? 'eye' : 'eye-off'" :size="13" />
-                显示所有机器<span v-if="hiddenCount" class="count-chip">{{ hiddenCount }}</span>
+                显示所有机器<span v-if="hiddenCounts.total" class="count-chip">{{ hiddenCounts.total }}</span>
               </button>
 
               <button
@@ -1543,6 +1803,9 @@ onBeforeUnmount(() => {
                 按电压和型号分组
               </button>
 
+              <button type="button" class="small compact-toggle" :aria-pressed="compact" @click="compact = !compact" title="在当前网格或列表中切换信息密度">
+                <UiIcon name="layers" :size="13"/>紧凑
+              </button>
               <div class="segmented" aria-label="列表布局">
                 <button type="button" :aria-pressed="density === 'grid'" @click="density = 'grid'">
                   <UiIcon name="grid" :size="13" />
@@ -1641,7 +1904,7 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <section class="pane-split" :class="{ 'show-mobile-detail': mobileDetail }" :style="{ '--list-size': split + '%' }">
+        <section class="pane-split machine-split" :class="{ 'show-mobile-detail': mobileDetail, 'full-width': !mobileDetail }" :style="{ '--list-size': split + '%' }">
           <section class="list-pane panel" aria-label="机器列表">
             <div class="pane-heading">
               <div class="pane-heading-title">
@@ -1651,128 +1914,33 @@ onBeforeUnmount(() => {
               <span v-if="groupByModel && visibleModelCount" class="subtle" style="font-size: 12px">
                 {{ visibleModelCount }} 种型号
               </span>
+              <button class="small name-toggle" :aria-pressed="fullNames" title="展开别名与原名，允许换行" @click="fullNames = !fullNames">显示全名</button>
+              <button v-if="!multi" class="small start-multi" title="也可按 Ctrl 或 Shift 点击机器" @click="beginBatch">
+                <UiIcon name="check" :size="13"/>多选
+              </button>
+              <FleetNavigation v-if="!multi" :machines="navigationRows" :selected-id="selectedId" :open="inspect"/>
+              <span v-else class="muted range-help">按 Shift 连选，切换布局和筛选保留已选</span>
             </div>
+            <BatchBar v-if="multi" :machines="machines" :visible="visibleMachines" :selected="checked"
+              :groups="groups" :favorites="favorites" :pending="applying" :error="actionError"
+              @select="checked = $event; anchorId = ''" @cancel="endBatch" @apply="applyBatch"/>
 
             <div v-if="!visibleMachines.length" class="empty">
               <UiIcon name="cpu" :size="26" />
               <p>当前没有符合条件的机器。</p>
               <div class="action-row" style="justify-content: center">
                 <button v-if="activeMachineFilters" type="button" class="small subtle-btn" @click="resetMachineFilters">重置筛选条件</button>
-                <button v-if="!showHidden && hiddenCount > 0" type="button" class="small subtle-btn" @click="showHidden = true">
-                  显示已隐藏的 {{ hiddenCount }} 台机器
+                <button v-if="!showHidden && hiddenCounts.total > 0" type="button" class="small subtle-btn" @click="showHidden = true">
+                  显示已隐藏的 {{ hiddenCounts.total }} 台机器
                 </button>
               </div>
             </div>
 
-            <div v-else-if="groupByModel" class="voltage-groups">
-              <section v-for="tier in voltageGroups" :key="tier.voltage" class="voltage-group">
-                <button
-                  type="button"
-                  class="voltage-group-header"
-                  :disabled="searchExpandsGroups"
-                  :aria-expanded="isVoltageGroupExpanded(tier.voltage)"
-                  @click="toggleVoltageGroup(tier.voltage)"
-                >
-                  <strong>{{ tier.voltage }}</strong>
-                  <span class="count-chip">{{ tier.count }} 台</span>
-                  <UiIcon :name="isVoltageGroupExpanded(tier.voltage) ? 'chevron-down' : 'chevron-right'" :size="16" />
-                </button>
-                <div v-if="isVoltageGroupExpanded(tier.voltage)" class="model-groups">
-                  <template v-for="section in tier.sections" :key="section.key">
-                    <section v-for="bucket in section.groups" :key="bucket.key" class="model-group-card">
-                      <button
-                        type="button"
-                        class="model-group-header"
-                        :disabled="searchExpandsGroups"
-                        :aria-expanded="isModelGroupExpanded(bucket.key)"
-                        @click="toggleModelGroup(bucket.key)"
-                      >
-                        <span class="model-group-left">
-                          <AssetIcon :src="bucket.icon" size="md" fallback="machine" />
-                          <span class="model-group-title">
-                            <strong>{{ bucket.label }}</strong>
-                            <span class="model-group-stats">
-                              <span class="count-chip">{{ bucket.items.length }} 台</span>
-                              <span v-if="bucket.favorites" class="tag-chip accent">
-                                <UiIcon name="star-fill" :size="11" />
-                                {{ bucket.favorites }} 收藏
-                              </span>
-                              <span v-if="bucket.running" class="tag-chip good">{{ bucket.running }} 运行</span>
-                              <span v-if="bucket.faulted" class="tag-chip fault">{{ bucket.faulted }} 故障</span>
-                              <span v-if="bucket.blocked" class="tag-chip accent">{{ bucket.blocked }} 阻塞</span>
-                              <span v-if="bucket.idle" class="tag-chip">{{ bucket.idle }} 待机</span>
-                              <span v-if="bucket.unloaded" class="tag-chip">{{ bucket.unloaded }} 未加载</span>
-                              <span v-if="bucket.hidden" class="tag-chip accent">{{ bucket.hidden }} 隐藏</span>
-                            </span>
-                          </span>
-                        </span>
-                        <UiIcon
-                          :name="isModelGroupExpanded(bucket.key) ? 'chevron-down' : 'chevron-right'"
-                          :size="16"
-                        />
-                      </button>
-                      <div v-if="isModelGroupExpanded(bucket.key)" class="model-group-body">
-                        <div class="machine-collection" :data-layout="density">
-                          <MachineCard
-                            v-for="machine in bucket.items"
-                            :key="machine.machineId"
-                            :machine="machine"
-                            :selected="selectedId === machine.machineId"
-                            :favorite="favorites.has(machine.machineId)"
-                            :layout="density"
-                            :icon-pack="iconPack"
-                            :group-name="machine.groupId ? groupMap.get(String(machine.groupId)) : undefined"
-                            :hidden-reason="hiddenReason(machine)"
-                            :distance="nearbyAnchor ? machineDistance(machine) : null"
-                            @select="choose"
-                            @toggle-favorite="favorite"
-                          />
-                        </div>
-                      </div>
-                    </section>
-                    <div
-                      v-if="section.singles.length"
-                      class="machine-collection"
-                      style="padding: 0"
-                      :data-layout="density"
-                    >
-                      <MachineCard
-                        v-for="bucket in section.singles"
-                        :key="bucket.items[0].machineId"
-                        :machine="bucket.items[0]"
-                        :selected="selectedId === bucket.items[0].machineId"
-                        :favorite="favorites.has(bucket.items[0].machineId)"
-                        :layout="density"
-                        :icon-pack="iconPack"
-                        :group-name="bucket.items[0].groupId ? groupMap.get(String(bucket.items[0].groupId)) : undefined"
-                        :hidden-reason="hiddenReason(bucket.items[0])"
-                        :distance="nearbyAnchor ? machineDistance(bucket.items[0]) : null"
-                        @select="choose"
-                        @toggle-favorite="favorite"
-                      />
-                    </div>
-                  </template>
-                </div>
-              </section>
-            </div>
+            <FleetWindow v-else ref="fleet" :rows="visibleMachines" :live="machineMap"
+              :tiers="voltageGroups" :board="board" :search-expands="searchExpandsGroups"
+              :expanded-models="expandedModels" :collapsed-voltages="collapsedVoltages"
+              @toggle-voltage="toggleVoltageGroup" @toggle-model="toggleModelGroup" @toggle-set="toggleSet"/>
 
-            <!-- 常规网格 / 列表模式 -->
-            <div v-else class="machine-collection" :data-layout="density">
-              <MachineCard
-                v-for="machine in visibleMachines"
-                :key="machine.machineId"
-                :machine="machine"
-                :selected="selectedId === machine.machineId"
-                :favorite="favorites.has(machine.machineId)"
-                :layout="density"
-                :icon-pack="iconPack"
-                :group-name="machine.groupId ? groupMap.get(String(machine.groupId)) : undefined"
-                :hidden-reason="hiddenReason(machine)"
-                :distance="nearbyAnchor ? machineDistance(machine) : null"
-                @select="choose"
-                @toggle-favorite="favorite"
-              />
-            </div>
           </section>
 
           <div
@@ -1785,9 +1953,12 @@ onBeforeUnmount(() => {
           />
 
           <section class="detail-pane panel" aria-label="机器详情">
-            <button type="button" class="mobile-back quiet small" @click="mobileDetail = false">‹ 返回机器列表</button>
+            <div class="detail-tools">
+              <button type="button" class="quiet small" @click="mobileDetail = false">‹ 返回机器列表</button>
+              <button v-if="selected" class="small" @click="showRecipes(selectedId)"><UiIcon name="clock"/>本机配方历史</button>
+            </div>
             <MachineDetail
-              v-if="selected"
+              v-if="mobileDetail && selected"
               :key="selected.machineId + ':' + (user?.accountId ?? '')"
               :machine="selected"
               :history="history"
@@ -1829,182 +2000,197 @@ onBeforeUnmount(() => {
         </section>
       </template>
 
+      <Energy v-else-if="tab === 'flow'" :board="flowBoard" :now="now"/>
+
       <!-- 故障 & 历史与统计 -->
       <section v-else-if="tab === 'faults' || tab === 'history'" class="history-view">
-        <div v-if="tab === 'history'" class="toolbar-panel">
-          <TimeRangeBar
-            :applied-range="appliedRange"
-            :editing-range="editingRange"
-            :custom-from="customFrom"
-            :custom-to="customTo"
-            :draft-range="draftRange"
-            @apply="applyRange"
-            @update:editing-range="editingRange = $event"
-            @update:custom-from="customFrom = $event"
-            @update:custom-to="customTo = $event"
-          />
+        <div v-if="tab === 'history'" class="section-tabs segmented">
+          <button :aria-pressed="!recipeView" @click="go('history')">运行统计与故障</button>
+          <button :aria-pressed="recipeView" @click="showRecipes()">配方历史</button>
         </div>
-
-        <section v-if="tab === 'history' && (dayPoints.length || ranking.length)" class="panel">
-          <div class="pane-heading">
-            <div class="pane-heading-title">
-              <h2>运行概况</h2>
-            </div>
-            <span class="count-chip">按 UTC 日汇总 · {{ statisticsDates }}</span>
+        <RecipeHistory ref="recipeHistory" v-if="tab === 'history' && recipeView" :machines="machines" :machine-id="recipeMachine" :icon-pack="iconPack" @open="openMachine"/>
+        <template v-else>
+          <div v-if="tab === 'history'" class="toolbar-panel">
+            <TimeRangeBar
+              :applied-range="appliedRange"
+              :editing-range="editingRange"
+              :custom-from="customFrom"
+              :custom-to="customTo"
+              :draft-range="draftRange"
+              @apply="applyRange"
+              @update:editing-range="editingRange = $event"
+              @update:custom-from="customFrom = $event"
+              @update:custom-to="customTo = $event"
+            />
           </div>
-          <div class="analytics-grid">
-            <TrendChart v-if="dayPoints.length" :points="dayPoints" label="每日故障" daily />
-            <div v-if="ranking.length" class="rank-list">
-              <button
-                v-for="row in ranking"
-                :key="row.machineId"
-                type="button"
-                class="rank-item"
-                :disabled="!hasMachineSnapshot(row)"
-                @click="openMachine(row.machineId)"
-              >
-                <span class="rank-item-top">
-                  <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
-                    <strong>{{ knownMachineName(row.machineId, row.name) }}</strong>
-                    <small v-if="machineMap.has(row.machineId)" class="subtle" style="margin-left: 6px; font-weight: 400">
-                      {{ dimensionName(machineMap.get(row.machineId)!.dimension) }} ({{ coordinates(machineMap.get(row.machineId)!) }})
-                    </small>
-                    <small v-else-if="!hasMachineSnapshot(row)" class="subtle" style="margin-left: 6px; font-weight: 400">暂无可查看的机器快照</small>
+
+          <section v-if="tab === 'history' && (dayPoints.length || ranking.length)" class="panel">
+            <div class="pane-heading">
+              <div class="pane-heading-title">
+                <h2>运行概况</h2>
+              </div>
+              <span class="count-chip">按 UTC 日汇总 · {{ statisticsDates }}</span>
+            </div>
+            <div class="analytics-grid">
+              <TrendChart v-if="dayPoints.length" :points="dayPoints" label="每日故障" daily />
+              <div v-if="ranking.length" class="rank-list">
+                <button
+                  v-for="row in ranking"
+                  :key="row.machineId"
+                  type="button"
+                  class="rank-item"
+                  :disabled="!hasMachineSnapshot(row)"
+                  @click="openMachine(row.machineId)"
+                >
+                  <span class="rank-item-top">
+                    <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                      <strong>{{ knownMachineName(row.machineId, row.name) }}</strong>
+                      <small v-if="machineMap.has(row.machineId)" class="subtle" style="margin-left: 6px; font-weight: 400">
+                        {{ dimensionName(machineMap.get(row.machineId)!.dimension) }} ({{ coordinates(machineMap.get(row.machineId)!) }})
+                      </small>
+                      <small v-else-if="!hasMachineSnapshot(row)" class="subtle" style="margin-left: 6px; font-weight: 400">暂无可查看的机器快照</small>
+                    </span>
+                    <span class="rank-item-meta">
+                      <span class="number">{{ row.observedMs ? Math.round((row.runningMs ?? 0) * 100 / row.observedMs) + '%' : '—' }} 运行</span>
+                      <span class="tag-chip" :class="(row.faultCount ?? 0) > 0 ? 'fault' : ''">{{ row.faultCount ?? 0 }} 次故障</span>
+                    </span>
                   </span>
-                  <span class="rank-item-meta">
-                    <span class="number">{{ row.observedMs ? Math.round((row.runningMs ?? 0) * 100 / row.observedMs) + '%' : '—' }} 运行</span>
-                    <span class="tag-chip" :class="(row.faultCount ?? 0) > 0 ? 'fault' : ''">{{ row.faultCount ?? 0 }} 次故障</span>
+                  <span v-if="row.observedMs" class="progress-track" data-state="running">
+                    <span class="progress-fill" :style="{ width: Math.min(100, Math.round((row.runningMs ?? 0) * 100 / row.observedMs)) + '%' }" />
                   </span>
-                </span>
-                <span v-if="row.observedMs" class="progress-track" data-state="running">
-                  <span class="progress-fill" :style="{ width: Math.min(100, Math.round((row.runningMs ?? 0) * 100 / row.observedMs)) + '%' }" />
-                </span>
-              </button>
+                </button>
+              </div>
             </div>
-          </div>
-        </section>
+          </section>
 
-        <section class="toolbar-panel" aria-label="故障筛选">
-          <div class="toolbar-primary">
-            <div class="search-field">
-              <UiIcon name="search" :size="15" class="search-icon" />
-              <input
-                ref="faultSearchInput"
-                v-model="faultText"
-                type="search"
-                aria-label="搜索故障"
-                placeholder="机器名或故障原因"
-              >
-              <button v-if="faultText" type="button" class="search-clear" aria-label="清空故障搜索" @click="faultText = ''">
-                <UiIcon name="close" :size="13" />
-              </button>
-              <span v-else class="search-kbd" aria-hidden="true">/</span>
+          <section class="toolbar-panel" aria-label="故障筛选">
+            <div class="toolbar-primary">
+              <div class="search-field">
+                <UiIcon name="search" :size="15" class="search-icon" />
+                <input
+                  ref="faultSearchInput"
+                  v-model="faultText"
+                  type="search"
+                  aria-label="搜索故障"
+                  placeholder="机器名或故障原因"
+                >
+                <button v-if="faultText" type="button" class="search-clear" aria-label="清空故障搜索" @click="faultText = ''">
+                  <UiIcon name="close" :size="13" />
+                </button>
+                <span v-else class="search-kbd" aria-hidden="true">/</span>
+              </div>
+              <div class="toolbar-facets" style="border-top: 0; padding-top: 0">
+                <SearchableSelect
+                  v-model="faultDimension"
+                  compact
+                  clearable
+                  :options="dimensionSelectOptions"
+                  aria-label="故障维度"
+                  placeholder="所有维度"
+                  search-placeholder="搜索维度…"
+                />
+                <SearchableSelect
+                  :model-value="faultGroup"
+                  compact
+                  clearable
+                  :options="groupSelectOptions"
+                  aria-label="故障分组"
+                  placeholder="所有分组"
+                  search-placeholder="搜索分组…"
+                  @update:model-value="changeFaultGroup"
+                />
+                <SearchableSelect
+                  v-model="faultKind"
+                  compact
+                  clearable
+                  :options="faultKindSelectOptions"
+                  aria-label="故障类型"
+                  placeholder="所有故障类型"
+                  search-placeholder="搜索故障类型或拼音…"
+                />
+                <select v-model="acknowledged" aria-label="确认状态">
+                  <option value="">全部确认状态</option>
+                  <option value="no">未确认</option>
+                  <option value="yes">已确认</option>
+                </select>
+                <select v-model="faultSilence" aria-label="静音状态">
+                  <option value="">全部静音状态</option>
+                  <option value="no">未静音</option>
+                  <option value="yes">已静音</option>
+                </select>
+                <button v-if="activeFaultFilters" type="button" class="small quiet" @click="resetFaultFilters()">
+                  <UiIcon name="close" :size="12" />
+                  清除筛选 ({{ activeFaultFilters }})
+                </button>
+              </div>
             </div>
-            <div class="toolbar-facets" style="border-top: 0; padding-top: 0">
-              <SearchableSelect
-                v-model="faultDimension"
-                compact
-                clearable
-                :options="dimensionSelectOptions"
-                aria-label="故障维度"
-                placeholder="所有维度"
-                search-placeholder="搜索维度…"
-              />
-              <SearchableSelect
-                :model-value="faultGroup"
-                compact
-                clearable
-                :options="groupSelectOptions"
-                aria-label="故障分组"
-                placeholder="所有分组"
-                search-placeholder="搜索分组…"
-                @update:model-value="changeFaultGroup"
-              />
-              <SearchableSelect
-                v-model="faultKind"
-                compact
-                clearable
-                :options="faultKindSelectOptions"
-                aria-label="故障类型"
-                placeholder="所有故障类型"
-                search-placeholder="搜索故障类型或拼音…"
-              />
-              <select v-model="acknowledged" aria-label="确认状态">
-                <option value="">全部确认状态</option>
-                <option value="no">未确认</option>
-                <option value="yes">已确认</option>
-              </select>
-              <select v-model="faultSilence" aria-label="静音状态">
-                <option value="">全部静音状态</option>
-                <option value="no">未静音</option>
-                <option value="yes">已静音</option>
-              </select>
-              <button v-if="activeFaultFilters" type="button" class="small quiet" @click="resetFaultFilters()">
-                <UiIcon name="close" :size="12" />
-                清除筛选 ({{ activeFaultFilters }})
-              </button>
-            </div>
-          </div>
-        </section>
+          </section>
 
-        <FaultWorkspace
-          :title="tab === 'history' ? '故障历史' : '当前故障'"
-          :faults="visibleFaults"
-          :selected-fault-id="selectedFaultId"
-          :selected-fault="selectedFault"
-          :fault-detail="faultDetail"
-          :fault-detail-error="faultDetailError"
-          :fault-detail-loading="faultDetailLoading"
-          :has-local-filter="hasLocalFaultFilter"
-          :active-cursor="activeFaultCursor"
-          :appending="activeFaultAppending"
-          :total-loaded="faultList.length"
-          :is-history="tab === 'history'"
-          :mobile-detail="mobileDetail"
-          :split="split"
-          :dragging="draggingSplit"
-          :now="now"
-          :user="user"
-          :has-machine="hasMachineSnapshot"
-          :machine-label="knownMachineName"
-          @choose="chooseFault"
-          @load-more="listFaults(tab === 'history', true)"
-          @close-mobile="mobileDetail = false"
-          @retry-detail="loadFault"
-          @open-machine="openMachine"
-          @open-settings="go('settings')"
-          @ack="id => mutation('/faults/' + id + '/ack', 'POST')"
-          @silence="fault => mutation('/silences', 'POST', { machineId: fault.machineId, kind: fault.faultKind ?? fault.kind, until: Date.now() + 1800000 })"
-          @start-resize="startSplitResize"
-        />
+          <FaultWorkspace
+            :title="tab === 'history' ? '故障历史' : '当前故障'"
+            :faults="visibleFaults"
+            :selected-fault-id="selectedFaultId"
+            :selected-fault="selectedFault"
+            :fault-detail="faultDetail"
+            :fault-detail-error="faultDetailError"
+            :fault-detail-loading="faultDetailLoading"
+            :has-local-filter="hasLocalFaultFilter"
+            :active-cursor="activeFaultCursor"
+            :appending="activeFaultAppending"
+            :total-loaded="faultList.length"
+            :is-history="tab === 'history'"
+            :mobile-detail="mobileDetail"
+            :split="split"
+            :dragging="draggingSplit"
+            :now="now"
+            :user="user"
+            :has-machine="hasMachineSnapshot"
+            :machine-label="knownMachineName"
+            @choose="chooseFault"
+            @load-more="listFaults(tab === 'history', true)"
+            @close-mobile="mobileDetail = false"
+            @retry-detail="loadFault"
+            @open-machine="openMachine"
+            @open-settings="go('settings')"
+            @ack="id => mutation('/faults/' + id + '/ack', 'POST')"
+            @silence="fault => mutation('/silences', 'POST', { machineId: fault.machineId, kind: fault.faultKind ?? fault.kind, until: Date.now() + 1800000 })"
+            @start-resize="startSplitResize"
+          />
+        </template>
       </section>
 
-      <AlertsPage
-        v-else-if="tab === 'alerts' && accountBound"
-        :key="user?.csrfToken"
-        :rules="alertRules"
-        :machines="machines"
-        :pending="alertRulePending"
-        :seed="alertDraftSeed"
-        @create="(data, onSaved) => changeAlertRule('/alert-rules', 'POST', data, onSaved)"
-        @update="(id, data, onSaved) => changeAlertRule('/alert-rules/' + id, 'PATCH', data, onSaved)"
-        @remove="id => changeAlertRule('/alert-rules/' + id, 'DELETE')"
-        @consume-seed="alertDraftSeed = null"
-      />
-      <SilencePage
-        v-else-if="tab === 'silences'"
-        :silences="silences"
-        :machines="machines"
-        :signed-in="!!user"
-        :can-write="accountBound"
-        :now="now"
-        :pending="silencePending"
-        :reset-token="silenceResetToken"
-        @create="data => changeSilence('/silences', 'POST', data, true)"
-        @remove="id => changeSilence('/silences/' + id, 'DELETE')"
-        @login="loginOpen = true"
-        @bind="go('settings')"
-      />
+      <section v-else-if="tab === 'rules'" class="rule-hub">
+        <div class="section-tabs segmented">
+          <button v-if="accountBound" :aria-pressed="ruleView === 'alerts'" @click="ruleView = 'alerts'">通知规则 · {{alertRules.length}}</button>
+          <button :aria-pressed="ruleView === 'silences'" @click="ruleView = 'silences'">静音规则 · {{silences.length}}</button>
+        </div>
+        <AlertsPage
+          v-if="accountBound" v-show="ruleView === 'alerts'"
+          :key="user?.csrfToken"
+          :rules="alertRules"
+          :machines="catalog"
+          :pending="alertRulePending"
+          :seed="alertDraftSeed"
+          @create="(data, onSaved) => changeAlertRule('/alert-rules', 'POST', data, onSaved)"
+          @update="(id, data, onSaved) => changeAlertRule('/alert-rules/' + id, 'PATCH', data, onSaved)"
+          @remove="id => changeAlertRule('/alert-rules/' + id, 'DELETE')"
+          @consume-seed="alertDraftSeed = null"
+        />
+        <SilencePage
+          v-show="!accountBound || ruleView === 'silences'"
+          :silences="silences"
+          :machines="catalog"
+          :signed-in="!!user"
+          :can-write="accountBound"
+          :now="now"
+          :pending="silencePending"
+          :reset-token="silenceResetToken"
+          @create="data => changeSilence('/silences', 'POST', data, true)"
+          @remove="id => changeSilence('/silences/' + id, 'DELETE')"
+          @login="loginOpen = true"
+          @bind="go('settings')"
+        />
+      </section>
       <AuditPage
         v-else-if="tab === 'audit' && user && (accountBound || user.role === 'admin')"
         ref="audit"
@@ -2023,7 +2209,7 @@ onBeforeUnmount(() => {
         :split="split"
         :groups="groups"
         :icon-pack="iconPack"
-        :machines="machines"
+        :machines="catalog"
         :hidden="hiddenConfig"
         @theme="applyTheme"
         @split="split = $event"

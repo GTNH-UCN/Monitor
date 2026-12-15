@@ -20,11 +20,31 @@ import java.util.function.Consumer;
 public final class StorageMaintenance {
 
     private static final long MIB = 1024L * 1024L;
-    private static final long ROLL_BATCH = 6 * 60 * SnapshotHistory.MINUTE;
+    private static final int MACHINE_BATCH = 8;
+    private static final int EXPIRE_BATCH = 2048;
+    private static final int ROLL_MACHINES = 128;
     private final Connection connection;
     private final Path path;
     private boolean historyPaused;
     private long budgetGapId;
+    private Pass pending;
+    private Result latest;
+
+    /** 一轮清理冻结截止时间，每次写线程调度只推进一个小事务。 */
+    private static final class Pass {
+        final long now, historyCut, dailyCut, rollBefore, budget;
+        boolean machines = true, expire = true, rollup = true;
+        long snapshotRow, gapRow;
+
+        Pass(long now, int historyDays, int dailyDays, long budget) {
+            this.now = now;
+            this.budget = budget;
+            historyCut = Math.max(0, now - historyDays * SnapshotHistory.DAY);
+            dailyCut = Math.max(0, now - dailyDays * SnapshotHistory.DAY);
+            long fine = Math.max(0, now - SnapshotHistory.DAY);
+            rollBefore = fine - fine % SnapshotHistory.QUARTER;
+        }
+    }
 
     StorageMaintenance(Connection connection, Path path) {
         this.connection = connection;
@@ -40,23 +60,60 @@ public final class StorageMaintenance {
         if (now < 0 || historyDays < 1 || dailyDays < historyDays || dailyDays > 3_650 || budgetBytes < 1) {
             throw new IllegalArgumentException("无效的历史保留策略");
         }
-        long historyCut = Math.max(0, now - historyDays * SnapshotHistory.DAY);
-        long dailyCut = Math.max(0, now - dailyDays * SnapshotHistory.DAY);
-        long fineBefore = Math.max(0, now - SnapshotHistory.DAY);
-        fineBefore -= fineBefore % SnapshotHistory.QUARTER;
-        long rollBefore = fineBefore;
-        long removedCutoff = Math.max(0, now - SnapshotHistory.DAY);
+        Pass pass = new Pass(now, historyDays, dailyDays, budgetBytes);
+        advance(pass, onRemoved, onPurged);
+        // 即使清理积压跨过多个调度周期，也要按期校准空间并在当前时刻登记预算缺口。
+        latest = measure(now, budgetBytes);
+        return latest;
+    }
+
+    boolean pending() { return pending != null; }
+
+    void cancel() { pending = null; }
+
+    Result resume(long now, MonitorDatabase.RemovedIncidentHandler onRemoved, Consumer<List<UUID>> onPurged)
+        throws SQLException, IOException {
+        if (now < 0) throw new IllegalArgumentException("无效的维护时间");
+        Pass pass = pending;
+        if (pass == null) throw new IllegalStateException("没有待处理的存储维护任务");
+        advance(pass, onRemoved, onPurged);
+        // 清理释放了空间时立即恢复写入，末批的实际完成时间才是缺口终点。
+        if (latest == null || latest.budgetBytes != pass.budget || pending == null && historyPaused) {
+            latest = measure(now, pass.budget);
+        }
+        return latest;
+    }
+
+    private void advance(Pass pass, MonitorDatabase.RemovedIncidentHandler onRemoved,
+        Consumer<List<UUID>> onPurged) throws SQLException {
+        // 回滚后不沿用事务内推进的游标，下次周期从已提交的数据库重新开始。
+        pending = null;
         List<UUID> purged = MonitorDatabase.transact(connection, () -> {
-            List<Long> closedIncidents = new ArrayList<>();
-            List<UUID> removed = purgeRemovedMachines(removedCutoff, now, closedIncidents);
-            for (long id : closedIncidents) onRemoved.accept(connection, id);
-            expire(historyCut, dailyCut, now);
-            rollup(rollBefore);
+            List<UUID> removed = Collections.emptyList();
+            if (pass.machines) {
+                List<Long> closedIncidents = new ArrayList<>();
+                removed = purgeRemovedMachines(Math.max(0, pass.now - SnapshotHistory.DAY), pass.now, closedIncidents);
+                for (long id : closedIncidents) onRemoved.accept(connection, id);
+                pass.machines = removed.size() == MACHINE_BATCH;
+            }
+            if (pass.expire) pass.expire = expire(pass.historyCut, pass.dailyCut, pass.now);
+            if (pass.snapshotRow >= 0) pass.snapshotRow = purgeRange("recipe_snapshots", pass.snapshotRow,
+                "NOT EXISTS (SELECT 1 FROM machines m WHERE m.recipe_id=r.id)"
+                    + " AND NOT EXISTS (SELECT 1 FROM recipe_runs c WHERE c.recipe_id=r.id)"
+                    + " AND NOT EXISTS (SELECT 1 FROM recipe_templates t WHERE t.recipe_id=r.id)"
+                    + " AND NOT EXISTS (SELECT 1 FROM machine_state_events e WHERE e.recipe_id=r.id)");
+            if (pass.gapRow >= 0) pass.gapRow = purgeRange("data_gaps", pass.gapRow, "to_at<" + pass.historyCut);
+            if (pass.rollup) pass.rollup = rollup(pass.rollBefore);
             return removed;
         });
         if (!purged.isEmpty()) onPurged.accept(Collections.unmodifiableList(purged));
+        if (pass.machines || pass.expire || pass.snapshotRow >= 0 || pass.gapRow >= 0 || pass.rollup) pending = pass;
+    }
 
-        long dataBytes = (pragma("page_count") - pragma("freelist_count")) * pragma("page_size");
+    private Result measure(long now, long budgetBytes) throws SQLException, IOException {
+        long totalDataBytes = (pragma("page_count") - pragma("freelist_count")) * pragma("page_size");
+        long recipeBytes = RecipeHistory.calibrate(connection, totalDataBytes);
+        long dataBytes = Math.max(0, totalDataBytes - recipeBytes);
         long reserve = Math.min(64 * MIB, budgetBytes / 8);
         boolean pause = dataBytes >= budgetBytes - reserve;
         if (pause && !historyPaused) {
@@ -78,7 +135,7 @@ public final class StorageMaintenance {
         }
         Path wal = path.resolveSibling(path.getFileName() + "-wal");
         long walBytes = Files.isRegularFile(wal) ? Files.size(wal) : 0L;
-        return new Result(dataBytes, walBytes, budgetBytes, reserve, historyPaused);
+        return new Result(dataBytes, totalDataBytes, Files.size(path), walBytes, budgetBytes, reserve, historyPaused);
     }
 
     void advanceBudgetGap(long now) throws SQLException {
@@ -90,20 +147,39 @@ public final class StorageMaintenance {
         }
     }
 
-    private void expire(long historyCut, long dailyCut, long now) throws SQLException {
-        deleteBefore("machine_state_events", "observed_at", historyCut);
-        deleteBefore("fault_incidents", "ended_at", historyCut);
+    private boolean expire(long historyCut, long dailyCut, long now) throws SQLException {
+        long recipeCut = RecipeHistory.maintain(connection, now);
+        boolean more = deleteBefore("recipe_gaps", "to_at", Math.min(historyCut, recipeCut));
+        more |= deleteBefore("machine_state_events", "observed_at", historyCut);
+        more |= deleteBefore("fault_incidents", "ended_at", historyCut);
         // 部分粒度的桶跨越截止时间时保留整桶，网页会标明聚合粒度。
-        deleteBefore("metric_buckets", "started_at", Math.max(0, historyCut - SnapshotHistory.QUARTER));
-        deleteBefore("data_gaps", "to_at", historyCut);
-        deleteBefore("daily_rollups", "started_at", dailyCut - dailyCut % SnapshotHistory.DAY);
-        deleteBefore("audit_events", "occurred_at", dailyCut);
-        deleteBefore("silences", "until_at", now);
-        try (Statement sql = connection.createStatement()) {
-            sql.executeUpdate("DELETE FROM recipe_snapshots WHERE rowid IN (SELECT r.rowid FROM recipe_snapshots r"
-                + " WHERE NOT EXISTS (SELECT 1 FROM machines m WHERE m.recipe_id=r.id)"
-                + " AND NOT EXISTS (SELECT 1 FROM machine_state_events e WHERE e.recipe_id=r.id) LIMIT 1000)");
+        more |= deleteBefore("metric_buckets", "started_at", Math.max(0, historyCut - SnapshotHistory.QUARTER));
+        more |= deleteBefore("daily_rollups", "started_at", dailyCut - dailyCut % SnapshotHistory.DAY);
+        more |= deleteBefore("audit_events", "occurred_at", dailyCut);
+        more |= deleteBefore("silences", "until_at", now);
+        return more;
+    }
+
+    private long purgeRange(String table, long after, String condition) throws SQLException {
+        // 缺口和孤立模板没有对应的全局筛选索引。按主键限制检查行数，全部保留时也不会一次扫完整张表。
+        long end;
+        boolean more;
+        try (PreparedStatement range = connection.prepareStatement("SELECT max(rowid),count(*) FROM"
+            + " (SELECT rowid FROM " + table + " WHERE rowid>? ORDER BY rowid LIMIT " + EXPIRE_BATCH + ")")) {
+            range.setLong(1, after);
+            try (ResultSet row = range.executeQuery()) {
+                if (!row.next() || row.getInt(2) == 0) return -1;
+                end = row.getLong(1);
+                more = row.getInt(2) == EXPIRE_BATCH;
+            }
         }
+        try (PreparedStatement sql = connection.prepareStatement("DELETE FROM " + table + " AS r"
+            + " WHERE rowid>? AND rowid<=? AND " + condition)) {
+            sql.setLong(1, after);
+            sql.setLong(2, end);
+            sql.executeUpdate();
+        }
+        return more ? end : -1;
     }
 
     /** 永久清理已移除满 24 小时的机器及其关联外键记录，关闭残留未结故障，并保留历史故障与日汇总。 */
@@ -111,7 +187,7 @@ public final class StorageMaintenance {
         List<UUID> removed = new ArrayList<>();
         try (PreparedStatement select = connection.prepareStatement(
             "SELECT machine_id FROM machines WHERE availability='REMOVED'"
-                + " AND (removed_at<=? OR (removed_at IS NULL AND observed_at<=?)) LIMIT 500")) {
+                + " AND (removed_at<=? OR (removed_at IS NULL AND observed_at<=?)) LIMIT " + MACHINE_BATCH)) {
             select.setLong(1, cutoff);
             select.setLong(2, cutoff);
             try (ResultSet rows = select.executeQuery()) {
@@ -141,6 +217,8 @@ public final class StorageMaintenance {
         String[] childTables = {
             "DELETE FROM machine_labels WHERE machine_id=?",
             "DELETE FROM favorites WHERE machine_id=?",
+            "DELETE FROM recipe_runs WHERE machine_id=?",
+            "DELETE FROM recipe_machines WHERE machine_id=?",
             "DELETE FROM machine_state_events WHERE machine_id=?",
             "DELETE FROM metric_buckets WHERE machine_id=?",
             "DELETE FROM silences WHERE machine_id=?",
@@ -220,45 +298,48 @@ public final class StorageMaintenance {
         }
     }
 
-    private void deleteBefore(String table, String time, long cutoff) throws SQLException {
+    private boolean deleteBefore(String table, String time, long cutoff) throws SQLException {
         try (PreparedStatement delete = connection.prepareStatement(
             "DELETE FROM " + table + " WHERE rowid IN (SELECT rowid FROM " + table + " WHERE " + time
-                + "<? ORDER BY " + time + " LIMIT 10000)")) {
+                + "<? ORDER BY " + time + " LIMIT " + EXPIRE_BATCH + ")")) {
             delete.setLong(1, cutoff);
-            delete.executeUpdate();
+            return delete.executeUpdate() == EXPIRE_BATCH;
         }
     }
 
-    private void rollup(long before) throws SQLException {
+    private boolean rollup(long before) throws SQLException {
         long oldest;
         try (PreparedStatement query = connection.prepareStatement(
             "SELECT started_at FROM metric_buckets WHERE bucket_ms=? AND started_at<? ORDER BY started_at LIMIT 1")) {
             query.setLong(1, SnapshotHistory.MINUTE);
             query.setLong(2, before);
             try (ResultSet rows = query.executeQuery()) {
-                if (!rows.next()) return;
+                if (!rows.next()) return false;
                 oldest = rows.getLong(1);
             }
         }
-        long next = Math.min(before, oldest - oldest % SnapshotHistory.QUARTER + ROLL_BATCH);
+        long next = oldest - oldest % SnapshotHistory.QUARTER + SnapshotHistory.QUARTER;
+        // 聚合与删除使用同一批机器，避免同一台机器的 15 分钟桶与分钟桶重叠。
+        String scope = " FROM metric_buckets WHERE bucket_ms=60000 AND started_at<?1 AND machine_id IN"
+            + " (SELECT machine_id FROM metric_buckets WHERE bucket_ms=60000 AND started_at<?1"
+            + " ORDER BY started_at,rowid LIMIT " + ROLL_MACHINES + ")";
         try (PreparedStatement compact = connection.prepareStatement(
             "INSERT INTO metric_buckets(machine_id,started_at,bucket_ms,observed_ms,running_ms,unknown_ms,"
                 + "unloaded_ms,energy_observed_ms,energy_weighted) "
                 + "SELECT machine_id,started_at-started_at%900000,900000,SUM(observed_ms),SUM(running_ms),"
                 + "SUM(unknown_ms),SUM(unloaded_ms),SUM(energy_observed_ms),SUM(energy_weighted)"
-                + " FROM metric_buckets WHERE bucket_ms=60000 AND started_at<?"
+                + scope
                 + " GROUP BY machine_id,started_at-started_at%900000"
                 + " ON CONFLICT(machine_id,bucket_ms,started_at) DO UPDATE SET"
                 + " observed_ms=observed_ms+excluded.observed_ms,running_ms=running_ms+excluded.running_ms,"
                 + " unknown_ms=unknown_ms+excluded.unknown_ms,unloaded_ms=unloaded_ms+excluded.unloaded_ms,"
                 + " energy_observed_ms=energy_observed_ms+excluded.energy_observed_ms,"
                 + " energy_weighted=energy_weighted+excluded.energy_weighted");
-            PreparedStatement delete = connection.prepareStatement(
-                "DELETE FROM metric_buckets WHERE bucket_ms=60000 AND started_at<?")) {
+            PreparedStatement delete = connection.prepareStatement("DELETE" + scope)) {
             compact.setLong(1, next);
             compact.executeUpdate();
             delete.setLong(1, next);
-            delete.executeUpdate();
+            return delete.executeUpdate() >= ROLL_MACHINES || next < before;
         }
     }
 
@@ -273,12 +354,17 @@ public final class StorageMaintenance {
     public static final class Result {
 
         public final long dataBytes;
+        public final long totalDataBytes;
+        public final long fileBytes;
         public final long walBytes;
         public final long budgetBytes;
         public final long reservedBytes;
         public final boolean historyPaused;
 
-        private Result(long dataBytes, long walBytes, long budgetBytes, long reservedBytes, boolean historyPaused) {
+        private Result(long dataBytes, long totalDataBytes, long fileBytes, long walBytes, long budgetBytes,
+            long reservedBytes, boolean historyPaused) {
+            this.totalDataBytes = totalDataBytes;
+            this.fileBytes = fileBytes;
             this.dataBytes = dataBytes;
             this.walBytes = walBytes;
             this.budgetBytes = budgetBytes;

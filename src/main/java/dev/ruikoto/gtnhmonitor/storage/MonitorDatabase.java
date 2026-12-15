@@ -10,6 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -37,16 +38,20 @@ public final class MonitorDatabase implements AutoCloseable {
     private final long runId;
     private final UUID serverId;
     private final Semaphore historyReaders = new Semaphore(2);
+    private final ArrayDeque<Connection> idleReaders = new ArrayDeque<>(2);
+    private boolean readersClosed;
     private final SnapshotHistory snapshots;
     private final StorageMaintenance storage;
+    final RecipeHistory recipes;
 
-    private MonitorDatabase(Connection connection, Path path, long runId, UUID serverId) {
+    private MonitorDatabase(Connection connection, Path path, long runId, UUID serverId) throws SQLException {
         this.connection = connection;
         this.path = path;
         this.runId = runId;
         this.serverId = serverId;
         snapshots = new SnapshotHistory(connection);
         storage = new StorageMaintenance(connection, path);
+        recipes = new RecipeHistory(connection);
     }
 
     /** 在 Forge 启动线程加载 JDBC JNI 并验证连接，避免后台首次加载时撞上启动类加载。 */
@@ -120,6 +125,10 @@ public final class MonitorDatabase implements AutoCloseable {
         return serverId;
     }
 
+    public RecipeHistory.Stats recipeStats() {
+        return recipes.stats();
+    }
+
     public long runId() {
         return runId;
     }
@@ -129,7 +138,7 @@ public final class MonitorDatabase implements AutoCloseable {
         return action.run(connection);
     }
 
-    /** 使用独立的只读连接执行历史查询。查询并发数和执行时间均有上限。 */
+    /** 独占借用只读连接。每次借用重新计时，异常退出或遗留事务的连接直接关闭。 */
     public <T> T read(SqlQuery<T> action) throws Exception {
         try {
             // 四个 HTTP 工作线程可能同一时刻查询。允许短暂排队，避免把正常并发误报成失败。
@@ -140,16 +149,37 @@ public final class MonitorDatabase implements AutoCloseable {
             Thread.currentThread().interrupt();
             throw new SQLException("等待历史查询连接时中断", ex);
         }
-        try (Connection reader = openReader(path)) {
-            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-            ProgressHandler.setHandler(reader, 2_000, new ProgressHandler() {
-
-                @Override
-                protected int progress() {
-                    return System.nanoTime() - deadline >= 0 || Thread.currentThread().isInterrupted() ? 1 : 0;
+        try {
+            Connection reader;
+            synchronized (idleReaders) {
+                if (readersClosed) throw new SQLException("监控数据库已关闭");
+                reader = idleReaders.pollFirst();
+            }
+            if (reader == null) reader = openReader(path);
+            try {
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                ProgressHandler.setHandler(reader, 2_000, new ProgressHandler() {
+                    @Override
+                    protected int progress() {
+                        return System.nanoTime() - deadline >= 0 || Thread.currentThread().isInterrupted() ? 1 : 0;
+                    }
+                });
+                T result = action.run(reader);
+                if (!reader.isClosed() && reader.getAutoCommit()) {
+                    ProgressHandler.clearHandler(reader);
+                    synchronized (idleReaders) {
+                        if (!readersClosed) {
+                            idleReaders.addFirst(reader);
+                            return result;
+                        }
+                    }
                 }
-            });
-            return action.run(reader);
+                reader.close();
+                return result;
+            } catch (Exception | Error ex) {
+                closeFailedConnection(reader, ex);
+                throw ex;
+            }
         } finally {
             historyReaders.release();
         }
@@ -224,7 +254,24 @@ public final class MonitorDatabase implements AutoCloseable {
     public StorageMaintenance.Result maintenance(long now, int historyDays, int dailyDays, long budgetBytes,
         RemovedIncidentHandler onRemoved, Consumer<List<UUID>> onPurged) throws SQLException, IOException {
         if (!connection.getAutoCommit()) throw new IllegalStateException("定期维护必须独立提交清理事务");
-        return storage.run(now, historyDays, dailyDays, budgetBytes, onRemoved, onPurged);
+        StorageMaintenance.Result result = storage.run(now, historyDays, dailyDays, budgetBytes, onRemoved, onPurged);
+        recipes.update(connection, now, 0);
+        return result;
+    }
+
+    /** 本轮常规历史清理和分钟桶聚合是否还需后续批次。 */
+    public boolean maintenancePending() { return storage.pending(); }
+
+    /** 保留策略变更时放弃旧截止时间，等待下一轮维护重新计算。 */
+    public void cancelMaintenance() { storage.cancel(); }
+
+    /** 在单写线程推进一个有界维护批次。用当前时间结束预算缺口，保留期仍按首批截止时间计算。 */
+    public StorageMaintenance.Result continueMaintenance(long now, RemovedIncidentHandler onRemoved,
+        Consumer<List<UUID>> onPurged) throws SQLException, IOException {
+        if (!connection.getAutoCommit()) throw new IllegalStateException("定期维护必须独立提交清理事务");
+        StorageMaintenance.Result result = storage.resume(now, onRemoved, onPurged);
+        recipes.refresh(connection);
+        return result;
     }
 
     /** 在后台使用 SQLite 原生一致性备份，发布完整副本后才轮换本模块的备份。 */
@@ -436,11 +483,22 @@ public final class MonitorDatabase implements AutoCloseable {
 
     @Override
     public void close() throws SQLException {
-        try (Connection ignored = connection;
-            PreparedStatement stop = connection.prepareStatement("UPDATE server_runs SET stopped_at=? WHERE id=?")) {
-            stop.setLong(1, System.currentTimeMillis());
-            stop.setLong(2, runId);
-            stop.executeUpdate();
+        Connection first;
+        Connection second;
+        synchronized (idleReaders) {
+            if (readersClosed) return;
+            readersClosed = true;
+            first = idleReaders.pollFirst();
+            second = idleReaders.pollFirst();
+        }
+        // 正在执行的只读查询保留其快照，归还时看到关闭标记后自行释放。
+        try (Connection writer = connection; Connection one = first; Connection two = second) {
+            if (writer.isClosed()) return;
+            try (PreparedStatement stop = writer.prepareStatement("UPDATE server_runs SET stopped_at=? WHERE id=?")) {
+                stop.setLong(1, System.currentTimeMillis());
+                stop.setLong(2, runId);
+                stop.executeUpdate();
+            }
         }
     }
 

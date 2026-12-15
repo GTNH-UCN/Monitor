@@ -12,7 +12,11 @@ const fault = {
   startedAt: 1796716688000,
 }
 
-async function mockMonitor(page: Page, initiallySignedIn = true, role: 'viewer' | 'admin' = 'viewer') {
+async function mockMonitor(page: Page, initiallySignedIn = true, role: 'viewer' | 'admin' = 'viewer', existingLayout = true) {
+  // 旧版用户的分组网格偏好在升级和刷新后继续生效。
+  if (existingLayout) await page.addInitScript(() => {
+    if (!localStorage.getItem('gtmon:layout')) localStorage.setItem('gtmon:layout', 'grid')
+  })
   let signedIn = initiallySignedIn
   let favorite = false
   let mixedRevocation = false
@@ -56,6 +60,7 @@ async function mockMonitor(page: Page, initiallySignedIn = true, role: 'viewer' 
       case '/me/minecraft/challenges/complete':
         if (confirmed) linked = true
         return json(route, { status: confirmed ? 'bound' : 'pending' })
+      case '/fleet': return json(route, { message: '旧版服务未提供此接口' }, 404)
       case '/overview': return json(route, { discovered: 1, loaded: 1, running: 1, faulted: 1, updatedAt: machine.observedAt })
       case '/machines': return json(route, { items: [machine], total: 1 })
       case '/machines/' + machine.machineId: return json(route, machine)
@@ -846,7 +851,8 @@ test('普通用户可确认故障、维护分组和全服静音，日志保留�
   await page.getByRole('button', { name: '创建分组' }).click()
   await expect(page.getByText('蒸汽车间')).toBeVisible()
 
-  await navigation.getByRole('button', { name: '静音规则' }).click()
+  await navigation.getByRole('button', { name: '通知与静音' }).click()
+  await page.getByRole('button', { name: /^静音规则/ }).click()
   await page.getByRole('combobox', { name: '静音故障类型' }).click()
   await page.getByRole('option', { name: '蒸汽不足' }).click()
   page.once('dialog', dialog => dialog.dismiss())
@@ -1146,7 +1152,8 @@ test('同电压再按型号分组，搜索、排行跳转和重新采样准确�
   await page.getByRole('button', { name: '刷新', exact: true }).click()
   await expect(groupHeaders).toHaveText([/IV.*1 台/, /HV.*2 台/, /MV.*2 台/, /蒸汽.*1 台/, /未知电压.*1 台/])
   await expect(hvGroup.locator('.machine-card')).toHaveCount(2)
-  await expect(voltageGroup('IV').locator('.card-name')).toHaveText(['高压一号 (离心机)'])
+  await expect(voltageGroup('IV').locator('.card-name .primary')).toHaveText(['高压一号'])
+  await expect(voltageGroup('IV').locator('.card-name .original')).toHaveText(['离心机'])
 })
 
 test('列表仅显示维度不显示坐标，隐藏与已移除机器默认隐藏，点击显示所有可查看', async ({ page }) => {
@@ -1222,7 +1229,7 @@ test('普通用户可管理自定义通知规则，且从当前和历史故障�
   await expect(detail.getByText('99, 64, 99')).toBeVisible()
 
   // 普通用户可在「通知规则」创建、停用并删除规则
-  await page.getByRole('navigation').getByRole('button', { name: '通知规则' }).click()
+  await page.getByRole('navigation').getByRole('button', { name: '通知与静音' }).click()
   await page.getByRole('combobox', { name: '目标机器' }).click()
   await page.getByRole('option', { name: /大型蒸汽研磨机/ }).click()
   await page.keyboard.press('Escape')
@@ -1315,7 +1322,7 @@ test('从机器移除规则切换编辑时，保留另一条规则的零秒防�
   })
 
   await page.goto('/')
-  await page.getByRole('navigation').getByRole('button', { name: '通知规则' }).click()
+  await page.getByRole('navigation').getByRole('button', { name: '通知与静音' }).click()
   const editRemoved = page.getByRole('listitem').filter({ hasText: '移除即通知' }).getByRole('button', { name: '编辑' })
   const editStopped = page.getByRole('listitem').filter({ hasText: '停机即通知' }).getByRole('button', { name: '编辑' })
   const grace = page.getByRole('spinbutton', { name: /防抖持续时间/ })
@@ -1344,7 +1351,9 @@ test('通知规则和快捷提醒都要求绑定游戏账号及 QQ', async ({ pa
 
   // 未绑定游戏和 QQ 时：顶部显示绑定提示，导航无「通知规则」，点收藏引导去设置
   await expect(page.getByText(/请先绑定.*Minecraft 游戏账号 和 QQ 账号/)).toBeVisible()
-  await expect(page.getByRole('navigation').getByRole('button', { name: '通知规则' })).toBeHidden()
+  await page.getByRole('navigation').getByRole('button', { name: '通知与静音' }).click()
+  await expect(page.getByRole('button', { name: /^通知规则/ })).toBeHidden()
+  await page.getByRole('navigation').getByRole('button', { name: '机器', exact: true }).click()
   await page.getByRole('button', { name: '收藏 大型蒸汽研磨机', exact: true }).click()
   await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible()
 
@@ -1353,8 +1362,9 @@ test('通知规则和快捷提醒都要求绑定游戏账号及 QQ', async ({ pa
   account.confirmGameAccount()
   await expect(page.getByText('游戏 ID：AlisaMC')).toBeVisible()
   await expect(page.getByText(/请先绑定.*QQ 账号/)).toBeVisible()
-  const rulesPage = page.getByRole('navigation').getByRole('button', { name: '通知规则' })
-  await expect(rulesPage).toBeHidden()
+  const rulesPage = page.getByRole('navigation').getByRole('button', { name: '通知与静音' })
+  await rulesPage.click()
+  await expect(page.getByRole('button', { name: /^通知规则/ })).toBeHidden()
   let quickRequests = 0
   await page.route('**/api/v1/alert-rules/quick', route => {
     quickRequests++
@@ -1617,7 +1627,7 @@ test('通知规则支持拼音筛选、键盘全选和清空，以及多型号�
   })
 
   await page.goto('/')
-  await page.getByRole('navigation').getByRole('button', { name: '通知规则' }).click()
+  await page.getByRole('navigation').getByRole('button', { name: '通知与静音' }).click()
   await page.getByRole('button', { name: /同型号机器/ }).click()
   const targets = page.getByRole('combobox', { name: '目标机器型号' })
   await targets.click()
@@ -1688,7 +1698,10 @@ test('设置页瀑布流隐藏下拉过滤已隐藏项，且 QQ 路由停用时�
     return route.fulfill({ json: { web: { enabled: true, port: 18080 }, qq: qqConfig } })
   })
   await page.route('**/api/v1/admin/health', route => route.fulfill({
-    json: { status: 'ok', storageReady: true, qq: { enabled: true, gatewayReady: true, route: qqConfig.route, notificationsEnabled: qqConfig.route !== 'disabled' } },
+    json: { status: 'ok', storageReady: true,
+      recipes: {dataBytes: 1048576, budgetBytes: 1073741824, retentionDays: 30, runs: 900, templates: 5, blocks: 9,
+        firstAt: 1000, lastAt: 31000, perSecond: 30, evicted: 100, expired: 0, pendingMigration: 3, migrationFailed: true, corrupt: 0},
+      qq: { enabled: true, gatewayReady: true, route: qqConfig.route, notificationsEnabled: qqConfig.route !== 'disabled' } },
   }))
   await page.route('**/api/v1/admin/qq/groups', route => route.fulfill({
     json: [
@@ -1707,6 +1720,9 @@ test('设置页瀑布流隐藏下拉过滤已隐藏项，且 QQ 路由停用时�
   await page.goto('/')
   await page.getByRole('navigation').getByRole('button', { name: '设置' }).click()
 
+  await expect(page.getByText('1 MiB / 1,024 MiB')).toBeVisible()
+  await expect(page.getByText('旧版明细迁移中，剩余 3 条')).toBeVisible()
+  await expect(page.getByText(/旧版明细迁移失败/)).toBeVisible()
   // 全局隐藏下拉框中不应再出现已隐藏的「输入仓 (LV)」
   await page.getByRole('combobox', { name: '全局隐藏机器类型' }).click()
   await expect(page.getByRole('option', { name: /输入仓 \(LV\)/ })).toHaveCount(0)
@@ -2100,7 +2116,8 @@ test('命名机器在看板、详情、故障和历史弹窗中均附带原名�
 
   await page.goto('/')
   const card = page.locator('.machine-card')
-  await expect(card.locator('.card-name')).toHaveText('石油蒸馏 (进阶蒸馏室)')
+  await expect(card.locator('.card-name .primary')).toHaveText('石油蒸馏')
+  await expect(card.locator('.card-name .original')).toHaveText('进阶蒸馏室')
   await card.click()
 
   const detail = page.getByRole('region', { name: '机器详情' })
@@ -2161,7 +2178,7 @@ test('收藏机器在常规、按型号聚合模式下靠前排列，附近模�
   await page.goto('/')
   // 常规视图：已收藏的 Z 石油蒸馏排在最前面
   await page.getByRole('button', { name: '按电压和型号分组' }).click()
-  await expect(page.locator('.machine-card .card-name').first()).toHaveText('Z 石油蒸馏 (进阶蒸馏室)')
+  await expect(page.locator('.machine-card .card-name').first()).toHaveText('Z 石油蒸馏进阶蒸馏室')
 
   // 按型号聚合模式：含收藏的「进阶蒸馏室」组靠前排，且组内收藏的 Z 石油蒸馏排在 A 蒸馏前面
   await page.getByRole('button', { name: '按电压和型号分组' }).click()
@@ -2172,8 +2189,8 @@ test('收藏机器在常规、按型号聚合模式下靠前排列，附近模�
   await expect(headers.nth(1)).toContainText('进阶离心机')
   await headers.nth(0).click()
   await expect(page.locator('.model-group-card').first().locator('.card-name')).toHaveText([
-    'Z 石油蒸馏 (进阶蒸馏室)',
-    'A 蒸馏 (进阶蒸馏室)',
+    'Z 石油蒸馏进阶蒸馏室',
+    'A 蒸馏进阶蒸馏室',
   ])
 
   // 取消蒸馏室收藏并收藏单台「大型青铜锅炉」：青铜锅炉排在未收藏多台组之前
@@ -2192,10 +2209,10 @@ test('收藏机器在常规、按型号聚合模式下靠前排列，附近模�
   await page.getByRole('region', { name: '附近机器定位筛选' }).getByRole('button', { name: '32 格', exact: true }).click()
   await expect(page.locator('.machine-card .card-name')).toHaveText([
     '大型青铜锅炉',
-    'A 蒸馏 (进阶蒸馏室)',
-    '甲离心机 (进阶离心机)',
-    '乙离心机 (进阶离心机)',
-    'Z 石油蒸馏 (进阶蒸馏室)',
+    'A 蒸馏进阶蒸馏室',
+    '甲离心机进阶离心机',
+    '乙离心机进阶离心机',
+    'Z 石油蒸馏进阶蒸馏室',
   ])
 })
 
@@ -2226,4 +2243,117 @@ test('支持 PWA manifest、Service Worker、动态 theme-color 与移动端无�
   await page.getByRole('navigation').getByRole('button', { name: '设置' }).click()
   await expect(page.getByText('桌面应用 (PWA)')).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+})
+
+test('首次巡检可切换四种布局、辨认长别名与编号，键盘定位故障并保留布局', async ({ page }) => {
+  await mockMonitor(page, true, 'viewer', false)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const fleet = Array.from({ length: 84 }, (_, i) => ({
+    ...machine, machineId: machine.machineId.slice(0, -3) + String(i + 1).padStart(3, '0'),
+    alias: i === 8 ? 'B08' : '西区氟化工车间 · 聚四氟乙烯合成 R-' + String(i + 1).padStart(2, '0'),
+    name: '大型多方块化学反应釜（耐腐蚀强化型）',
+    faultKind: i === 1 ? 'ELECTRIC_POWER_LOSS' : undefined, energyKind: 'EU', voltageTier: 3,
+    energyPerTick: '480', consumptionPerTick: '480',
+  }))
+  await page.route(url => url.pathname === '/api/v1/machines', r => r.fulfill({ json: { items: fleet } }))
+  await page.route('**/api/v1/machines/*/history*', r => r.fulfill({ json: { buckets: [] } }))
+  await page.route('**/api/v1/machines/*', r => r.fulfill({ json: fleet.find(m => r.request().url().endsWith(m.machineId)) }))
+  await page.goto('/')
+  await expect(page.locator('.fleet-entry')).toHaveCount(84)
+  const toggle = page.locator('.compact-toggle')
+  const entries = page.locator('.fleet-entry')
+  const count = () => entries.evaluateAll(rows => rows.filter(row => {
+    const rect = row.getBoundingClientRect()
+    return rect.height && rect.top >= 0 && rect.bottom <= Math.min(innerHeight, row.closest('.list-pane')!.getBoundingClientRect().bottom)
+  }).length)
+  await entries.nth(30).locator('.dense').click()
+  for (let i = 0; i < 14; i++) await page.keyboard.press('k')
+  await expect.poll(() => page.locator('.dense[aria-pressed=true]').evaluate(el =>
+    el.getBoundingClientRect().top >= document.querySelector('.dense.caption')!.getBoundingClientRect().bottom
+  )).toBe(true)
+  await page.keyboard.press('Escape')
+  await page.locator('.list-pane').evaluate(el => el.scrollTop = 0)
+  const short = entries.filter({ hasText: 'B08' })
+  for (const [index, minimum] of [16, 10, 24, 70].entries()) {
+    if (index === 2) await page.getByRole('button', { name: '网格', exact: true }).click()
+    else if (index) await toggle.click()
+    expect(await count()).toBeGreaterThanOrEqual(minimum)
+    const diff = await short.locator('.fleet-name').evaluate(label => {
+      const [a, b] = Array.from(label.children, n => n.getBoundingClientRect())
+      return Math.abs(a.y + a.height / 2 - b.y - b.height / 2)
+    })
+    expect(diff).toBeLessThan(1)
+  }
+  const label = entries.filter({ hasText: 'R-01' }).locator('.fleet-name')
+  await label.hover()
+  await expect(page.getByRole('tooltip')).toContainText(fleet[0].name)
+  await expect(label.locator('.primary span').last()).toHaveText('R-01')
+  await page.locator('.name-toggle').click()
+  await expect(label.locator('.original')).toBeVisible()
+  await page.reload()
+  await expect(page.locator('.name-toggle')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator('.machine-collection.compact')).toHaveAttribute('data-layout', 'grid')
+  await page.locator('.jump-fault').click()
+  await expect(page.locator('.detail-hero h2')).toContainText('R-02')
+  await page.keyboard.press('j')
+  await expect(page.locator('.detail-hero h2')).toContainText('R-03')
+  await page.keyboard.press('k')
+  await expect(page.locator('.detail-hero h2')).toContainText('R-02')
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.machine-split')).toHaveClass(/full-width/)
+})
+
+test('跨电压流向联动单机配方历史，提交与观测分页、搜索、缺口及手机布局', async ({ page }) => {
+  await mockMonitor(page, false, 'viewer', false)
+  const fleet = ['电路组装机', '精密电路组装机 I', '精密电路组装机 II'].map((name, i) => ({
+    ...machine, name, machineId: machine.machineId.slice(0, -1) + (i + 1),
+    machineTypeKey: 'basicmachine.circuitassembler', machineTypeName: '电路组装机',
+    metaId: 1180 + i, energyKind: 'EU', voltageTier: i + 1, observedAt: Date.now(),
+    consumptionPerTick: String(30 * 4 ** i),
+  }))
+  await page.route(url => url.pathname === '/api/v1/machines', r => r.fulfill({ json: { items: fleet } }))
+  await page.route('**/api/v1/machines/*/history*', r => r.fulfill({ json: { buckets: [] } }))
+  await page.route('**/api/v1/machines/*', r => r.fulfill({ json: fleet.find(m => r.request().url().endsWith(m.machineId)) }))
+  const at = Date.now() - 5000
+  let upper = ''
+  await page.route('**/api/v1/recipes?*', route => {
+    const params = new URL(route.request().url()).searchParams
+    expect(params.get('machineId')).toBe(fleet[2].machineId)
+    const more = Boolean(params.get('cursor'))
+    if (more) expect(params.get('to')).toBe(upper)
+    else upper = params.get('to')!
+    const recipe = { ...machine.recipe, parallel: more ? undefined : 4, durationTicks: 200, energyPerTick: 120 }
+    const item = { id: more ? '-2' : '1', startedAt: at, machineId: fleet[2].machineId, recipe, unit: 'EU/t',
+      source: more ? 'observation' : 'commit', running: !more }
+    return route.fulfill({ json: { items: params.get('q') === '无匹配' ? [] : [item],
+      detailFrom: at, hasGaps: true, nextCursor: more ? undefined : at + ':1' } })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: '能耗流向', exact: true }).click()
+  const node = page.locator('.nodes.right .node')
+  await expect(node).toHaveCount(1)
+  await expect(node).toContainText('电路组装机')
+  await expect(node).toContainText('630')
+  await expect(page.locator('.nodes:not(.right) .node')).toHaveCount(3)
+  await node.click()
+  await expect(page.locator('.consumer')).toHaveCount(3)
+  await page.locator('.consumer').first().click()
+  await expect(page.locator('.detail-hero h2')).toContainText(fleet[2].name)
+  await page.getByRole('button', { name: '本机配方历史' }).click()
+  await expect(page.locator('.recipe-history')).toContainText('采集缺口')
+  await expect(page.locator('.run')).toContainText('×4')
+  await page.locator('.load-more').click()
+  await expect(page.locator('.run')).toHaveCount(2)
+  await page.locator('.run').last().click()
+  await expect(page.locator('.snapshot')).toContainText('历史观测')
+  await expect(page.locator('.snapshot')).toContainText('未知')
+  await expect(page.locator('.snapshot')).toContainText('9,007,199,254,740,993')
+  await page.setViewportSize({ width: 390, height: 870 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+  await page.getByLabel('搜索原料或产物').fill('无匹配')
+  await expect(page.locator('.recipe-history .empty')).toContainText('没有匹配')
+  await page.getByLabel('搜索原料或产物').fill('铜矿')
+  await page.locator('.run').first().click()
+  await page.getByRole('button', { name: '查看机器', exact: true }).click()
+  await expect(page.locator('.detail-hero h2')).toContainText(fleet[2].name)
 })

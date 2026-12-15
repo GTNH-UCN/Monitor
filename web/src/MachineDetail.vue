@@ -5,7 +5,7 @@ import {
   type AlertRule, type IconPack, type Machine, type QuickAlertRequest, type TeleportDestination, type User,
 } from './api'
 import {
-  coordinates, dimensionName, duration, faultEndLabel, faultId, faultKindName, faultName, isAccountBound,
+  coordinates, currentConsumption, dimensionName, duration, faultEndLabel, faultId, faultKindName, faultName, isAccountBound,
   lower, machineHasFault, machineNameParts, machineState, missingBindingsText, progressPercent,
   quantity, resourceIcon, shortTime, stateName, teleportCommand,
 } from './display'
@@ -104,6 +104,7 @@ const groupOptions = computed<SelectOption[]>(() => [
 const hiddenByRule = computed(() => Boolean(props.hiddenReason) && props.personalHiddenId == null)
 const hideLabel = computed(() => props.personalHiddenId != null ? '取消个人隐藏' : '隐藏此机器')
 const progress = computed(() => progressPercent(props.machine))
+const consumption = computed(() => currentConsumption(props.machine))
 const energyKind = computed(() => lower(props.machine.energyKind))
 
 const inputs = computed(() => {
@@ -376,8 +377,8 @@ async function teleport() {
       <div class="metric-card">
         <dt>耗能 / tick</dt>
         <dd :class="energyKind === 'eu' ? 'accent-text' : ''">
-          {{ quantity(machine.energyPerTick) }}
-          <small v-if="machine.energyPerTick != null">{{ energyKind === 'eu' ? 'EU' : energyKind === 'steam' ? 'mB' : '' }}</small>
+          {{ quantity(consumption) }}
+          <small v-if="consumption != null">{{ energyKind === 'eu' ? 'EU' : energyKind === 'steam' ? 'mB' : '' }}</small>
         </dd>
       </div>
       <div class="metric-card">

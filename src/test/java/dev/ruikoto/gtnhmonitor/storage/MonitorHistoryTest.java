@@ -11,9 +11,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.InterruptedIOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
@@ -21,10 +23,12 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -98,6 +102,7 @@ class MonitorHistoryTest {
             sql.execute("INSERT INTO alert_rules VALUES(2,'只记录','MODEL','meta:43',NULL,'STOPPED_RUNNING',15,"
                 + "NULL,1,0,'" + account + "','" + player + "',20)");
             sql.execute("INSERT INTO alert_rule_targets VALUES(1,'" + machine + "','研磨机')");
+            sql.execute("CREATE TABLE machine_state_events(id INTEGER PRIMARY KEY)");
             sql.execute("PRAGMA user_version=5");
 
             StorageSchema.migrate(connection);
@@ -210,6 +215,195 @@ class MonitorHistoryTest {
             java.sql.ResultSet row = sql.executeQuery("SELECT value FROM other_application")) {
             assertTrue(row.next());
             assertEquals("keep", row.getString(1));
+        }
+    }
+
+    @Test
+    void interruptedBackupDoesNotPublishOrRotateExistingCopy() throws Exception {
+        Path directory = base.resolve("backups");
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("interrupted.db"), 0)) {
+            Path published = db.backup(directory, 1, 1);
+            Thread.currentThread().interrupt();
+            try {
+                assertThrows(InterruptedIOException.class, () -> db.backup(directory, 2, 1));
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+            assertTrue(Files.isRegularFile(published));
+            try (Stream<Path> files = Files.list(directory)) {
+                assertEquals(1, files.count());
+            }
+        }
+    }
+
+    @Test
+    void multiStepBackupKeepsConsistentSnapshotWhileWriterAdvances() throws Exception {
+        ExecutorService copies = Executors.newSingleThreadExecutor();
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("online.db"), 0)) {
+            db.recordSnapshot(snapshot(1, 1, RUNNING, null));
+            db.execute(c -> {
+                // 让备份跨过单次复制的 1024 页。
+                try (Statement sql = c.createStatement()) {
+                    sql.executeUpdate("CREATE TABLE backup_padding(payload BLOB)");
+                    sql.executeUpdate("INSERT INTO backup_padding VALUES(zeroblob(8388608))");
+                }
+                return null;
+            });
+            Future<Path> copy = copies.submit(() -> db.backup(base.resolve("backups"), 100, 1));
+            int last = 1;
+            do {
+                last++;
+                db.recordSnapshot(snapshot(last, last, last % 2 == 0 ? IDLE : RUNNING, null));
+            } while (last < 200 && !copy.isDone());
+            try (Connection saved = MonitorDatabase.openReader(copy.get(10, TimeUnit.SECONDS));
+                Statement sql = saved.createStatement();
+                ResultSet row = sql.executeQuery("SELECT sequence,(SELECT count(*) FROM machine_state_events),"
+                    + " (SELECT length(payload) FROM backup_padding) FROM machines")) {
+                assertTrue(row.next());
+                assertTrue(row.getInt(1) >= 1 && row.getInt(1) <= last);
+                assertEquals(row.getInt(1), row.getInt(2));
+                assertEquals(8388608, row.getInt(3));
+            }
+        } finally {
+            copies.shutdownNow();
+        }
+    }
+
+    @Test
+    void onlyCleanReadersReturnToPoolAndClosingReleasesIdleAndBorrowedConnections() throws Exception {
+        MonitorDatabase db = MonitorDatabase.open(base.resolve("reuse.db"), 0);
+        try (MonitorDatabase ignored = db) {
+            Connection clean = db.read(c -> c);
+            assertSame(clean, db.read(c -> c));
+            Connection transaction = db.read(c -> {
+                c.setAutoCommit(false);
+                return c;
+            });
+            assertTrue(transaction.isClosed());
+            Connection failed = db.read(c -> c);
+            assertThrows(SQLException.class, () -> db.read(c -> {
+                assertSame(failed, c);
+                throw new SQLException("模拟查询失败");
+            }));
+            assertTrue(failed.isClosed());
+            Connection borrowed = db.read(c -> {
+                Connection idle = db.read(second -> second);
+                db.close();
+                assertTrue(idle.isClosed());
+                assertFalse(c.isClosed());
+                return c;
+            });
+            assertTrue(borrowed.isClosed());
+            assertThrows(SQLException.class, () -> db.read(c -> 1));
+        }
+    }
+
+    @Test
+    void maintenanceResumesWithoutSplittingMachineBucketsAndCanCancelOldRetention() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("slices.db"), 0)) {
+            List<MachineSnapshot> samples = new java.util.ArrayList<>();
+            for (int i = 0; i < 275; i++) {
+                samples.add(new MachineSnapshot(new UUID(0, i + 1), world, 0, i, 4, 0, 1, "机器", "type",
+                    LOADED, RUNNING, true, false, MachineSnapshot.EnergyKind.EU, 0, 1, 1, 0, 10, 1L, null));
+            }
+            db.recordSnapshots(samples, 5000);
+            db.execute(c -> {
+                try (Statement sql = c.createStatement()) {
+                    sql.executeUpdate("WITH RECURSIVE t(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM t WHERE n<14)"
+                        + " INSERT INTO metric_buckets SELECT machine_id,n*60000,60000,60000,60000,0,0,60000,60000"
+                        + " FROM machines,t");
+                    sql.executeUpdate("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<3000)"
+                        + " INSERT INTO data_gaps(from_at,to_at,reason) SELECT n,n+1,'test' FROM t");
+                    sql.executeUpdate("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<5000)"
+                        + " INSERT INTO recipe_snapshots(id,recipe_json) SELECT n,'{}' FROM t");
+                }
+                return null;
+            });
+            long now = 2 * SnapshotHistory.DAY + SnapshotHistory.QUARTER;
+            db.maintenance(now, 2, 180, 1L << 30);
+            assertTrue(db.maintenancePending());
+            db.cancelMaintenance();
+            assertFalse(db.maintenancePending());
+            db.maintenance(now, 30, 180, 1L << 30);
+            int passes = 1;
+            while (db.maintenancePending()) {
+                assertTrue(++passes < 10);
+                db.continueMaintenance(now + passes * 200L, (c, id) -> {}, ids -> {});
+            }
+            assertTrue(passes > 1);
+            db.read(c -> {
+                try (Statement sql = c.createStatement();
+                    ResultSet row = sql.executeQuery("SELECT count(*),sum(observed_ms),min(bucket_ms),"
+                        + " (SELECT count(*) FROM data_gaps),(SELECT count(*) FROM recipe_snapshots) FROM metric_buckets")) {
+                    assertTrue(row.next());
+                    assertEquals(275, row.getInt(1));
+                    assertEquals(275 * 900000, row.getLong(2));
+                    assertEquals(900000, row.getInt(3));
+                    assertEquals(3000 - 2048, row.getInt(4));
+                    assertEquals(0, row.getInt(5));
+                }
+                return null;
+            });
+        }
+    }
+
+    @Test
+    void budgetCheckRunsEvenWithBacklogAndResumeUsesActualCompletionTime() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("resume-budget.db"), 0)) {
+            long budget = 1L << 20;
+            assertFalse(db.maintenance(1000, 30, 180, budget).historyPaused);
+            db.execute(c -> {
+                try (Statement sql = c.createStatement()) {
+                    sql.executeUpdate("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<4095)"
+                        + " INSERT INTO recipe_snapshots(id,recipe_json) SELECT n,printf('%1024s','{}') FROM t");
+                }
+                return null;
+            });
+            assertTrue(db.maintenance(2000, 30, 180, budget).historyPaused);
+            assertTrue(db.maintenancePending());
+            assertFalse(db.continueMaintenance(2200, (c, id) -> {}, ids -> {}).historyPaused);
+            assertFalse(db.maintenancePending());
+            db.read(c -> {
+                try (Statement sql = c.createStatement();
+                    ResultSet row = sql.executeQuery("SELECT from_at,to_at FROM data_gaps WHERE reason='history_budget'")) {
+                    assertTrue(row.next());
+                    assertEquals(2000, row.getLong(1));
+                    assertEquals(2200, row.getLong(2));
+                    assertFalse(row.next());
+                }
+                return null;
+            });
+        }
+    }
+
+    @Test
+    void silencedFaultPageMatchesSingleChecksForGlobalPerMachineAndExpiredRules() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("fault-page.db"), 0)) {
+            UUID second = UUID.randomUUID();
+            db.recordSnapshot(snapshot(1, 1, RUNNING, null));
+            db.recordSnapshot(new MachineSnapshot(second, world, 0, 1, 2, 3, 4, "压缩机", "type",
+                LOADED, RUNNING, true, false, MachineSnapshot.EnergyKind.EU, 1, 1, 1, 1, 10, 2L, null));
+            for (UUID id : new UUID[] {machine, second}) {
+                db.record(new FaultObservation(id, 1, 1, 2, STARTED, ELECTRIC_POWER_LOSS, "power_loss"));
+                db.record(new FaultObservation(id, 2, 2, 3, STARTED, FaultObservation.Kind.OVERHEAT, "heat"));
+            }
+            db.execute(c -> {
+                MonitorHistory.setSilence(c, machine, null, 10, player, 5);
+                MonitorHistory.setSilence(c, null, ELECTRIC_POWER_LOSS, 20, player, 5);
+                MonitorHistory.setSilence(c, second, FaultObservation.Kind.OVERHEAT, 15, player, 5);
+                MonitorHistory.setSilence(c, null, null, 7, player, 5);
+                List<MonitorHistory.Fault> faults = MonitorHistory.faults(c, null, true, 0, 6, 10, null, null).items;
+                assertEquals(4, faults.size());
+                for (long now : new long[] {6, 7, 10, 15, 20}) {
+                    Set<Long> muted = MonitorHistory.silencedFaults(c, faults, now);
+                    for (MonitorHistory.Fault fault : faults) {
+                        assertEquals(MonitorHistory.isSilenced(c, fault.machineId, FaultObservation.Kind.valueOf(fault.kind),
+                            now), muted.contains(fault.id));
+                    }
+                }
+                return null;
+            });
         }
     }
 

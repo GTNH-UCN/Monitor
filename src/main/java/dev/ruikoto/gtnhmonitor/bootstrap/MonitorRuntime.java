@@ -1,11 +1,13 @@
 package dev.ruikoto.gtnhmonitor.bootstrap;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -18,6 +20,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -43,6 +46,7 @@ import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation.Change;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
+import dev.ruikoto.gtnhmonitor.model.RecipeCommit;
 import dev.ruikoto.gtnhmonitor.qq.QqFault;
 import dev.ruikoto.gtnhmonitor.qq.QqConfig;
 import dev.ruikoto.gtnhmonitor.qq.QqService;
@@ -51,6 +55,7 @@ import dev.ruikoto.gtnhmonitor.storage.ActivityLog;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory.AlertRule;
+import dev.ruikoto.gtnhmonitor.storage.RecipeHistory;
 import dev.ruikoto.gtnhmonitor.storage.StorageMaintenance;
 import dev.ruikoto.gtnhmonitor.web.MonitorHttpServer;
 
@@ -65,16 +70,31 @@ final class MonitorRuntime implements AutoCloseable {
     private final Path serverDir;
     private final ThreadPoolExecutor writer;
     private final ScheduledExecutorService clock;
+    private final ExecutorService backupWorker =
+        Executors.newSingleThreadExecutor(job -> daemon(job, "GTNH Monitor Backup"));
+    private volatile CompletableFuture<Path> lastBackup = CompletableFuture.completedFuture(null);
+    // 仅写线程管理当前复制任务与收尾动作。唤醒被拒绝时，队列中的下一项也能完成审计。
+    private CompletableFuture<Path> backupCopy;
+    private Runnable finishBackup;
+    private boolean flushQueued;
+    private volatile int recipeBatchSize;
     private final AtomicBoolean tickQueued = new AtomicBoolean();
     private final Object liveLock = new Object();
     private final ConcurrentHashMap<UUID, MachineSnapshot> live = new ConcurrentHashMap<>();
     private final Set<UUID> inactiveMachines = new LinkedHashSet<>();
-    private final ConcurrentHashMap<UUID, MachineSnapshot> dirty = new ConcurrentHashMap<>();
+    // liveLock 仅保护内存操作。替换已有快照不改变排队位置，避免连续更新插队。
+    private final Map<UUID, MachineSnapshot> dirty = new LinkedHashMap<>();
     private final Object faultStateLock = new Object();
     private volatile ConcurrentHashMap<UUID, Set<Kind>> openFaults = new ConcurrentHashMap<>();
     private volatile boolean faultsRestored;
     private final ArrayBlockingQueue<FaultWrite> faults = new ArrayBlockingQueue<>(4096);
     private final Set<MonitorHttpServer> retiredHttp = ConcurrentHashMap.newKeySet();
+    private final ArrayBlockingQueue<RecipeCommit> recipeQueue = new ArrayBlockingQueue<>(8192);
+    private final List<RecipeCommit> recipeBatch = new ArrayList<>(WRITE_BATCH);
+    private final AtomicLong recipeGapStart = new AtomicLong();
+    private long checkRecipeSpaceAt;
+    private volatile boolean lowRecipeSpace;
+    private final AtomicLong droppedRecipes = new AtomicLong();
     private final AtomicLong droppedFaults = new AtomicLong();
     private final AtomicLong droppedMachines = new AtomicLong();
     private final AtomicLong gapStart = new AtomicLong();
@@ -90,7 +110,7 @@ final class MonitorRuntime implements AutoCloseable {
     private volatile Set<UUID> publicChatOnline = Collections.emptySet();
     private volatile Map<UUID, PlayerLocation> onlineLocations = Collections.emptyMap();
     private volatile List<Map<String, Object>> coverage = Collections.emptyList();
-    private volatile Map<Integer, String> machineLocalNameKeys = Collections.emptyMap();
+    private volatile Map<Integer, MachineType> machineTypes = Collections.emptyMap();
     private volatile Map<UUID, MonitorHistory.Labels> labels = Collections.emptyMap();
     private volatile List<MonitorHistory.AlertRule> alertRules = Collections.emptyList();
     private final CustomAlertEvaluator alertEvaluator = new CustomAlertEvaluator();
@@ -103,6 +123,8 @@ final class MonitorRuntime implements AutoCloseable {
     private long lastStorageError;
     private volatile long configRevision;
     private final AtomicLong generation = new AtomicLong();
+    private final AtomicLong faultRevision = new AtomicLong();
+
     private volatile String statusMessage = "正在加载监控配置";
     private volatile String storageError;
     private volatile UUID worldId;
@@ -120,6 +142,11 @@ final class MonitorRuntime implements AutoCloseable {
         this.serverDir = serverDir;
         writer = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(64),
             job -> daemon(job, "GTNH Monitor Storage")) {
+            @Override
+            protected void afterExecute(Runnable task, Throwable error) {
+                finishBackupIfReady();
+            }
+
             @Override
             protected void terminated() {
                 closeServices();
@@ -187,7 +214,11 @@ final class MonitorRuntime implements AutoCloseable {
                 return;
             }
             alertEvaluator.observe(snapshot);
-            live.put(snapshot.machineId, snapshot);
+            MachineSnapshot previous = live.put(snapshot.machineId, snapshot);
+            if (previous == null || previous.availability != snapshot.availability
+                || previous.metaId != snapshot.metaId || !Objects.equals(previous.name, snapshot.name)) {
+                invalidateFaultPages();
+            }
             if (snapshot.availability == MachineSnapshot.Availability.LOADED) inactiveMachines.remove(snapshot.machineId);
             else inactiveMachines.add(snapshot.machineId);
             MachineSnapshot pending = dirty.put(snapshot.machineId, snapshot);
@@ -201,6 +232,7 @@ final class MonitorRuntime implements AutoCloseable {
         if (!candidates.hasNext()) return false;
         UUID evicted = candidates.next();
         live.remove(evicted);
+        invalidateFaultPages();
         alertEvaluator.discardBaseline(evicted);
         candidates.remove();
         return true;
@@ -215,9 +247,35 @@ final class MonitorRuntime implements AutoCloseable {
                 second.recipe == null ? null : second.recipe.recipeId);
     }
 
+    boolean recipeCommitted(RecipeCommit event) {
+        if (recipeQueue.offer(event)) return true;
+        droppedRecipes.incrementAndGet();
+        recipeGapStart.compareAndSet(0, event.startedAt);
+        return false;
+    }
+
+    long faultRevision() { return faultRevision.get(); }
+
+    void invalidateFaultPages() { faultRevision.incrementAndGet(); }
+
+    CompletableFuture<Path> lastBackup() { return lastBackup; }
+
+    int pendingMachines() {
+        synchronized (liveLock) {
+            return dirty.size();
+        }
+    }
+
+    int pendingRecipes() { return recipeQueue.size() + recipeBatchSize; }
+
+    boolean lowRecipeSpace() { return lowRecipeSpace; }
+    long droppedRecipes() { return droppedRecipes.get(); }
+    long databaseRunId() throws IOException { return requireDatabase().runId(); }
+
     void fault(MachineSnapshot snapshot, FaultObservation observation) {
         synchronized (faultStateLock) {
             foldFault(openFaults, observation);
+            generation.incrementAndGet();
             if (!faults.offer(new FaultWrite(snapshot, observation))) {
                 droppedFaults.incrementAndGet();
                 markGap(observation.observedAt);
@@ -285,6 +343,10 @@ final class MonitorRuntime implements AutoCloseable {
         return activeConfig == null ? message : message + (storageReady() ? "，数据库就绪" : "，数据库未就绪");
     }
     String storageError() { return storageError; }
+    RecipeHistory.Stats recipeStats() {
+        MonitorDatabase current = database;
+        return current == null ? null : current.recipeStats();
+    }
     Long backupBytes() { return backupBytes; }
     StorageMaintenance.Result storageUsage() { return storageUsage; }
     MachineTracker.SampleStats samplingStats() { return samplingStats; }
@@ -309,14 +371,19 @@ final class MonitorRuntime implements AutoCloseable {
             ? Collections.emptyMap() : Collections.unmodifiableMap(new HashMap<>(locations));
     }
     PlayerLocation playerLocation(UUID playerId) { return playerId == null ? null : onlineLocations.get(playerId); }
-    String machineLocalNameKey(int metaId) { return machineLocalNameKeys.get(metaId); }
+    MachineType machineType(int metaId) { return machineTypes.get(metaId); }
+    String machineLocalNameKey(int metaId) {
+        MachineType type = machineType(metaId);
+        return type == null ? null : type.localNameKey;
+    }
 
     void setCoverage(List<Map<String, Object>> value) {
-        Map<Integer, String> keys = new HashMap<>();
+        Map<Integer, MachineType> types = new HashMap<>();
         for (Map<String, Object> entry : value) {
-            keys.put((Integer) entry.get("metaId"), (String) entry.get("localNameKey"));
+            int id = (Integer) entry.get("metaId");
+            types.put(id, new MachineType(id, (String) entry.get("localNameKey"), (String) entry.get("adapter")));
         }
-        machineLocalNameKeys = Collections.unmodifiableMap(keys);
+        machineTypes = Collections.unmodifiableMap(types);
         coverage = value;
     }
     void setWorldId(UUID id) { worldId = id; }
@@ -347,8 +414,10 @@ final class MonitorRuntime implements AutoCloseable {
     }
 
     CompletableFuture<Path> backup(UUID actor, BooleanSupplier authorized) {
-        return adminOperation(actor, "backup_storage", "监控数据库", authorized,
-            () -> performBackup(requireDatabase(), requireConfig(), System.currentTimeMillis()));
+        return submit(() -> {
+            checkPermission(authorized);
+            return startBackup(requireDatabase(), requireConfig(), System.currentTimeMillis(), true, actor);
+        }).thenCompose(task -> task);
     }
 
     CompletableFuture<String> restartWeb(UUID actor, BooleanSupplier authorized) {
@@ -509,9 +578,17 @@ final class MonitorRuntime implements AutoCloseable {
         }
         DisplayAssets oldAssets = assets;
         assets = candidateAssets;
+        invalidateFaultPages();
         closeAssets(oldAssets);
         qq.fenceConfiguration(candidate.qq);
         qqApplied = null;
+        if (database != null && before != null && (before.historyDays != candidate.historyDays
+            || before.dailyDays != candidate.dailyDays || before.databaseMiB != candidate.databaseMiB
+            || before.recipeRetentionDays != candidate.recipeRetentionDays
+            || before.recipeBudgetMiB != candidate.recipeBudgetMiB)) {
+            database.cancelMaintenance();
+            maintenanceAt = 0;
+        }
         activeConfig = candidate;
         configRevision++;
         qqConfigState = "等待应用";
@@ -587,6 +664,7 @@ final class MonitorRuntime implements AutoCloseable {
             });
             restoreRuleAlerts(opened, activeWorld, now);
             database = opened;
+            invalidateFaultPages();
             maintenanceAt = now + 60_000;
             storageError = null;
             updateBackupUsage(opened, candidate.databasePath.resolveSibling("backups"));
@@ -712,7 +790,7 @@ final class MonitorRuntime implements AutoCloseable {
     }
 
     private void evictPurgedMachines(MonitorDatabase currentDb, List<UUID> purged) {
-        List<UUID> evicted = new ArrayList<>();
+        Set<UUID> evicted = new LinkedHashSet<>();
         synchronized (liveLock) {
             for (UUID id : purged) {
                 MachineSnapshot current = live.get(id);
@@ -720,13 +798,14 @@ final class MonitorRuntime implements AutoCloseable {
                     live.remove(id);
                     inactiveMachines.remove(id);
                     dirty.remove(id);
-                    alertEvaluator.forgetMachine(id);
+                    alertEvaluator.discardBaseline(id);
                     evicted.add(id);
                 }
             }
             generation.incrementAndGet();
         }
         if (!evicted.isEmpty()) {
+            alertEvaluator.forgetMachines(evicted);
             synchronized (faultStateLock) {
                 for (UUID id : evicted) openFaults.remove(id);
             }
@@ -792,6 +871,7 @@ final class MonitorRuntime implements AutoCloseable {
         if (config == null) return;
         try {
             if (database != null && database.isClosed()) {
+                database.close();
                 database = null;
                 auth.unavailable();
                 retryStorageAt = now;
@@ -818,6 +898,12 @@ final class MonitorRuntime implements AutoCloseable {
             });
             storageError = null;
             if (now >= maintenanceAt) {
+                // 热修改保留策略与维护恰好同一轮时，禁止按旧的短保留期回收。
+                if (current.recipeStats().retentionDays != config.recipeRetentionDays
+                    || current.recipeStats().budgetBytes != config.recipeBudgetMiB * 1024L * 1024L) {
+                    RecipeHistory.record(current, Collections.emptyList(), now, config.recipeBudgetMiB * 1024L * 1024L,
+                        config.recipeRetentionDays);
+                }
                 maintenanceAt = now + TimeUnit.MINUTES.toMillis(10);
                 current.execute(connection -> MonitorDatabase.transact(connection, () -> {
                     QqStore.maintain(connection, qq.appliedAccount(), config.qq.appId, now);
@@ -829,30 +915,114 @@ final class MonitorRuntime implements AutoCloseable {
                         qq.removeFault(connection, id);
                         InGameAlerts.removeIncident(connection, id);
                     }, purged -> evictPurgedMachines(current, purged));
+                invalidateFaultPages();
                 updateBackupUsage(current, config.databasePath.resolveSibling("backups"));
+            } else if (current.maintenancePending()) {
+                storageUsage = current.continueMaintenance(now, (connection, id) -> {
+                    qq.removeFault(connection, id);
+                    InGameAlerts.removeIncident(connection, id);
+                }, purged -> evictPurgedMachines(current, purged));
+                invalidateFaultPages();
             }
-            if (now >= backupAt) {
-                try {
-                    performBackup(current, config, now);
-                } catch (IOException | java.sql.SQLException ex) {
-                    backupAt = now + BACKUP_RETRY_MS;
-                    throw ex;
-                }
+            if (now >= backupAt && backupCopy == null && !backupWorker.isShutdown()) {
+                startBackup(current, config, now, false, null);
             }
+            // 明细写入放在最后，失败重试不能阻止告警求值、常规历史维护和备份。
+            flushRecipes(current, config, now);
+            continueFlush(current, 7);
         } catch (Exception ex) {
+            // 清理可能已提交，但后续统计失败。不可沿用清理前的后页。
+            invalidateFaultPages();
             reportStorage(ex);
         }
     }
 
-    private Path performBackup(MonitorDatabase db, MonitorConfig cfg, long now) throws IOException, java.sql.SQLException {
-        Path directory = cfg.databasePath.resolveSibling("backups");
+    private boolean needsFlush() {
+        return pendingMachines() >= WRITE_BATCH || faults.size() >= WRITE_BATCH
+            || !lowRecipeSpace && recipeQueue.size() >= WRITE_BATCH;
+    }
+
+    /** 每次只在写队列末尾追加一批，管理写与故障处理仍有机会先执行。失败后等下次正常调度。 */
+    private void continueFlush(MonitorDatabase current, int remaining) {
+        if (remaining <= 0 || flushQueued || clock.isShutdown() || !needsFlush()) return;
+        flushQueued = true;
         try {
-            Path backup = db.backup(directory, now, cfg.backupsToKeep);
-            backupAt = now + TimeUnit.HOURS.toMillis(cfg.backupIntervalHours);
-            return backup;
-        } finally {
-            updateBackupUsage(db, directory);
+            writer.execute(() -> {
+                flushQueued = false;
+                if (database != current || storageError != null || clock.isShutdown() || !needsFlush()) return;
+                try {
+                    long now = System.currentTimeMillis();
+                    flush(current, activeConfig, now);
+                    flushRecipes(current, activeConfig, now);
+                    continueFlush(current, remaining - 1);
+                } catch (Exception ex) {
+                    reportStorage(ex);
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            flushQueued = false;
+            LOG.debug("写队列繁忙，下个调度周期继续清空积压", ex);
         }
+    }
+
+    /** SQLite 备份自行打开只读连接。启动、调度和审计收尾仍归单写线程。 */
+    private CompletableFuture<Path> startBackup(MonitorDatabase db, MonitorConfig cfg, long now, boolean manual,
+        UUID actor) throws Exception {
+        if (backupCopy != null || backupWorker.isShutdown()) throw new IOException("备份正在执行或已停止");
+        Path directory = cfg.databasePath.resolveSibling("backups");
+        long audit = manual ? db.execute(sql -> ActivityLog.record(sql, actor, null, now, "admin",
+            "backup_storage", "监控数据库", "pending")) : 0;
+        CompletableFuture<Path> job = new CompletableFuture<>();
+        backupCopy = job;
+        CompletableFuture<Path> result = new CompletableFuture<>();
+        lastBackup = result;
+        finishBackup = () -> job.whenComplete((file, error) -> {
+            if (error == null) {
+                backupAt = now + TimeUnit.HOURS.toMillis(activeConfig.backupIntervalHours);
+            } else if (!manual) {
+                backupAt = now + BACKUP_RETRY_MS;
+                reportStorage(error);
+            }
+            updateBackupUsage(db, directory);
+            if (manual) {
+                try {
+                    requireDatabase().execute(sql -> {
+                        ActivityLog.finish(sql, audit, error == null ? "done" : "failed");
+                        return null;
+                    });
+                } catch (Exception ex) {
+                    LOG.warn("备份结果写入操作日志失败，记录 {}", audit, ex);
+                }
+            }
+            if (error == null) result.complete(file);
+            else result.completeExceptionally(error);
+        });
+        try {
+            backupWorker.execute(() -> {
+                try {
+                    job.complete(db.backup(directory, now, cfg.backupsToKeep));
+                } catch (Exception ex) {
+                    job.completeExceptionally(ex);
+                }
+                try {
+                    writer.execute(this::finishBackupIfReady);
+                } catch (RejectedExecutionException ex) {
+                    LOG.debug("备份收尾由已排队的写任务或停服流程接管", ex);
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            job.completeExceptionally(new IOException("备份服务已停止", ex));
+            finishBackupIfReady();
+        }
+        return result;
+    }
+
+    private void finishBackupIfReady() {
+        if (backupCopy == null || !backupCopy.isDone()) return;
+        Runnable finish = finishBackup;
+        backupCopy = null;
+        finishBackup = null;
+        finish.run();
     }
 
     private void updateBackupUsage(MonitorDatabase db, Path directory) {
@@ -885,9 +1055,12 @@ final class MonitorRuntime implements AutoCloseable {
 
     private void flush(MonitorDatabase db, MonitorConfig cfg, long now) throws java.sql.SQLException {
         List<MachineSnapshot> batch = new ArrayList<>(WRITE_BATCH);
-        for (MachineSnapshot snapshot : dirty.values()) {
-            if (dirty.remove(snapshot.machineId, snapshot)) batch.add(snapshot);
-            if (batch.size() >= WRITE_BATCH) break;
+        synchronized (liveLock) {
+            var pending = dirty.values().iterator();
+            while (pending.hasNext() && batch.size() < WRITE_BATCH) {
+                batch.add(pending.next());
+                pending.remove();
+            }
         }
         long gap = gapStart.getAndSet(0);
         if (gap != 0) {
@@ -895,7 +1068,7 @@ final class MonitorRuntime implements AutoCloseable {
                 db.recordGap(null, gap, Math.max(gap + 1, now), "observation_queue");
             } catch (java.sql.SQLException ex) {
                 markGap(gap);
-                for (MachineSnapshot snapshot : batch) dirty.putIfAbsent(snapshot.machineId, snapshot);
+                restoreBatch(batch);
                 throw ex;
             }
         }
@@ -903,10 +1076,7 @@ final class MonitorRuntime implements AutoCloseable {
         try {
             db.recordSnapshots(batch, gapThreshold);
         } catch (java.sql.SQLException ex) {
-            for (MachineSnapshot snapshot : batch) {
-                MachineSnapshot newer = dirty.putIfAbsent(snapshot.machineId, snapshot);
-                if (newer != null && changesHistory(snapshot, newer)) markGap(snapshot.observedAt);
-            }
+            restoreBatch(batch);
             throw ex;
         }
         for (int index = 0; index < WRITE_BATCH; index++) {
@@ -932,9 +1102,49 @@ final class MonitorRuntime implements AutoCloseable {
                 InGameAlerts.recordNative(connection, cfg, incident, machine, machineName, event, detail, now,
                     pendingChat);
             });
+            invalidateFaultPages();
             inGameAlerts.enqueueAll(pendingChat);
             retryFault = null;
         }
+    }
+
+    private void restoreBatch(List<MachineSnapshot> batch) {
+        synchronized (liveLock) {
+            for (MachineSnapshot snapshot : batch) {
+                MachineSnapshot newer = dirty.putIfAbsent(snapshot.machineId, snapshot);
+                if (newer != null && changesHistory(snapshot, newer)) markGap(snapshot.observedAt);
+            }
+        }
+    }
+
+    private void flushRecipes(MonitorDatabase db, MonitorConfig cfg, long now) throws Exception {
+        // 空间不足时优先保留常规状态和告警。积压仍受原队列上限约束，恢复后先登记缺口。
+        if (now >= checkRecipeSpaceAt || checkRecipeSpaceAt - now > 5000) {
+            long free = Files.getFileStore(cfg.databasePath).getUsableSpace();
+            boolean low = free < (64L << 20);
+            if (low && !lowRecipeSpace) LOG.warn("监控磁盘可用空间不足 64 MiB，暂停配方明细写入");
+            if (!low && lowRecipeSpace) LOG.info("监控磁盘空间已恢复，继续写入配方明细");
+            lowRecipeSpace = low;
+            checkRecipeSpaceAt = now + 5000;
+        }
+        if (lowRecipeSpace) return;
+        long missing = recipeGapStart.getAndSet(0);
+        if (missing != 0) {
+            try {
+                db.execute(sql -> {
+                    RecipeHistory.gap(sql, missing, now, "recipe_queue");
+                    return null;
+                });
+            } catch (Exception ex) {
+                recipeGapStart.accumulateAndGet(missing, (old, value) -> old == 0 ? value : Math.min(old, value));
+                throw ex;
+            }
+        }
+        // 写入事务失败时保留该批，下次先重试同一批次，再按提交顺序继续。
+        if (recipeBatch.isEmpty()) recipeBatchSize = recipeQueue.drainTo(recipeBatch, WRITE_BATCH);
+        RecipeHistory.record(db, recipeBatch, now, cfg.recipeBudgetMiB * 1024L * 1024L, cfg.recipeRetentionDays);
+        recipeBatch.clear();
+        recipeBatchSize = 0;
     }
 
     private void evaluateCustomAlerts(MonitorDatabase db, long now) throws Exception {
@@ -1062,6 +1272,7 @@ final class MonitorRuntime implements AutoCloseable {
     private void publishRuleFault(FaultObservation event) {
         synchronized (faultStateLock) {
             foldFault(openFaults, event);
+            invalidateFaultPages();
         }
         generation.incrementAndGet();
     }
@@ -1105,6 +1316,10 @@ final class MonitorRuntime implements AutoCloseable {
     }
 
     private void closeServices() {
+        if (backupCopy != null) {
+            backupCopy.completeExceptionally(new IOException("停服时备份未能完成"));
+            finishBackupIfReady();
+        }
         if (web != null) web.close();
         retiredHttp.forEach(MonitorHttpServer::close);
         closeAssets(assets);
@@ -1118,11 +1333,32 @@ final class MonitorRuntime implements AutoCloseable {
                         flush(closing, cfg, System.currentTimeMillis());
                     } while ((!dirty.isEmpty() || !faults.isEmpty() || retryFault != null)
                         && System.nanoTime() < deadline);
+                    while ((!recipeQueue.isEmpty() || !recipeBatch.isEmpty() || recipeGapStart.get() != 0)
+                        && System.nanoTime() < deadline) {
+                        try {
+                            flushRecipes(closing, cfg, System.currentTimeMillis());
+                            if (lowRecipeSpace) break;
+                        } catch (Exception ex) {
+                            LOG.error("停服时配方写入失败，将登记剩余明细缺口", ex);
+                            break;
+                        }
+                    }
                 }
                 closing.execute(sql -> {
                     inGameAlerts.persistDeliveredStarts(sql);
                     return null;
                 });
+                if (!recipeQueue.isEmpty() || !recipeBatch.isEmpty() || recipeGapStart.get() != 0) {
+                    long now = System.currentTimeMillis();
+                    closing.execute(sql -> {
+                        long from = recipeGapStart.get() == 0 ? now : recipeGapStart.get();
+                        if (!recipeQueue.isEmpty()) from = Math.min(from, recipeQueue.element().startedAt);
+                        if (!recipeBatch.isEmpty()) from = Math.min(from, recipeBatch.get(0).startedAt);
+                        RecipeHistory.gap(sql, from, now + 1, "recipe_shutdown");
+                        return null;
+                    });
+                    LOG.warn("停服写入剩余 {} 条配方，已登记明细缺口", recipeQueue.size() + recipeBatch.size());
+                }
                 if (!dirty.isEmpty() || !faults.isEmpty() || retryFault != null) {
                     long now = System.currentTimeMillis();
                     long from = now;
@@ -1143,6 +1379,7 @@ final class MonitorRuntime implements AutoCloseable {
     public void close() {
         inGameAlerts.close();
         clock.shutdownNow();
+        backupWorker.shutdown();
         try {
             // QQ 发出的请求仍需使用单写线程保存结果，停服等待有上限。
             qq.stop().get(5, TimeUnit.SECONDS);
@@ -1151,6 +1388,15 @@ final class MonitorRuntime implements AutoCloseable {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         } finally {
+            try {
+                if (!backupWorker.awaitTermination(3, TimeUnit.SECONDS)) {
+                    backupWorker.shutdownNow();
+                    LOG.warn("备份未在停服等待时间内结束");
+                }
+            } catch (InterruptedException ex) {
+                backupWorker.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
             writer.shutdown();
         }
         try {

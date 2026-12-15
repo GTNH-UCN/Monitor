@@ -5,9 +5,12 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -29,6 +32,7 @@ import dev.ruikoto.gtnhmonitor.qq.QqStore;
 import dev.ruikoto.gtnhmonitor.storage.ActivityLog;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
+import dev.ruikoto.gtnhmonitor.storage.RecipeQuery;
 import dev.ruikoto.gtnhmonitor.web.DashboardBackend;
 
 /** 将身份认证后的 HTTP 请求转成后台查询，不触碰 Minecraft 对象。 */
@@ -37,6 +41,8 @@ final class RuntimeDashboard implements DashboardBackend {
     private static final Gson JSON = new Gson();
     private static final Logger LOG = LogManager.getLogger("GTNH Monitor Assets");
     private final MonitorRuntime runtime;
+    private final String faultEpoch = UUID.randomUUID().toString();
+    private final RecipeQuery.SearchIndex recipeSearch = new RecipeQuery.SearchIndex();
     private Collection<JsonObject> published = Collections.emptyList();
     private long publishedAt;
     private long publishedGeneration = -1;
@@ -49,8 +55,10 @@ final class RuntimeDashboard implements DashboardBackend {
     public synchronized Collection<?> machines() {
         long now = System.nanoTime();
         long generation = runtime.generation();
-        if (publishedGeneration == generation || now - publishedAt < TimeUnit.MILLISECONDS.toNanos(750)) return published;
-        List<JsonObject> rows = new ArrayList<>();
+        if (publishedGeneration == generation || publishedAt != 0 && now - publishedAt < TimeUnit.MILLISECONDS.toNanos(750)) {
+            return published;
+        }
+        List<JsonObject> rows = new ArrayList<>(runtime.live().size());
         for (MachineSnapshot machine : runtime.live().values()) {
             rows.add(project(machine, false));
         }
@@ -77,7 +85,11 @@ final class RuntimeDashboard implements DashboardBackend {
         json.addProperty("metaId", machine.metaId);
         json.addProperty("modelKey", "meta:" + machine.metaId);
         json.addProperty("name", machine.name);
-        json.addProperty("localNameKey", runtime.machineLocalNameKey(machine.metaId));
+        MachineType type = runtime.machineType(machine.metaId);
+        json.addProperty("localNameKey", type == null ? null : type.localNameKey);
+        json.addProperty("machineTypeKey", type == null ? "meta:" + machine.metaId : type.key);
+        json.addProperty("machineTypeName", type == null || type.name == null ? machine.name : type.name);
+        if (type != null) json.addProperty("consumptionPerTick", type.consumption(machine));
         json.addProperty("machineClass", machine.machineClass);
         json.addProperty("availability", machine.availability.name());
         json.addProperty("activity", machine.activity.name());
@@ -119,8 +131,8 @@ final class RuntimeDashboard implements DashboardBackend {
                 json.add("recipe", recipe);
             }
         }
-        runtime.openKinds(machine.machineId).stream().findFirst().ifPresent(kind ->
-            json.addProperty("faultKind", kind.name()));
+        Set<Kind> kinds = runtime.openKinds(machine.machineId);
+        if (!kinds.isEmpty()) json.addProperty("faultKind", kinds.iterator().next().name());
         return json;
     }
 
@@ -174,6 +186,7 @@ final class RuntimeDashboard implements DashboardBackend {
             if (request.path.startsWith("/me/favorites")) return favorites(request);
             if (request.path.startsWith("/faults")) return faults(request);
             if (request.path.startsWith("/groups") || request.path.startsWith("/silences")) return organization(request);
+            if (request.path.equals("/machines/batch")) return batch(request);
             if (request.path.matches("/machines/[^/]+/history")) {
                 if (!request.method.equals("GET")) return method("GET");
                 long now = System.currentTimeMillis();
@@ -201,6 +214,18 @@ final class RuntimeDashboard implements DashboardBackend {
                 MachineTeleport teleports = runtime.teleports();
                 if (teleports == null) throw MachineTeleport.unavailable();
                 return Response.ok(MonitorRuntime.await(teleports.enqueue(request.player, uuidPart(request, 2))));
+            }
+            if (request.path.equals("/recipes")) {
+                if (!request.method.equals("GET")) return method("GET");
+                long now = System.currentTimeMillis();
+                long[] range = range(request, now, TimeUnit.HOURS.toMillis(1));
+                String machine = request.query.getOrDefault("machineId", "");
+                UUID id = machine.isEmpty() ? null : parseUuid(machine);
+                return Response.ok(runtime.read(sql -> RecipeQuery.query(sql, runtime.worldId(), id, now,
+                    range[0], range[1], limit(request), request.query.getOrDefault("cursor", ""),
+                    request.query.getOrDefault("q", ""), runtime.assets(), runtime.databaseRunId(), runtime.live(),
+                    request.query.getOrDefault("view", "runs"), request.query.getOrDefault("segmentId", ""),
+                    request.query.getOrDefault("recipeId", ""), runtime.config().recipeRetentionDays, recipeSearch)));
             }
             if (request.path.equals("/statistics")) {
                 if (!request.method.equals("GET")) return method("GET");
@@ -241,6 +266,140 @@ final class RuntimeDashboard implements DashboardBackend {
         } catch (Exception ex) {
             throw new IOException("处理监控 API 失败", ex);
         }
+    }
+
+    private Response batch(Request request) throws Exception {
+        if (!request.method.equals("POST")) return method("POST");
+        JsonObject body = request.body;
+        for (Map.Entry<String, JsonElement> entry : body.entrySet()) {
+            switch (entry.getKey()) {
+                case "ids": case "groupId": case "newGroup": case "notes": case "favorite":
+                case "expectedGroupIds": case "expectedFavorites": case "expectedNotes":
+                    break;
+                default: throw new IllegalArgumentException("不支持的批量编辑字段");
+            }
+        }
+        if (!body.has("ids") || !body.get("ids").isJsonArray()) throw new IllegalArgumentException("请选择机器");
+        JsonArray ids = body.getAsJsonArray("ids");
+        if (ids.size() < 1 || ids.size() > 1000) throw new IllegalArgumentException("每批需选择 1 至 1000 台机器");
+        Set<UUID> machines = new LinkedHashSet<>();
+        for (JsonElement value : ids) {
+            if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
+                throw new IllegalArgumentException("机器标识格式无效");
+            }
+            UUID id = parseUuid(value.getAsString());
+            if (!id.toString().equalsIgnoreCase(value.getAsString())) throw new IllegalArgumentException("机器标识格式无效");
+            if (!machines.add(id)) throw new IllegalArgumentException("不能重复选择机器 " + id);
+        }
+        boolean regroup = body.has("newGroup") || body.has("groupId");
+        String newGroup = string(body, "newGroup", "").trim();
+        if (body.has("newGroup") && (body.has("groupId") || newGroup.isEmpty())) {
+            throw new IllegalArgumentException("请指定新分组名称或已有分组");
+        }
+        Long target = groupId(body.get("groupId"));
+        Boolean favorite = body.has("favorite") ? bool(body, "favorite") : null;
+        String notes = string(body, "notes", "").trim();
+        if (body.has("notes") && notes.isEmpty()) throw new IllegalArgumentException("追加备注不能为空");
+        if (!regroup && favorite == null && notes.isEmpty()) throw new IllegalArgumentException("请选择修改内容");
+        String expectedNotes = string(body, "expectedNotes", "");
+        if (notes.isEmpty() ? body.has("expectedNotes") : !expectedNotes.matches("[0-9a-f]{1,16}")) {
+            throw new IllegalArgumentException("请重新核对所选机器的备注");
+        }
+        JsonArray groups = expectedValues(body, "expectedGroupIds", ids.size(), regroup);
+        JsonArray favorites = expectedValues(body, "expectedFavorites", ids.size(), favorite != null);
+        try {
+            int count = sharedWrite(request, sql -> {
+                requireBoundAccount(sql, request);
+                UUID actor = request.player.accountId;
+                long now = System.currentTimeMillis();
+                if (!notes.isEmpty() && !expectedNotes.equals(notesVersion(machines, runtime.labels()))) {
+                    throw new BatchConflict("原备注已变更，请核对最新内容后重试");
+                }
+                if (target != null && MonitorHistory.groups(sql).stream().noneMatch(g -> g.id == target)) {
+                    throw new BatchConflict("目标分组 " + target + " 已不存在，请重新选择");
+                }
+                Long group = newGroup.isEmpty() ? target : Long.valueOf(MonitorHistory.createGroup(sql, newGroup, actor, now).id);
+                Set<UUID> saved = favorites == null ? Collections.emptySet() : MonitorHistory.favorites(sql, actor);
+                int index = 0;
+                int changed = 0;
+                for (UUID id : machines) {
+                    MachineSnapshot machine = runtime.live().get(id);
+                    if (machine == null || !machine.worldId.equals(runtime.worldId())
+                        || machine.availability == MachineSnapshot.Availability.REMOVED) {
+                        throw new BatchConflict("第 " + (index + 1) + " 台机器 " + id + " 已不可用，请重新选择");
+                    }
+                    String name = "第 " + (index + 1) + " 台「" + machine.name + "」";
+                    MonitorHistory.Labels old = runtime.labels().get(id);
+                    Long priorGroup = old == null ? null : old.groupId;
+                    if (groups != null && !Objects.equals(priorGroup, groupId(groups.get(index)))) {
+                        throw new BatchConflict(name + "分组已变更，请核对后重试");
+                    }
+                    if (favorites != null) {
+                        JsonElement before = favorites.get(index);
+                        if (!before.isJsonPrimitive() || !before.getAsJsonPrimitive().isBoolean()) {
+                            throw new IllegalArgumentException("收藏预览状态无效");
+                        }
+                        if (saved.contains(id) != before.getAsBoolean()) throw new BatchConflict(name + "收藏已变更，请核对后重试");
+                    }
+                    index++;
+                    // 首次采样可能仍在等待异步入库，先在本事务内确保外键存在。
+                    runtime.ensureRuleMachine(machine);
+                    boolean edited = !notes.isEmpty() || regroup && !Objects.equals(group, priorGroup);
+                    if (edited) {
+                        String previous = old == null ? null : old.notes;
+                        String next = notes.isEmpty() ? previous : previous == null ? notes : previous + "\n" + notes;
+                        try {
+                            MonitorHistory.setLabels(sql, id, old == null ? null : old.alias, regroup ? group : priorGroup,
+                                next, actor, now);
+                        } catch (IllegalArgumentException ex) {
+                            throw new IllegalArgumentException(name + ex.getMessage(), ex);
+                        }
+                    }
+                    if (favorite != null && MonitorHistory.setFavorite(sql, actor, id, favorite)) {
+                        ActivityLog.record(sql, actor, request.player.username, now, "personal",
+                            favorite ? "add_favorite" : "remove_favorite", id.toString(), "done");
+                        edited = true;
+                    }
+                    if (edited) changed++;
+                }
+                return changed;
+            });
+            return Response.ok(Collections.singletonMap("changed", count));
+        } catch (BatchConflict ex) {
+            return error(409, "batch_conflict", ex.getMessage());
+        }
+    }
+
+    // 与 BatchBar 约定相同的顺序和分隔符。写线程在修改任何机器之前核对整批。
+    private static String notesVersion(Set<UUID> machines, Map<UUID, MonitorHistory.Labels> labels) {
+        long hash = 0xcbf29ce484222325L;
+        for (UUID id : machines) {
+            MonitorHistory.Labels row = labels.get(id);
+            String value = row == null || row.notes == null ? "" : row.notes;
+            for (int i = 0; i < value.length(); i++) hash = (hash ^ value.charAt(i)) * 0x100000001b3L;
+            hash *= 0x100000001b3L;
+        }
+        return Long.toHexString(hash);
+    }
+
+    private static Long groupId(JsonElement value) {
+        if (value == null || value.isJsonNull()) return null;
+        if (!value.isJsonPrimitive() || !value.getAsString().matches("[1-9][0-9]{0,18}")) {
+            throw new IllegalArgumentException("分组编号无效");
+        }
+        return Long.valueOf(value.getAsString());
+    }
+
+    private static JsonArray expectedValues(JsonObject body, String key, int size, boolean editing) {
+        if (!body.has(key)) return null;
+        if (!editing || !body.get(key).isJsonArray() || body.getAsJsonArray(key).size() != size) {
+            throw new IllegalArgumentException("变更预览与所选机器不一致");
+        }
+        return body.getAsJsonArray(key);
+    }
+
+    private static final class BatchConflict extends Exception {
+        BatchConflict(String message) { super(message); }
     }
 
     private Response location(Request request) throws Exception {
@@ -292,13 +451,27 @@ final class RuntimeDashboard implements DashboardBackend {
             String id = request.query.get("machineId");
             String group = request.query.get("groupId");
             return Response.ok(runtime.read(sql -> {
+                // 数据版本先于读取。静音自然到期没有写事件，最近到期时间也必须参与校验。
+                long revision = runtime.faultRevision();
+                long expires;
+                try (var find = sql.prepareStatement("SELECT min(until_at) FROM silences WHERE until_at>?")) {
+                    find.setLong(1, now);
+                    try (var row = find.executeQuery()) {
+                        if (!row.next()) throw new java.sql.SQLException("静音有效期查询未返回结果");
+                        expires = row.getLong(1);
+                    }
+                }
                 MonitorHistory.Page<MonitorHistory.Fault> page = MonitorHistory.faults(sql,
                     id == null ? null : UUID.fromString(id), open, range[0], range[1], limit(request), cursor[0],
                     cursor[1], group == null ? null : Long.valueOf(group), runtime.worldId());
-                List<JsonObject> entries = new ArrayList<>();
-                for (MonitorHistory.Fault fault : page.items) entries.add(faultView(sql, fault, now));
+                Set<Long> muted = MonitorHistory.silencedFaults(sql, page.items, now);
+                JsonArray entries = new JsonArray();
+                for (MonitorHistory.Fault fault : page.items) entries.add(faultView(fault, muted.contains(fault.id)));
                 JsonObject result = new JsonObject();
-                result.add("items", JSON.toJsonTree(entries));
+                result.add("items", entries);
+                if (revision == runtime.faultRevision()) {
+                    result.addProperty("revision", faultEpoch + "-" + revision + "-" + expires);
+                }
                 result.addProperty("nextCursor", page.nextCursor);
                 return result;
             }));
@@ -315,7 +488,7 @@ final class RuntimeDashboard implements DashboardBackend {
             JsonObject view = runtime.read(sql -> {
                 MonitorHistory.Fault fault = MonitorHistory.fault(sql, id);
                 if (fault == null) return null;
-                JsonObject result = faultView(sql, fault, now);
+                JsonObject result = faultView(fault, !MonitorHistory.silencedFaults(sql, Collections.singletonList(fault), now).isEmpty());
                 if (request.player != null && adminAuthorized(request)) {
                     List<QqStore.Delivery> deliveries = QqStore.deliveries(sql, id);
                     result.add("deliveries", JSON.toJsonTree(deliveries));
@@ -331,8 +504,7 @@ final class RuntimeDashboard implements DashboardBackend {
         return method("GET, POST");
     }
 
-    private JsonObject faultView(java.sql.Connection sql, MonitorHistory.Fault fault, long now)
-        throws java.sql.SQLException {
+    private JsonObject faultView(MonitorHistory.Fault fault, boolean silenced) {
         JsonObject row = JSON.toJsonTree(fault).getAsJsonObject();
         row.remove("acknowledgedBy");
         MachineSnapshot current = runtime.live().get(fault.machineId);
@@ -342,12 +514,6 @@ final class RuntimeDashboard implements DashboardBackend {
         row.addProperty("machineName", formatted.isEmpty() ? original : formatted);
         row.addProperty("availability", current == null ? "UNKNOWN" : current.availability.name());
         row.addProperty("machinePresent", current != null);
-        boolean silenced = false;
-        try {
-            silenced = MonitorHistory.isSilenced(sql, fault.machineId, Kind.valueOf(fault.kind), now);
-        } catch (IllegalArgumentException ignored) {
-            silenced = false;
-        }
         row.addProperty("silenced", silenced);
         return row;
     }
@@ -450,10 +616,16 @@ final class RuntimeDashboard implements DashboardBackend {
                 health.addProperty("status", runtime.status());
                 health.addProperty("storageReady", runtime.storageReady());
                 health.addProperty("storageError", runtime.storageError());
+                health.addProperty("lowRecipeSpace", runtime.lowRecipeSpace());
+                health.addProperty("droppedRecipes", runtime.droppedRecipes());
                 health.addProperty("droppedFaults", runtime.droppedFaults());
                 health.addProperty("droppedMachines", runtime.droppedMachines());
                 health.add("storage", JSON.toJsonTree(runtime.storageUsage()));
+                health.add("recipes", JSON.toJsonTree(runtime.recipeStats()));
                 health.addProperty("backupBytes", runtime.backupBytes());
+                health.addProperty("backupRunning", !runtime.lastBackup().isDone());
+                health.addProperty("pendingMachines", runtime.pendingMachines());
+                health.addProperty("pendingRecipes", runtime.pendingRecipes());
                 health.add("sampling", JSON.toJsonTree(runtime.samplingStats()));
                 DisplayAssets catalog = runtime.assets();
                 if (catalog != null) health.add("displayAssets", catalog.manifest());
@@ -858,9 +1030,13 @@ final class RuntimeDashboard implements DashboardBackend {
         return MonitorRuntime.await(runtime.write(sql -> {
             requireSession(request);
             T result = MonitorDatabase.transact(sql, () -> job.run(sql));
-            if (request.path.endsWith("/labels") || request.method.equals("DELETE") && request.path.startsWith("/groups/")) {
+            if (request.path.endsWith("/labels") || request.path.equals("/machines/batch")
+                || request.method.equals("DELETE") && request.path.startsWith("/groups/")) {
                 runtime.refreshLabels();
+                // 提交后前端立即重读列表，不让 750ms 发布间隔遮蔽本次修改。
+                synchronized (this) { publishedAt = 0; }
             }
+            runtime.invalidateFaultPages();
             return result;
         }));
     }

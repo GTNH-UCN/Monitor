@@ -1,6 +1,8 @@
 package dev.ruikoto.gtnhmonitor.bootstrap;
 
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -19,6 +21,7 @@ import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Activity;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Availability;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory.AlertRule;
+import dev.ruikoto.gtnhmonitor.storage.MonitorHistory.AlertRuleTarget;
 
 /** 在存储单写线程评估共享自定义报警规则，维护每台机器的运行基线与防抖计时。 */
 final class CustomAlertEvaluator {
@@ -46,6 +49,7 @@ final class CustomAlertEvaluator {
     private final Map<UUID, MachineTrack> tracks = new HashMap<>();
     private final Map<BindingKey, RuleBinding> bindings = new HashMap<>();
     private final ConcurrentHashMap<UUID, SampleBaseline> pendingBaselines = new ConcurrentHashMap<>();
+    private RuleIndex index = new RuleIndex(Collections.emptyList());
 
     /** 游戏线程只汇总已采集的正向证据，规则绑定与防抖状态仍由存储线程独占。 */
     void observe(MachineSnapshot snapshot) {
@@ -64,10 +68,10 @@ final class CustomAlertEvaluator {
         pendingBaselines.remove(machineId);
     }
 
-    void forgetMachine(UUID machineId) {
-        discardBaseline(machineId);
-        tracks.remove(machineId);
-        bindings.keySet().removeIf(key -> key.machineId.equals(machineId));
+    /** 写线程在实时索引解锁后只需遍历一次绑定表，不触碰可能已重新采集的基线。 */
+    void forgetMachines(Set<UUID> machineIds) {
+        for (UUID id : machineIds) tracks.remove(id);
+        bindings.keySet().removeIf(key -> machineIds.contains(key.machineId));
     }
 
     /** 启动恢复：重建重启前未结自定义告警的绑定，并对已无匹配规则的孤儿告警执行静默关闭。 */
@@ -89,16 +93,19 @@ final class CustomAlertEvaluator {
                 track.lastRunningAt = Math.max(track.lastRunningAt, snapshot.observedAt);
             }
         }
-        List<AlertRule> enabled = sortedEnabledRules(rules);
+        index = new RuleIndex(rules);
+        BitSet matching = new BitSet();
         for (Map.Entry<UUID, Set<Kind>> entry : openFaults.entrySet()) {
             UUID machineId = entry.getKey();
             MachineSnapshot snapshot = live.get(machineId);
+            if (snapshot != null) index.match(snapshot, matching);
             for (Kind kind : entry.getValue()) {
                 if (!kind.isCustomAlert()) continue;
                 boolean matched = false;
                 if (snapshot != null) {
-                    for (AlertRule rule : enabled) {
-                        if (kindOf(rule.ruleType) == kind && matches(rule, snapshot) && "FAULT".equals(rule.category)) {
+                    for (int i = matching.nextSetBit(0); i >= 0; i = matching.nextSetBit(i + 1)) {
+                        AlertRule rule = index.ordered.get(i);
+                        if (kindOf(rule.ruleType) == kind && "FAULT".equals(rule.category)) {
                             BindingKey key = new BindingKey(rule.id, machineId);
                             RuleBinding binding = bindings.computeIfAbsent(key, ignored -> new RuleBinding(rule, kind));
                             binding.lastRule = rule;
@@ -138,17 +145,13 @@ final class CustomAlertEvaluator {
 
     void evaluate(List<AlertRule> rules, Map<UUID, MachineSnapshot> live, long now, RuleTransitionHandler handler,
         QuickArmer armer) throws Exception {
-        List<AlertRule> orderedEnabled = sortedEnabledRules(rules);
-        Map<Long, AlertRule> enabledRules = new HashMap<>();
-        for (AlertRule rule : orderedEnabled) {
-            enabledRules.put(rule.id, rule);
-        }
+        if (!index.source.equals(rules)) index = new RuleIndex(rules);
 
         // 先处理已停用、已删除或目标不再匹配的旧绑定，采用 REMOVED 静默收敛（不向 QQ 误发“已恢复”通知）。
         List<BindingKey> staleKeys = new ArrayList<>();
         for (Map.Entry<BindingKey, RuleBinding> entry : bindings.entrySet()) {
             BindingKey key = entry.getKey();
-            AlertRule rule = enabledRules.get(key.ruleId);
+            AlertRule rule = index.enabled.get(key.ruleId);
             MachineSnapshot machine = live.get(key.machineId);
             RuleBinding binding = entry.getValue();
             if (!appliesTo(rule, machine, binding.kind, binding.threshold, binding.fault)
@@ -175,12 +178,13 @@ final class CustomAlertEvaluator {
 
         // 评估所有当前机器快照（非 MACHINE_REMOVED 规则先于 MACHINE_REMOVED 执行，避免移除收敛误伤新告警）
         Iterable<MachineSnapshot> machines = live.values();
-        if (orderedEnabled.stream().anyMatch(rule -> rule.oneShot)) {
+        if (index.hasOneShot) {
             List<MachineSnapshot> ordered = new ArrayList<>(live.values());
             ordered.sort(Comparator.comparing(machine -> machine.machineId));
             machines = ordered;
         }
         Set<Long> consumed = new HashSet<>();
+        BitSet matching = new BitSet();
         for (MachineSnapshot machine : machines) {
             MachineTrack track = tracks.computeIfAbsent(machine.machineId, ignored -> new MachineTrack());
             SampleBaseline baseline = pendingBaselines.get(machine.machineId);
@@ -198,8 +202,10 @@ final class CustomAlertEvaluator {
                     track.lastRunningAt = Math.max(track.lastRunningAt, machine.observedAt);
                 }
             }
-            for (AlertRule rule : orderedEnabled) {
-                if (consumed.contains(rule.id) || !matches(rule, machine)) continue;
+            index.match(machine, matching);
+            for (int i = matching.nextSetBit(0); i >= 0; i = matching.nextSetBit(i + 1)) {
+                AlertRule rule = index.ordered.get(i);
+                if (rule.oneShot && consumed.contains(rule.id)) continue;
                 if (evaluateBinding(machine, track, rule, now, handler, armer)) consumed.add(rule.id);
             }
             if (machine.availability == Availability.REMOVED) {
@@ -209,16 +215,46 @@ final class CustomAlertEvaluator {
         if (!consumed.isEmpty()) bindings.keySet().removeIf(key -> consumed.contains(key.ruleId));
     }
 
-    private static List<AlertRule> sortedEnabledRules(List<AlertRule> rules) {
-        List<AlertRule> others = new ArrayList<>();
-        List<AlertRule> removals = new ArrayList<>();
-        for (AlertRule rule : rules) {
-            if (!rule.enabled) continue;
-            if ("MACHINE_REMOVED".equals(rule.ruleType)) removals.add(rule);
-            else others.add(rule);
+    /** 规则或其顺序改变时重建。每次只合并本机匹配的目标，同一型号与类命中同一规则时只触发一次。 */
+    private static final class RuleIndex {
+        final List<AlertRule> source;
+        final List<AlertRule> ordered = new ArrayList<>();
+        final Map<Long, AlertRule> enabled = new HashMap<>();
+        final Map<String, List<Integer>> machines = new HashMap<>();
+        final Map<String, List<Integer>> models = new HashMap<>();
+        boolean hasOneShot;
+
+        RuleIndex(List<AlertRule> rules) {
+            source = new ArrayList<>(rules);
+            for (AlertRule rule : source) {
+                if (rule.enabled) ordered.add(rule);
+            }
+            // 稳定排序，拆除事件在其他规则之后处理。
+            ordered.sort(Comparator.comparing(rule -> "MACHINE_REMOVED".equals(rule.ruleType)));
+            for (int i = 0; i < ordered.size(); i++) {
+                AlertRule rule = ordered.get(i);
+                enabled.put(rule.id, rule);
+                hasOneShot |= rule.oneShot;
+                Map<String, List<Integer>> targets = "MACHINE".equals(rule.scope) ? machines : models;
+                for (AlertRuleTarget target : rule.targets) {
+                    targets.computeIfAbsent(target.targetKey, ignored -> new ArrayList<>()).add(i);
+                }
+            }
         }
-        others.addAll(removals);
-        return others;
+
+        void match(MachineSnapshot machine, BitSet result) {
+            result.clear();
+            if (!machines.isEmpty()) add(result, machines.get(machine.machineId.toString()));
+            if (models.isEmpty()) return;
+            add(result, models.get("meta:" + machine.metaId));
+            if (machine.machineClass != null) add(result, models.get("class:" + machine.machineClass));
+        }
+
+        private static void add(BitSet result, List<Integer> indices) {
+            if (indices != null) {
+                for (int i = 0; i < indices.size(); i++) result.set(indices.get(i));
+            }
+        }
     }
 
     private boolean evaluateBinding(MachineSnapshot machine, MachineTrack track, AlertRule rule, long now,

@@ -1,10 +1,12 @@
 import { expect, test } from 'vitest'
 import type { Machine } from '../src/api'
 import {
-  machineModelOptions, machineName, machineNameParts, machineState, matchesMachine, matchesSearchText,
-  progressPercent, quantity, validTheme,
+  currentConsumption, machineModelOptions, machineName, machineNameParts, machineState, matchesMachine, matchesSearchText,
+  prepareSearch, progressPercent, quantity, validTheme,
 } from '../src/display'
 import { computeTrimTransform } from '../src/utils/iconTrim'
+
+await prepareSearch()
 
 const machine: Machine = {
   machineId: 'd56464f7-4862-41f4-a4de-d3e231d88d01', dimension: 0, x: -948, y: 64, z: -1038,
@@ -83,4 +85,12 @@ test('设置机器别名后附带括号展示原名，且避免重复括号', ()
 
   const alreadyFullWidth = { ...machine, alias: '石油蒸馏（进阶蒸馏室）', display: { name: '进阶蒸馏室' } }
   expect(machineName(alreadyFullWidth)).toBe('石油蒸馏（进阶蒸馏室）')
+})
+
+test('列表与详情使用换算后的多方块功耗，停机和卸载时不展示旧读数', () => {
+  const running = { ...machine, availability: 'LOADED', energyKind: 'EU', energyPerTick: '-120', consumptionPerTick: '120' }
+  expect(currentConsumption(running)).toBe('120')
+  expect(currentConsumption({ ...running, activity: 'IDLE' })).toBeNull()
+  expect(currentConsumption({ ...running, availability: 'UNLOADED' })).toBeNull()
+  expect(currentConsumption({ ...running, consumptionPerTick: null })).toBeNull()
 })

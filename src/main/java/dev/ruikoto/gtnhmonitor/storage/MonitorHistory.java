@@ -30,8 +30,8 @@ public final class MonitorHistory {
     private static final int MAX_ROWS = 200;
     private static final int MAX_BUCKETS = 4_500;
     private static final int MAX_RESTORED_MACHINES = 100_000;
-    private static final int MAX_HISTORY_RECIPE_BYTES = 512 * 1024;
-    private static final int MAX_ONE_RECIPE_BYTES = 64 * 1024;
+    static final int MAX_HISTORY_RECIPE_BYTES = 512 * 1024;
+    static final int MAX_ONE_RECIPE_BYTES = 64 * 1024;
     private static final String FAULT_WORLD_FILTER = " AND (m.world_id=? OR m.world_id IS NULL)";
 
     private MonitorHistory() {}
@@ -123,13 +123,14 @@ public final class MonitorHistory {
         Long beforeId) throws SQLException {
         validateRange(from, to);
         validatePage(limit, beforeAt, beforeId);
-        String text = "SELECT e.*,length(CAST(r.recipe_json AS BLOB)) AS recipe_bytes,"
-            + " CASE WHEN length(CAST(r.recipe_json AS BLOB))<=? THEN r.recipe_json ELSE NULL END AS recipe_json"
+        String text = "SELECT e.*,octet_length(r.recipe_json) AS recipe_bytes,"
+            + " CASE WHEN octet_length(r.recipe_json)<=? THEN r.recipe_json END AS recipe_json"
             + " FROM machine_state_events e LEFT JOIN recipe_snapshots r"
             + " ON r.id=e.recipe_id WHERE e.machine_id=? AND e.observed_at>=? AND e.observed_at<?"
             + cursorClause("e.observed_at", "e.id", beforeAt)
             + " ORDER BY e.observed_at DESC,e.id DESC LIMIT ?";
         List<StateEvent> events = new ArrayList<>();
+        Map<String, RecipeSnapshot> templates = new LinkedHashMap<>();
         boolean recipesTruncated = false;
         try (PreparedStatement sql = connection.prepareStatement(text)) {
             sql.setInt(1, MAX_ONE_RECIPE_BYTES);
@@ -146,7 +147,7 @@ public final class MonitorHistory {
                         && events.size() < limit;
                     if (materialize) budget -= bytes;
                     if (bytes > 0 && !materialize && events.size() < limit) recipesTruncated = true;
-                    events.add(new StateEvent(rows, materialize));
+                    events.add(new StateEvent(rows, materialize ? templates : null));
                 }
             }
         }
@@ -418,7 +419,8 @@ public final class MonitorHistory {
     public static Labels setLabels(Connection connection, UUID machineId, String alias, Long groupId, String notes,
         UUID actor, long now) throws SQLException {
         String cleanAlias = cleanText(alias, 96, false);
-        String cleanNotes = cleanText(notes, 280, false);
+        // 批量追加和单机编辑共用换行约定，备注之外的文本仍禁止所有控制字符。
+        String cleanNotes = cleanText(notes == null ? null : notes.replace("\r\n", "\n"), 280, false, true);
         MonitorDatabase.transaction(connection, () -> {
             try (PreparedStatement sql = connection.prepareStatement(
                 "INSERT INTO machine_labels(machine_id,alias,group_id,notes,updated_by,updated_at) VALUES(?,?,?,?,?,?)"
@@ -517,6 +519,43 @@ public final class MonitorHistory {
                 return row.next();
             }
         }
+    }
+
+    /** 一次读取当前有效的静音范围，返回本页命中的故障编号。空机器或空类型分别匹配所有机器或所有类型。 */
+    public static Set<Long> silencedFaults(Connection connection, List<Fault> faults, long now) throws SQLException {
+        if (faults.isEmpty()) return Collections.emptySet();
+        if (faults.size() == 1) {
+            Fault fault = faults.get(0);
+            for (FaultObservation.Kind kind : FaultObservation.Kind.values()) {
+                if (kind.name().equals(fault.kind) && isSilenced(connection, fault.machineId, kind, now)) {
+                    return Collections.singleton(fault.id);
+                }
+            }
+            return Collections.emptySet();
+        }
+        Map<String, Set<String>> rules = new LinkedHashMap<>();
+        try (PreparedStatement sql = connection.prepareStatement(
+            "SELECT machine_id,kind FROM silences WHERE until_at>?")) {
+            sql.setLong(1, now);
+            try (ResultSet rows = sql.executeQuery()) {
+                while (rows.next()) {
+                    rules.computeIfAbsent(rows.getString(1), id -> new HashSet<>()).add(rows.getString(2));
+                }
+            }
+        }
+        if (rules.isEmpty()) return Collections.emptySet();
+        Set<String> known = new HashSet<>();
+        for (FaultObservation.Kind kind : FaultObservation.Kind.values()) known.add(kind.name());
+        Set<Long> result = new HashSet<>();
+        Set<String> global = rules.get(null);
+        for (Fault fault : faults) {
+            // 旧版未知类型和单条故障详情保持一致，不推断静音状态。
+            if (!known.contains(fault.kind)) continue;
+            Set<String> local = rules.get(fault.machineId.toString());
+            if (global != null && (global.contains(null) || global.contains(fault.kind))
+                || local != null && (local.contains(null) || local.contains(fault.kind))) result.add(fault.id);
+        }
+        return result;
     }
 
     public static List<GlobalHiddenModel> globalHiddenModels(Connection connection) throws SQLException {
@@ -1107,10 +1146,14 @@ public final class MonitorHistory {
     }
 
     private static String cleanText(String input, int limit, boolean required) {
+        return cleanText(input, limit, required, false);
+    }
+
+    private static String cleanText(String input, int limit, boolean required, boolean multiline) {
         String text = input == null ? "" : input.trim();
         if (text.isEmpty() && !required) return null;
         if (text.isEmpty() || text.codePointCount(0, text.length()) > limit
-            || text.codePoints().anyMatch(Character::isISOControl)) {
+            || text.codePoints().anyMatch(c -> Character.isISOControl(c) && !(multiline && c == '\n'))) {
             throw new IllegalArgumentException("文本必须为 1 到 " + limit + " 个可显示字符");
         }
         return text;
@@ -1210,7 +1253,7 @@ public final class MonitorHistory {
         public final Long groupId;
         public final String groupName;
 
-        private StateEvent(ResultSet row, boolean materializeRecipe) throws SQLException {
+        private StateEvent(ResultSet row, Map<String, RecipeSnapshot> templates) throws SQLException {
             id = row.getLong("id");
             observedAt = row.getLong("observed_at");
             runId = row.getLong("run_id");
@@ -1222,8 +1265,10 @@ public final class MonitorHistory {
             formed = SnapshotHistory.getBoolean(row, "formed");
             energyKind = row.getString("energy_kind");
             recipeId = row.getString("recipe_id");
-            recipe = materializeRecipe
-                ? SnapshotHistory.GSON.fromJson(row.getString("recipe_json"), RecipeSnapshot.class) : null;
+            if (templates != null && !templates.containsKey(recipeId)) {
+                templates.put(recipeId, SnapshotHistory.GSON.fromJson(row.getString("recipe_json"), RecipeSnapshot.class));
+            }
+            recipe = templates == null ? null : templates.get(recipeId);
             groupId = SnapshotHistory.getLong(row, "group_id");
             groupName = row.getString("group_name");
         }

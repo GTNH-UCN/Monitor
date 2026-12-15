@@ -12,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -36,6 +37,17 @@ final class DashboardApi {
     private static final String API = "/api/v1";
     private static final String SESSION_COOKIE = "gtmon_session";
     private static final int BODY_LIMIT = 64 * 1024;
+    private static final Pattern ETAG_PATH = Pattern.compile("/fleet|/overview|/statistics|/faults(?:/[^/]+)?|/machines(?:/[^/]+(?:/history)?)?|"
+            + "/groups|/silences|/hidden|/me/favorites|/admin/health|/admin/coverage");
+    private static final Pattern GUEST_PATH = Pattern.compile("/fleet|/overview|/recipes|/statistics|/faults(?:/[^/]+)?|"
+            + "/machines(?:/[^/]+(?:/history)?)?|/resources/[0-9a-f]{64}|/groups|/silences|/hidden");
+    private static final Pattern SUPPORTED_PATH = Pattern.compile("/auth/(?:me|logout)|/me/password|/me/minecraft/challenges(?:/complete)?|"
+            + "/admin/sessions(?:/[^/]+)?|/audit|/admin/audit|/fleet|/overview|/recipes|/statistics|/faults(?:/[^/]+(?:/ack)?)?|"
+            + "/machines(?:/[^/]+(?:/history|/labels|/teleport)?)?|/resources/[^/]+|"
+            + "/groups(?:/[^/]+)?|/silences(?:/[^/]+)?|/hidden|/me/hidden(?:/[^/]+)?|"
+            + "/admin/hidden/models|/alert-rules(?:/[^/]+)?|/me/favorites(?:/[^/]+)?|/me/location|"
+            + "/me/qq(?:/preferences|/challenges)?|/admin/config(?:/reload)?|/admin/health|/admin/coverage|"
+            + "/admin/qq/(?:test|group-challenges|groups(?:/[^/]+)?|bindings(?:/[^/]+)?)");
     private final DashboardAuth auth;
     private final DashboardBackend backend;
     private final MachineQueries machines;
@@ -77,14 +89,15 @@ final class DashboardApi {
                 exchange.sendResponseHeaders(response.status, payload.length);
                 exchange.getResponseBody().write(payload);
             } else {
-                byte[] raw = GSON.toJson(response.body).getBytes(StandardCharsets.UTF_8);
+                SharedJson shared = response.body instanceof SharedJson ? (SharedJson) response.body : null;
+                byte[] raw = shared != null ? shared.raw : SharedJson.encode(response.body);
                 String rawPath = exchange.getRequestURI().getRawPath();
                 String apiPath = rawPath.startsWith(API + "/") ? rawPath.substring(API.length()) : "";
                 boolean cacheableGet = "GET".equals(exchange.getRequestMethod()) && response.status == 200
                     && etagCacheablePath(apiPath);
                 headers.set("Vary", "Accept-Encoding, Cookie");
                 if (cacheableGet) {
-                    String etag = HttpCompression.weakEtag(raw);
+                    String etag = shared != null ? shared.etag : HttpCompression.weakEtag(raw);
                     headers.set("ETag", etag);
                     headers.set("Cache-Control", "private, no-cache");
                     if (HttpCompression.etagMatches(exchange.getRequestHeaders().get("If-None-Match"), etag)) {
@@ -97,7 +110,7 @@ final class DashboardApi {
                 byte[] out = raw;
                 if (raw.length >= HttpCompression.GZIP_MIN_BYTES
                     && HttpCompression.acceptsGzip(exchange.getRequestHeaders().get("Accept-Encoding"))) {
-                    byte[] compressed = HttpCompression.gzip(raw);
+                    byte[] compressed = shared != null ? shared.gzip() : HttpCompression.gzip(raw);
                     if (compressed.length < raw.length) {
                         out = compressed;
                         headers.set("Content-Encoding", "gzip");
@@ -212,6 +225,7 @@ final class DashboardApi {
         }
 
         Map<String, String> query = query(exchange);
+        if (path.equals("/fleet")) return method.equals("GET") ? machines.fleet(query) : method(exchange, "GET");
         JsonObject body = writes ? body(exchange) : new JsonObject();
         Response custom = backend.handle(new DashboardBackend.Request(method, path, query, body, player));
         if (custom != null) return custom;
@@ -300,23 +314,15 @@ final class DashboardApi {
 
     private static boolean etagCacheablePath(String path) {
         // 含个人规则或账户敏感信息的接口保持 no-store。
-        return path.matches("/overview|/statistics|/faults(?:/[^/]+)?|/machines(?:/[^/]+(?:/history)?)?|"
-            + "/groups|/silences|/hidden|/me/favorites|/admin/health|/admin/coverage");
+        return ETAG_PATH.matcher(path).matches();
     }
 
     private static boolean guestRead(String method, String path) {
-        return method.equals("GET") && path.matches("/overview|/statistics|/faults(?:/[^/]+)?|"
-            + "/machines(?:/[^/]+(?:/history)?)?|/resources/[0-9a-f]{64}|/groups|/silences|/hidden");
+        return method.equals("GET") && GUEST_PATH.matcher(path).matches();
     }
 
     private static boolean supportedPath(String path) {
-        return path.matches("/auth/(?:me|logout)|/me/password|/me/minecraft/challenges(?:/complete)?|"
-            + "/admin/sessions(?:/[^/]+)?|/audit|/admin/audit|/overview|/statistics|/faults(?:/[^/]+(?:/ack)?)?|"
-            + "/machines(?:/[^/]+(?:/history|/labels|/teleport)?)?|/resources/[^/]+|"
-            + "/groups(?:/[^/]+)?|/silences(?:/[^/]+)?|/hidden|/me/hidden(?:/[^/]+)?|"
-            + "/admin/hidden/models|/alert-rules(?:/[^/]+)?|/me/favorites(?:/[^/]+)?|/me/location|"
-            + "/me/qq(?:/preferences|/challenges)?|/admin/config(?:/reload)?|/admin/health|/admin/coverage|"
-            + "/admin/qq/(?:test|group-challenges|groups(?:/[^/]+)?|bindings(?:/[^/]+)?)");
+        return SUPPORTED_PATH.matcher(path).matches();
     }
 
     private static Map<String, String> query(HttpExchange exchange) throws BadRequest {

@@ -41,6 +41,8 @@ public final class MonitorConfig {
     public final int historyDays;
     public final int dailyDays;
     public final int databaseMiB;
+    public final int recipeBudgetMiB;
+    public final int recipeRetentionDays;
     public final int backupIntervalHours;
     public final int backupsToKeep;
     public final Path assets;
@@ -49,7 +51,8 @@ public final class MonitorConfig {
 
     private MonitorConfig(boolean webEnabled, String webBindAddress, int webPort, Path databasePath, URI publicOrigin,
         int samplingIntervalMs, int maxMachinesPerTick, int samplingBudgetMs, int historyDays, int dailyDays,
-        int databaseMiB, int backupIntervalHours, int backupsToKeep, Path assets, QqConfig qq, JsonObject editable) {
+        int databaseMiB, int recipeBudgetMiB, int recipeRetentionDays,
+        int backupIntervalHours, int backupsToKeep, Path assets, QqConfig qq, JsonObject editable) {
         this.webEnabled = webEnabled;
         this.webBindAddress = webBindAddress;
         this.webPort = webPort;
@@ -61,6 +64,8 @@ public final class MonitorConfig {
         this.historyDays = historyDays;
         this.dailyDays = dailyDays;
         this.databaseMiB = databaseMiB;
+        this.recipeBudgetMiB = recipeBudgetMiB;
+        this.recipeRetentionDays = recipeRetentionDays;
         this.backupIntervalHours = backupIntervalHours;
         this.backupsToKeep = backupsToKeep;
         this.assets = assets;
@@ -121,6 +126,8 @@ public final class MonitorConfig {
         history.addProperty("eventRetentionDays", historyDays);
         history.addProperty("dailyRetentionDays", dailyDays);
         history.addProperty("databaseBudgetMiB", databaseMiB);
+        history.addProperty("recipeBudgetMiB", recipeBudgetMiB);
+        history.addProperty("recipeRetentionDays", recipeRetentionDays);
         history.addProperty("backupIntervalHours", backupIntervalHours);
         history.addProperty("backupsToKeep", backupsToKeep);
         copy.add("history", history);
@@ -164,7 +171,7 @@ public final class MonitorConfig {
         checkKeys(storage, "storage", "dataDirectory");
         checkKeys(sampling, "sampling", "intervalMs", "maxMachinesPerTick", "budgetMs");
         checkKeys(history, "history", "eventRetentionDays", "dailyRetentionDays", "databaseBudgetMiB",
-            "backupIntervalHours", "backupsToKeep");
+            "recipeBudgetMiB", "recipeRetentionDays", "backupIntervalHours", "backupsToKeep");
         checkKeys(qq, "qq", "enabled", "serverName", "route", "cooldownSeconds", "aggregateWindowSeconds", "sendRecovery",
             "botMessagesPerMinute", "targetMessagesPerMinute", "allowedFaultKinds", "queueMaxAgeMinutes");
         checkKeys(assets, "assets", "path");
@@ -206,6 +213,8 @@ public final class MonitorConfig {
             detailedDays,
             totalDays,
             integer(history, "databaseBudgetMiB", 512, 128, 4096, "history.databaseBudgetMiB"),
+            integer(history, "recipeBudgetMiB", 1024, 128, 8192, "history.recipeBudgetMiB"),
+            integer(history, "recipeRetentionDays", 30, 1, 365, "history.recipeRetentionDays"),
             integer(history, "backupIntervalHours", 24, 1, 168, "history.backupIntervalHours"),
             integer(history, "backupsToKeep", 2, 1, 7, "history.backupsToKeep"),
             root.resolve(string(assets, "path", dataDirectory.resolve("assets").toString(), "assets.path")).normalize(),

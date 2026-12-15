@@ -20,6 +20,7 @@ import org.apache.logging.log4j.Logger;
 
 import dev.ruikoto.gtnhmonitor.assets.DisplayAssets;
 import dev.ruikoto.gtnhmonitor.web.DashboardApi.BadRequest;
+import dev.ruikoto.gtnhmonitor.web.DashboardBackend.Response;
 
 /** 对不可变机器快照提供分页和基本筛选，不访问游戏世界。 */
 final class MachineQueries {
@@ -32,12 +33,25 @@ final class MachineQueries {
     private volatile boolean assetErrorReported;
     private Map<String, JsonObject> indexed = new LinkedHashMap<>();
 
+    private List<JsonObject> sorted = new ArrayList<>();
+    private JsonObject counts;
+    private final FleetPages pages = new FleetPages();
+
     MachineQueries(DashboardBackend backend) {
         this.backend = backend;
     }
 
-    JsonObject overview() {
-        Collection<JsonObject> rows = index().values();
+    synchronized Response fleet(Map<String, String> query) throws BadRequest, IOException {
+        index();
+        return pages.page(query, sorted, counts);
+    }
+
+    synchronized JsonObject overview() {
+        index();
+        return counts;
+    }
+
+    private static JsonObject overview(Collection<JsonObject> rows) {
         int discovered = 0;
         int loaded = 0;
         int unloaded = 0;
@@ -74,7 +88,28 @@ final class MachineQueries {
         return index().get(id.toString());
     }
 
-    JsonObject search(Map<String, String> query) throws BadRequest {
+    synchronized Object search(Map<String, String> query) throws BadRequest, IOException {
+        if (query.size() <= 3 && "id".equals(query.getOrDefault("sort", "id"))
+            && query.keySet().stream().allMatch(k -> k.equals("limit") || k.equals("sort") || k.equals("after"))) {
+            index();
+            int size = pageSize(query.getOrDefault("limit", "100"));
+            String after = query.getOrDefault("after", "");
+            int low = 0, high = sorted.size();
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                if (string(sorted.get(mid), "machineId").compareTo(after) <= 0) low = mid + 1;
+                else high = mid;
+            }
+            int start = low;
+            if ((size == 100 || size == 200 || size == 500 || size == 1000) && start % size == 0) {
+                return pages.legacy(size + ":" + start, () -> page(sorted, start, size));
+            }
+            return page(sorted, start, size);
+        }
+        return filtered(query);
+    }
+
+    private JsonObject filtered(Map<String, String> query) throws BadRequest {
         String text = normalized(query.getOrDefault("q", ""));
         String dimension = normalized(query.getOrDefault("dimension", ""));
         String activity = normalized(query.getOrDefault("activity", ""));
@@ -124,6 +159,10 @@ final class MachineQueries {
                 while (start < rows.size() && order.compare(rows.get(start), cursor) <= 0) start++;
             }
         }
+        return page(rows, start, pageSize);
+    }
+
+    private static JsonObject page(List<JsonObject> rows, int start, int pageSize) {
         int end = Math.min(rows.size(), start + pageSize);
         JsonArray items = new JsonArray();
         for (int i = start; i < end; i++) items.add(summary(rows.get(i)));
@@ -135,6 +174,7 @@ final class MachineQueries {
     }
 
     private static JsonObject summary(JsonObject full) {
+        if (!full.has("recipe") && !full.has("pendingOutputs") && !full.has("currentRun")) return full;
         JsonObject row = new JsonObject();
         for (Map.Entry<String, JsonElement> field : full.entrySet()) {
             String key = field.getKey();
@@ -169,7 +209,8 @@ final class MachineQueries {
         Map<String, JsonObject> rebuilt = new LinkedHashMap<>();
         boolean loadAssets = assets != null;
         for (Object row : rows) {
-            JsonElement tree = GSON.toJsonTree(row);
+            JsonElement tree = row instanceof JsonObject
+                ? (loadAssets ? ((JsonObject) row).deepCopy() : (JsonObject) row) : GSON.toJsonTree(row);
             if (tree.isJsonObject()) {
                 JsonObject object = tree.getAsJsonObject();
                 String id = string(object, "machineId");
@@ -178,6 +219,12 @@ final class MachineQueries {
                 rebuilt.put(id, object);
             }
         }
+        List<JsonObject> ordered = new ArrayList<>(rebuilt.size());
+        for (JsonObject entry : rebuilt.values()) ordered.add(summary(entry));
+        ordered.sort(Comparator.comparing(row -> string(row, "machineId")));
+        pages.advance(sorted, ordered);
+        sorted = ordered;
+        counts = overview(ordered);
         indexed = rebuilt;
         indexedSource = rows;
         indexedAssets = assets;

@@ -1,4 +1,4 @@
-import { pinyin } from 'pinyin-pro'
+import { shallowRef } from 'vue'
 import type { Fault, IconPack, Machine, Resource, User } from './api'
 
 const stateLabels: Record<string, string> = {
@@ -107,6 +107,11 @@ export function machineState(machine: Machine) {
   const available = lower(machine.availability)
   return available === 'loaded' || available === '' ? lower(machine.activity) || 'unknown' : available
 }
+// 列表和详情优先使用服务端按设备适配器换算的耗能，保留旧接口的兼容显示。
+export function currentConsumption(machine: Machine) {
+  if (machineState(machine) !== 'running') return null
+  return machine.consumptionPerTick === undefined ? machine.energyPerTick : machine.consumptionPerTick
+}
 export function machineHasFault(machine: Machine) {
   return lower(machine.availability) !== 'removed'
     && (lower(machine.activity) === 'faulted' || Boolean(machine.faultKind))
@@ -129,7 +134,10 @@ export function dimensionName(dimension: number) {
 }
 export const coordinates = (machine: Machine) => `${machine.x}, ${machine.y}, ${machine.z}`
 export const teleportCommand = (machine: Machine) => `/gtmon tp ${machine.machineId}`
-export const shortTime = (time?: number | null) => time ? new Date(time).toLocaleString('zh-CN', { hour12: false }) : '—'
+const stamp = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+const numbers = new Intl.NumberFormat('zh-CN')
+export const shortTime = (time?: number | null) => time ? stamp.format(time) : '—'
 export function progressPercent(machine: Machine) {
   const total = machine.maxProgress
   return total && total > 0 && machine.progress != null
@@ -147,7 +155,7 @@ export function resourceName(resource: Resource) {
 export function quantity(value?: string | number | null) {
   if (value == null) return '—'
   try {
-    return BigInt(value).toLocaleString('zh-CN')
+    return numbers.format(BigInt(value))
   } catch {
     return String(value)
   }
@@ -171,39 +179,107 @@ export function machineModelOptions(machines: Machine[]) {
   }
   return [...map.values()].sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
 }
-const pinyinCache = new Map<string, { full: string; initials: string }>()
-function pinyinForms(text: string) {
-  let cached = pinyinCache.get(text)
-  if (cached === undefined) {
-    const full = pinyin(text, { toneType: 'none', nonZh: 'consecutive' }).toLowerCase().replaceAll(' ', '')
-    const initials = pinyin(text, { pattern: 'first', toneType: 'none', nonZh: 'consecutive' }).toLowerCase().replaceAll(' ', '')
-    cached = { full, initials }
-    if (pinyinCache.size >= 4096) pinyinCache.clear()
-    pinyinCache.set(text, cached)
-  }
-  return cached
+type Transliterate = typeof import('pinyin-pro')['pinyin']
+const convert = shallowRef<Transliterate>()
+let loading: Promise<void> | undefined
+export function prepareSearch() {
+  return loading ??= import('pinyin-pro').then(module => { convert.value = module.pinyin })
+    .catch(error => {
+      loading = undefined
+      throw error
+    })
 }
-/** 支持中英文子串、去空格、多词空格组合，以及中文全拼与拼音首字母缩写搜索。 */
-export function matchesSearchText(haystack: string, input: string) {
-  const raw = input.toLocaleLowerCase().trim()
-  if (!raw) return true
-  const tokens = raw.split(/\s+/).filter(Boolean)
-  const lowerText = haystack.toLocaleLowerCase()
-  const compactText = lowerText.replaceAll(' ', '')
-  let forms: { full: string; initials: string } | null = null
-  for (const token of tokens) {
-    if (lowerText.includes(token) || compactText.includes(token)) continue
-    if (forms === null) forms = pinyinForms(haystack)
-    if (!forms.full.includes(token) && !forms.initials.includes(token)) return false
+
+type Forms = { full: string; initials: string }
+const pinyinCache = new Map<string, Forms>()
+function forms(text: string, pinyin: Transliterate) {
+  let full = '', initials = ''
+  // 同一型号的坐标、编号不同，只为连续中文片段建立拼音索引。
+  for (const part of text.match(/\p{Script=Han}+|[^\p{Script=Han}]+/gu) ?? []) {
+    if (!/^\p{Script=Han}/u.test(part)) {
+      const plain = part.replaceAll(' ', '')
+      full += plain
+      initials += plain
+      continue
+    }
+    let cached = pinyinCache.get(part)
+    if (!cached) {
+      const syllables = pinyin(part, { toneType: 'none', type: 'array' })
+      cached = { full: syllables.join(''), initials: syllables.map(word => word[0]).join('') }
+      if (pinyinCache.size >= 4096) pinyinCache.delete(pinyinCache.keys().next().value!)
+      pinyinCache.set(part, cached)
+    }
+    full += cached.full
+    initials += cached.initials
+  }
+  return {full, initials}
+}
+
+interface SearchRecord { text: string; compact: string; forms?: Forms }
+function record(text: string): SearchRecord {
+  text = text.toLowerCase()
+  return { text, compact: text.replaceAll(' ', '') }
+}
+function tokens(input: string) {
+  return input.toLowerCase().trim().split(/\s+/).filter(Boolean)
+}
+function matches(row: SearchRecord, terms: string[]) {
+  for (const token of terms) {
+    if (row.text.includes(token) || row.compact.includes(token)) continue
+    if (!/[a-z]/.test(token)) return false
+    if (!row.forms) {
+      const pinyin = convert.value
+      if (!pinyin) {
+        void prepareSearch().catch(error => console.error('拼音词库加载失败', error))
+        return false
+      }
+      row.forms = forms(row.text, pinyin)
+    }
+    if (!row.forms.full.includes(token) && !row.forms.initials.includes(token)) return false
   }
   return true
 }
-export function matchesMachine(machine: Machine, input: string) {
-  if (!input.trim()) return true
+
+export function matchesSearchText(haystack: string, input: string) {
+  return !input.trim() || matches(record(haystack), tokens(input))
+}
+const index = new WeakMap<Machine, SearchRecord>()
+function machineSearch(machine: Machine) {
+  let value = index.get(machine)
+  if (value) return value
   const names = [machine.alias, machine.display?.name, machine.name].filter(Boolean).join(' ') || '未知机器'
-  const meta = machine.metaId != null ? `meta:${machine.metaId} gt#${machine.metaId}` : ''
-  const text = `${names} ${machine.machineClass ?? ''} ${meta} ${coordinates(machine)} ${dimensionName(machine.dimension)}`
-  return matchesSearchText(text, input)
+  const meta = machine.metaId != null ? 'meta:' + machine.metaId + ' gt#' + machine.metaId : ''
+  value = record([names, machine.machineClass ?? '', meta, coordinates(machine), dimensionName(machine.dimension)].join(' '))
+  index.set(machine, value)
+  return value
+}
+export function machineMatcher(input: string) {
+  const terms = tokens(input)
+  return (machine: Machine) => !terms.length || matches(machineSearch(machine), terms)
+}
+export function matchesMachine(machine: Machine, input: string) {
+  return machineMatcher(input)(machine)
+}
+
+let warmId = 0
+export function warmMachineSearch(machines: Machine[]) {
+  const id = ++warmId
+  let pos = 0
+  const schedule = (fn: () => void) => window.requestIdleCallback
+    ? window.requestIdleCallback(fn, { timeout: 1000 }) : window.setTimeout(fn, 32)
+  const batch = () => {
+    if (warmId !== id || !convert.value || document.hidden) return
+    const end = performance.now() + 4
+    while (pos < machines.length && performance.now() < end) {
+      const row = machineSearch(machines[pos++])
+      row.forms ??= forms(row.text, convert.value)
+    }
+    if (pos < machines.length) schedule(batch)
+  }
+  if (machines.length) schedule(() => {
+    if (id === warmId && !document.hidden) void prepareSearch().then(batch)
+      .catch(error => console.error('拼音索引预加载失败', error))
+  })
 }
 
 export interface ThemeColors { background: string; panel: string; text: string; accent: string }

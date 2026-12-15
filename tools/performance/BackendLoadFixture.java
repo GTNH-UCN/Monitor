@@ -23,6 +23,7 @@ import com.sun.management.OperatingSystemMXBean;
 
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
+import dev.ruikoto.gtnhmonitor.model.RecipeCommit;
 import dev.ruikoto.gtnhmonitor.model.RecipeSnapshot;
 import dev.ruikoto.gtnhmonitor.model.RecipeSnapshot.Resource;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
@@ -42,6 +43,8 @@ public final class BackendLoadFixture {
     private final ScheduledExecutorService sampling = Executors.newSingleThreadScheduledExecutor();
     private volatile long lastObservation;
     private volatile long published;
+    private volatile long runs;
+    private int burst;
     private long frame = HISTORY_MINUTES + 1;
 
     private BackendLoadFixture(MonitorRuntime runtime, Path database, boolean displayPack) {
@@ -91,7 +94,9 @@ public final class BackendLoadFixture {
                 seed(port);
                 output("SEEDED");
                 break;
+            case "BURST":
             case "START":
+                burst = "BURST".equals(line) ? 12 : 0;
                 sampling.scheduleAtFixedRate(this::frame, 0, 1, TimeUnit.SECONDS);
                 output("STARTED");
                 break;
@@ -134,6 +139,7 @@ public final class BackendLoadFixture {
                 db.recordSnapshots(snapshots(at, minute + 1), 60_000);
             }
         }
+        runtime.setWorldId(WORLD);
         runtime.start();
         String listener = "HTTP 监听 /127.0.0.1:" + port + "，";
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
@@ -154,8 +160,20 @@ public final class BackendLoadFixture {
 
     private void frame() {
         long at = System.currentTimeMillis();
-        for (int index = 0; index < MACHINES; index++) runtime.publish(snapshot(index, at, frame));
-        frame++;
+        int cycles = burst > 0 ? 3 : 1;
+        for (int cycle = 0; cycle < cycles; cycle++) {
+            for (int index = 0; index < MACHINES; index++) {
+                MachineSnapshot machine = snapshot(index, at, frame);
+                if (machine.recipe != null) {
+                    runtime.recipeCommitted(new RecipeCommit(machine.machineId, WORLD, machine.runSequence,
+                        machine.gameTick, at, machine.recipe, machine.parallel, (index + frame) / 8));
+                    runs++;
+                }
+                if (cycle == cycles - 1) runtime.publish(machine);
+            }
+            frame++;
+        }
+        if (burst > 0) burst--;
         published += MACHINES;
         lastObservation = at;
     }
@@ -167,21 +185,33 @@ public final class BackendLoadFixture {
     }
 
     private MachineSnapshot snapshot(int index, long at, long sequence) {
-        boolean running = (index + sequence) % 8 != 0;
+        boolean running = burst > 0 || (index + sequence) % 8 != 0;
         return new MachineSnapshot(new UUID(0, index + 1L), WORLD, index % 3, index, 64, index % 117,
             400 + index % 25, "模拟生产机 " + index, "gregtech.api.metatileentity.MeasurementFixture",
             MachineSnapshot.Availability.LOADED,
             running ? MachineSnapshot.Activity.RUNNING : MachineSnapshot.Activity.IDLE, true, true,
             MachineSnapshot.EnergyKind.EU, at, sequence * MACHINES + index, sequence * 20,
             running ? (int) ((sequence * 20) % 200) : 0, running ? 200 : 0, running ? 128L : null,
-            running ? recipes.get(index % RECIPES) : null);
+            1, sequence * MACHINES + index, running ? recipes.get(index % RECIPES) : null);
     }
 
     private void measure() {
         long heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed();
+        com.sun.management.ThreadMXBean threads =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        long allocated = 0, http = 0, gc = 0;
+        for (java.lang.management.GarbageCollectorMXBean bean : ManagementFactory.getGarbageCollectorMXBeans()) {
+            gc += Math.max(0, bean.getCollectionTime());
+        }
+        for (long id : threads.getAllThreadIds()) {
+            java.lang.management.ThreadInfo info = threads.getThreadInfo(id);
+            long bytes = Math.max(0L, threads.getThreadAllocatedBytes(id));
+            allocated += bytes;
+            if (info != null && info.getThreadName().equals("GTNH Monitor HTTP")) http += bytes;
+        }
         output("METRICS " + System.nanoTime() + " " + os.getProcessCpuTime() + " " + heap + " "
             + lastObservation + " " + published + " " + runtime.live().size() + " " + runtime.droppedMachines() + " "
-            + runtime.droppedFaults() + " " + runtime.storageReady());
+            + runtime.droppedFaults() + " " + runtime.storageReady() + " " + allocated + " " + http + " " + gc + " " + runs);
     }
 
     private int awaitPersisted() throws Exception {
@@ -197,7 +227,13 @@ public final class BackendLoadFixture {
                     }
                 }
             });
-            if (count == MACHINES) return count;
+            if (count == MACHINES && runtime.read(connection -> {
+                try (PreparedStatement sql = connection.prepareStatement(
+                    "SELECT coalesce(sum(entries),0)+(SELECT count(*) FROM recipe_runs) FROM recipe_blocks");
+                    ResultSet rows = sql.executeQuery()) {
+                    return rows.next() && rows.getLong(1) == runs;
+                }
+            })) return count;
             Thread.sleep(200);
         } while (System.nanoTime() < deadline);
         return count;

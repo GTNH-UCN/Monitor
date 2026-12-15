@@ -96,6 +96,58 @@ class DashboardHttpTest {
     }
 
     @Test
+    void fleetSharesPublicPagesAndPinsCatalogAndStateAcrossPolls() throws Exception {
+        List<JsonObject> rows = new ArrayList<>();
+        for (int i = 1000; i >= 0; i--) {
+            JsonObject machine = new JsonObject();
+            machine.addProperty("machineId", new UUID(0, i).toString());
+            machine.addProperty("name", "研磨机 " + i);
+            machine.addProperty("availability", "LOADED");
+            machine.addProperty("activity", "RUNNING");
+            machine.addProperty("observedAt", 1);
+            machine.addProperty("consumptionPerTick", "9223372036854775808");
+            rows.add(machine);
+        }
+        AtomicReference<List<JsonObject>> current = new AtomicReference<>(rows);
+        try (AuthDatabaseFixture fixture = new AuthDatabaseFixture(directory, Clock.systemUTC());
+            MonitorHttpServer web = MonitorHttpServer.start("127.0.0.1", 0, fixture.auth, current::get)) {
+            String root = "http://127.0.0.1:" + web.address().getPort();
+            RawResult response = rawCall(root, "GET", "/api/v1/fleet", Collections.singletonMap("Accept-Encoding", "gzip"));
+            assertEquals("gzip", response.headers.get("content-encoding"));
+            JsonObject first = JsonParser.parseString(gunzip(response.body)).getAsJsonObject();
+            assertEquals(1000, first.getAsJsonArray("states").size());
+            assertEquals(1001, first.getAsJsonObject("overview").get("running").getAsInt());
+            assertEquals("研磨机 0", first.getAsJsonArray("catalog").get(0).getAsJsonObject().get("name").getAsString());
+            assertEquals(304, rawCall(root, "GET", "/api/v1/fleet",
+                Collections.singletonMap("If-None-Match", response.headers.get("etag"))).status);
+            String compact = "/fleet?catalog=" + first.get("catalogVersion").getAsString();
+            String cursor = first.get("nextCursor").getAsString();
+            List<JsonObject> refreshed = new ArrayList<>(rows);
+            refreshed.set(0, rows.get(0).deepCopy());
+            refreshed.get(0).addProperty("observedAt", 2);
+            current.set(refreshed);
+            JsonObject next = call(root, "GET", compact, null, null, null).json;
+            assertNull(next.get("catalog"));
+            JsonObject last = call(root, "GET", compact + "&cursor=" + cursor, null, null, null).json;
+            JsonObject pinned = last.getAsJsonArray("states").get(0).getAsJsonObject();
+            assertEquals(1, pinned.get("observedAt").getAsLong());
+            assertEquals("9223372036854775808", pinned.get("consumptionPerTick").getAsString());
+            assertNull(pinned.get("machineId"));
+            assertEquals(first.get("snapshotVersion"), last.get("snapshotVersion"));
+            String tail = compact + "&cursor=" + next.get("nextCursor").getAsString();
+            assertEquals(2, call(root, "GET", tail, null, null, null).json.getAsJsonArray("states")
+                .get(0).getAsJsonObject().get("observedAt").getAsLong());
+            List<JsonObject> renamed = new ArrayList<>(refreshed);
+            renamed.set(0, refreshed.get(0).deepCopy());
+            renamed.get(0).addProperty("alias", "新名称");
+            current.set(renamed);
+            assertEquals(409, call(root, "GET", tail, null, null, null).status);
+            assertNotNull(call(root, "GET", compact, null, null, null).json.get("catalog"));
+            assertEquals(400, call(root, "GET", "/fleet?cursor=bad", null, null, null).status);
+        }
+    }
+
+    @Test
     void compressesLargeApiResponsesSupportsWeakEtag304AndExpandedPageLimit() throws Exception {
         List<JsonObject> snapshots = new ArrayList<>();
         for (int i = 0; i < 40; i++) {
