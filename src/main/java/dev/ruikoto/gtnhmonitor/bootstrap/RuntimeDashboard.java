@@ -426,10 +426,12 @@ final class RuntimeDashboard implements DashboardBackend {
             }));
         }
         if (path.matches("/me/favorites/[^/]+") && (request.method.equals("PUT") || request.method.equals("DELETE"))) {
-            UUID machine = uuidPart(request, 3);
+            UUID requested = uuidPart(request, 3);
             boolean add = request.method.equals("PUT");
             sharedWrite(request, sql -> {
                 requireBoundAccount(sql, request);
+                // 请求排队期间可能已经换号，收藏与审计必须使用同一事务内的当前身份。
+                UUID machine = MonitorHistory.canonicalId(sql, requested);
                 if (MonitorHistory.setFavorite(sql, player, machine, add)) {
                     ActivityLog.record(sql, player, request.player.username, System.currentTimeMillis(), "personal",
                         add ? "add_favorite" : "remove_favorite", machine.toString(), "done");

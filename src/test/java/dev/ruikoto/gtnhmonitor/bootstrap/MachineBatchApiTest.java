@@ -25,6 +25,7 @@ import dev.ruikoto.gtnhmonitor.auth.DashboardAuth;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.qq.QqConfig;
 import dev.ruikoto.gtnhmonitor.storage.ActivityLog;
+import dev.ruikoto.gtnhmonitor.storage.MachineIdentities;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 import dev.ruikoto.gtnhmonitor.web.DashboardBackend;
 
@@ -40,10 +41,7 @@ class MachineBatchApiTest {
             runtime.setWorldId(world);
             MonitorRuntime.await(runtime.reload());
             RuntimeDashboard dashboard = new RuntimeDashboard(runtime);
-            QqConfig qq = new QqConfig(false, "12345", null, "测试", QqConfig.Route.DISABLED,
-                600, 10, true, 20, 10, Collections.emptySet(), 30);
-            runtime.qq().fenceConfiguration(qq);
-            assertTrue(MonitorRuntime.await(runtime.qq().configure(qq)));
+            configureQq(runtime);
             DashboardAuth auth = runtime.auth();
             String token = auth.register("Alice", "test-password");
             UUID first = UUID.randomUUID();
@@ -69,12 +67,8 @@ class MachineBatchApiTest {
             assertEquals("bound", auth.claim(account));
             DashboardAuth.Principal alice = auth.authenticate(token);
             assertEquals(403, post(dashboard, alice, body).status);
+            bindQq(runtime, alice);
             MonitorRuntime.await(runtime.write(sql -> {
-                try (PreparedStatement insert = sql.prepareStatement(
-                    "INSERT INTO qq_bindings(app,player,openid) VALUES('12345',?,'fixture')")) {
-                    insert.setString(1, alice.playerId.toString());
-                    insert.executeUpdate();
-                }
                 runtime.ensureRuleMachine(runtime.live().get(first));
                 MonitorHistory.setLabels(sql, first, "A01", null, "原备注", alice.accountId, now);
                 MonitorHistory.setFavorite(sql, other, first, true);
@@ -136,6 +130,76 @@ class MachineBatchApiTest {
         }
     }
 
+    @Test
+    void staleFavoriteRequestsUseCurrentMachineForChangesAndAudit(@TempDir Path server) throws Exception {
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            UUID world = UUID.randomUUID();
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            RuntimeDashboard dashboard = new RuntimeDashboard(runtime);
+            configureQq(runtime);
+            DashboardAuth auth = runtime.auth();
+            String token = auth.register("Alice", "test-password");
+            DashboardAuth.Principal account = auth.authenticate(token);
+            assertTrue(auth.confirm(auth.createChallenge(account).code, UUID.randomUUID(), "Alice"));
+            assertEquals("bound", auth.claim(account));
+            DashboardAuth.Principal alice = auth.authenticate(token);
+            bindQq(runtime, alice);
+            UUID old = UUID.randomUUID();
+            UUID current = UUID.randomUUID();
+            long now = System.currentTimeMillis();
+            for (UUID id : Arrays.asList(old, current)) {
+                int seq = id.equals(old) ? 1 : 2;
+                MachineSnapshot snapshot = new MachineSnapshot(id, world, 0, 0, 60, 0, 43, "研磨机", "GtMachine",
+                    MachineSnapshot.Availability.LOADED, MachineSnapshot.Activity.RUNNING, true, null,
+                    MachineSnapshot.EnergyKind.EU, now + seq, seq, seq, 1, 10, 40L, null);
+                // 仅写入数据库，模拟请求开始时仍使用旧映射的情况。
+                MonitorRuntime.await(runtime.write(sql -> {
+                    runtime.ensureRuleMachine(snapshot);
+                    if (id.equals(current)) assertEquals(1, MachineIdentities.reconcilePosition(sql, snapshot, now + seq));
+                    return null;
+                }));
+                if (id.equals(old)) {
+                    assertEquals(204, request(dashboard, alice, "PUT", "/me/favorites/" + old, new JsonObject()).status);
+                }
+            }
+            assertEquals(Collections.singleton(current), runtime.read(sql -> MonitorHistory.favorites(sql, alice.accountId)));
+            for (String method : Arrays.asList("DELETE", "PUT")) {
+                // 同一请求重放时不重复记账。
+                for (int i = 0; i < 2; i++) {
+                    assertEquals(204, request(dashboard, alice, method, "/me/favorites/" + old, new JsonObject()).status);
+                }
+                boolean add = "PUT".equals(method);
+                assertEquals(add ? Collections.singleton(current) : Collections.emptySet(),
+                    runtime.read(sql -> MonitorHistory.favorites(sql, alice.accountId)));
+                String action = add ? "add_favorite" : "remove_favorite";
+                assertEquals(1L, runtime.read(sql -> ActivityLog.list(sql, "personal", alice.accountId, alice.playerId,
+                    0, Long.MAX_VALUE, action, null, null, 100).items.stream()
+                    .filter(entry -> current.toString().equals(entry.target)).count()).longValue());
+            }
+        }
+    }
+
+    private void configureQq(MonitorRuntime runtime) throws Exception {
+        QqConfig qq = new QqConfig(false, "12345", null, "测试", QqConfig.Route.DISABLED,
+            600, 10, true, 20, 10, Collections.emptySet(), 30);
+        runtime.qq().fenceConfiguration(qq);
+        assertTrue(MonitorRuntime.await(runtime.qq().configure(qq)));
+    }
+
+    private void bindQq(MonitorRuntime runtime, DashboardAuth.Principal alice) throws Exception {
+        MonitorRuntime.await(runtime.write(sql -> {
+            try (PreparedStatement insert = sql.prepareStatement(
+                "INSERT INTO qq_bindings(app,player,openid) VALUES('12345',?,'fixture')")) {
+                insert.setString(1, alice.playerId.toString());
+                insert.executeUpdate();
+            }
+            return null;
+        }));
+    }
+
     private int logCount(MonitorRuntime runtime, DashboardAuth.Principal actor, String scope, String action)
         throws Exception {
         return runtime.read(sql -> ActivityLog.list(sql, scope, actor.accountId, actor.playerId,
@@ -144,9 +208,14 @@ class MachineBatchApiTest {
 
     private DashboardBackend.Response post(RuntimeDashboard dashboard, DashboardAuth.Principal actor, JsonObject body)
         throws Exception {
+        return request(dashboard, actor, "POST", "/machines/batch", body);
+    }
+
+    private DashboardBackend.Response request(RuntimeDashboard dashboard, DashboardAuth.Principal actor, String method,
+        String path, JsonObject body) throws Exception {
         Constructor<DashboardBackend.Request> constructor = DashboardBackend.Request.class.getDeclaredConstructor(
             String.class, String.class, Map.class, JsonObject.class, DashboardAuth.Principal.class);
         constructor.setAccessible(true);
-        return dashboard.handle(constructor.newInstance("POST", "/machines/batch", Collections.emptyMap(), body, actor));
+        return dashboard.handle(constructor.newInstance(method, path, Collections.emptyMap(), body, actor));
     }
 }

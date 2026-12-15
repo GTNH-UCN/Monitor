@@ -10,8 +10,10 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -227,7 +229,9 @@ public final class StorageMaintenance {
                 }
             }
         }
-        pruneAlertRulesForRemovedMachines(removed);
+        Map<String, String> retired = new LinkedHashMap<>();
+        for (UUID id : removed) retired.put(id.toString(), null);
+        reconcileMachineRuleTargets(connection, retired);
         // 被关联的最终身份仍是历史查询入口。退出实时目录，保留原始快照和关联记录。
         if (!retained.isEmpty()) {
             try (PreparedStatement archive = connection.prepareStatement(
@@ -267,28 +271,42 @@ public final class StorageMaintenance {
         return removed;
     }
 
-    /** 清理已删除机器在单机报警规则中的目标项；若整条规则已无剩余目标则一并删除规则。 */
-    private void pruneAlertRulesForRemovedMachines(List<UUID> removed) throws SQLException {
+    /** 换号和归档与机器清理共用同一规则。值为 null 的目标移除，其他目标换号并去重。 */
+    static void reconcileMachineRuleTargets(Connection connection, Map<String, String> changes) throws SQLException {
+        if (changes.isEmpty()) return;
         Set<Long> affectedRuleIds = new LinkedHashSet<>();
-        try (PreparedStatement select = connection.prepareStatement(
-            "SELECT DISTINCT t.rule_id FROM alert_rule_targets t"
-                + " JOIN alert_rules r ON r.id=t.rule_id"
-                + " WHERE r.scope='MACHINE' AND t.target_key=?")) {
-            for (UUID id : removed) {
-                select.setString(1, id.toString());
+        String matching = " WHERE target_key=? AND EXISTS (SELECT 1 FROM alert_rules r"
+            + " WHERE r.id=alert_rule_targets.rule_id AND r.scope='MACHINE')";
+        String legacy = " WHERE scope='MACHINE' AND target_key=?"
+            + " AND NOT EXISTS (SELECT 1 FROM alert_rule_targets t WHERE t.rule_id=alert_rules.id)";
+        try (PreparedStatement select = connection.prepareStatement("SELECT rule_id FROM alert_rule_targets" + matching);
+            PreparedStatement move = connection.prepareStatement("UPDATE OR IGNORE alert_rule_targets SET target_key=?" + matching);
+            PreparedStatement delete = connection.prepareStatement("DELETE FROM alert_rule_targets" + matching);
+            PreparedStatement moveLegacy = connection.prepareStatement("UPDATE alert_rules SET target_key=?" + legacy);
+            PreparedStatement deleteLegacy = connection.prepareStatement("DELETE FROM alert_rules" + legacy)) {
+            for (Map.Entry<String, String> change : changes.entrySet()) {
+                String old = change.getKey();
+                String current = change.getValue();
+                select.setString(1, old);
                 try (ResultSet rows = select.executeQuery()) {
                     while (rows.next()) affectedRuleIds.add(rows.getLong(1));
                 }
+                // 先处理没有子记录的旧规则，避免把刚清空的多目标规则误判为旧规则。
+                if (current == null) {
+                    deleteLegacy.setString(1, old);
+                    deleteLegacy.executeUpdate();
+                } else {
+                    moveLegacy.setString(1, current);
+                    moveLegacy.setString(2, old);
+                    moveLegacy.executeUpdate();
+                    move.setString(1, current);
+                    move.setString(2, old);
+                    move.executeUpdate();
+                }
+                // 换号冲突时保留当前目标及其标签。
+                delete.setString(1, old);
+                delete.executeUpdate();
             }
-        }
-        try (PreparedStatement deleteTargets = connection.prepareStatement(
-            "DELETE FROM alert_rule_targets WHERE target_key=?"
-                + " AND rule_id IN (SELECT id FROM alert_rules WHERE scope='MACHINE')")) {
-            for (UUID id : removed) {
-                deleteTargets.setString(1, id.toString());
-                deleteTargets.addBatch();
-            }
-            deleteTargets.executeBatch();
         }
         try (PreparedStatement queryRemaining = connection.prepareStatement(
             "SELECT target_key,target_label FROM alert_rule_targets WHERE rule_id=? ORDER BY rowid");
@@ -313,16 +331,6 @@ public final class StorageMaintenance {
                     updateRule.executeUpdate();
                 }
             }
-        }
-        // 兼容兜底：清理可能不含子表记录的旧孤立规则行
-        try (PreparedStatement deleteLegacy = connection.prepareStatement(
-            "DELETE FROM alert_rules WHERE scope='MACHINE' AND target_key=?"
-                + " AND NOT EXISTS (SELECT 1 FROM alert_rule_targets t WHERE t.rule_id=alert_rules.id)")) {
-            for (UUID id : removed) {
-                deleteLegacy.setString(1, id.toString());
-                deleteLegacy.addBatch();
-            }
-            deleteLegacy.executeBatch();
         }
     }
 

@@ -313,6 +313,39 @@ class MonitorRuntimeTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {0, 511, 512})
+    void confirmedVacancySeparatesRebuiltMachineEvenWhenItRekeysBeforeFlush(int padding) throws Exception {
+        Path server = Files.createDirectory(base.resolve("vacancy"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot old = machine(world, 1, now).withAvailability(Availability.UNLOADED, now, 4, 1);
+        MachineSnapshot rebuilt = withActivity(machine(world, 1, now), Activity.RUNNING, now + 1, 10, 2);
+        MachineSnapshot last = withActivity(machine(world, 1, now), Activity.IDLE, now + 2, 20, 3);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            if (padding > 0) {
+                runtime.publish(old);
+                runStorageTick(runtime, now);
+            }
+            for (int i = 0; i < padding; i++) runtime.publish(machine(world, i + 2, now));
+            if (padding == 0) runtime.publish(old);
+            runtime.archiveMissing(old);
+            runtime.publish(rebuilt);
+            runtime.publish(last);
+            runStorageTick(runtime, now + 3);
+            runStorageTick(runtime, now + 4);
+            assertNull(runtime.storageError());
+            assertEquals(old.machineId, runtime.currentId(old.machineId));
+            assertEquals(last.machineId, runtime.currentId(rebuilt.machineId));
+            assertEquals(1L, runtime.identityStats().get("archived").longValue());
+            assertEquals(Collections.singletonList(rebuilt.machineId), runtime.priorIds(last.machineId));
+        }
+    }
+
     @Test
     void rejectedArchiveRestoresTheMoreRecentPersistedSnapshot() throws Exception {
         Path server = Files.createDirectory(base.resolve("identity-stale"));

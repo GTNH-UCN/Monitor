@@ -86,7 +86,9 @@ final class MonitorRuntime implements AutoCloseable {
     // 位置索引只随身份变更维护，正常采样无额外查询。以下三个集合由 liveLock 保护。
     private final Map<Position, UUID> occupants = new HashMap<>();
     private final Map<UUID, UUID> replacements = new LinkedHashMap<>();
-    private final Map<UUID, MachineSnapshot> missing = new LinkedHashMap<>();
+    // 空位也在 dirty 中按发现顺序占位。只有本轮尚未落库的快照才需要在归档前写入。
+    private enum Archive { ONLY, AFTER_WRITE }
+    private final Map<UUID, Archive> missing = new HashMap<>();
     private volatile MachineIdentityIndex identityIndex;
     private volatile Map<UUID, UUID> aliases = Collections.emptyMap();
     private final Set<UUID> inactiveMachines = new LinkedHashSet<>();
@@ -276,7 +278,9 @@ final class MonitorRuntime implements AutoCloseable {
             MachineSnapshot current = live.get(snapshot.machineId);
             if (current != null && (current != snapshot || (current.availability != MachineSnapshot.Availability.UNKNOWN
                 && current.availability != MachineSnapshot.Availability.UNLOADED))) return;
-            if (missing.putIfAbsent(snapshot.machineId, snapshot) != null) return;
+            if (missing.containsKey(snapshot.machineId) || aliases.containsKey(snapshot.machineId)) return;
+            MachineSnapshot pending = dirty.putIfAbsent(snapshot.machineId, snapshot);
+            missing.put(snapshot.machineId, pending == null ? Archive.ONLY : Archive.AFTER_WRITE);
             alertEvaluator.defer(snapshot.machineId);
             occupants.remove(new Position(snapshot), snapshot.machineId);
             hideSuperseded(snapshot.machineId);
@@ -1233,14 +1237,14 @@ final class MonitorRuntime implements AutoCloseable {
 
     /** 在同一事务读取转移后的设置和故障。只有提交成功才能改动内存中的绑定和待发通知。 */
     private void reconcileBatch(MonitorDatabase db, List<MachineSnapshot> batch, Map<UUID, UUID> changed,
-        List<MachineSnapshot> empty, MonitorConfig cfg, long gapThreshold, long now) throws Exception {
+        Map<UUID, Archive> empty, MonitorConfig cfg, long gapThreshold, long now) throws Exception {
         Map<UUID, UUID> changes = new HashMap<>();
         Map<UUID, Set<Kind>> active = new HashMap<>();
         Set<UUID> rejected = new LinkedHashSet<>();
         List<MachineSnapshot> retained = new ArrayList<>();
         // 游戏线程先发布旧机事件再换号。旧事件与身份转移一同提交，失败时保留原队列和投递顺序。
         Set<UUID> retiring = new LinkedHashSet<>(changed.values());
-        for (MachineSnapshot snapshot : empty) retiring.add(snapshot.machineId);
+        retiring.addAll(empty.keySet());
         Map<UUID, List<FaultWrite>> queued = new HashMap<>();
         List<FaultWrite> pendingWrites = new ArrayList<>();
         if (retryFault != null) pendingWrites.add(retryFault);
@@ -1256,21 +1260,25 @@ final class MonitorRuntime implements AutoCloseable {
             for (int i = 0; i < batch.size(); i++) {
                 MachineSnapshot snapshot = batch.get(i);
                 UUID prior = changed.get(snapshot.machineId);
-                if (prior == null) continue;
-                db.recordSnapshots(batch.subList(start, i + 1), gapThreshold);
+                Archive archive = empty.get(snapshot.machineId);
+                if (prior == null && archive == null) continue;
+                // 原位置确认空置后，先归档再处理后续机器。不能把上次运行的 UNKNOWN 当成本轮采样。
+                db.recordSnapshots(batch.subList(start, archive == Archive.ONLY ? i : i + 1), gapThreshold);
                 start = i + 1;
-                for (FaultWrite write : queued.getOrDefault(prior, Collections.emptyList())) {
-                    recordFault(db, cfg, now, gapThreshold, write, chat);
+                if (prior != null) {
+                    for (FaultWrite write : queued.getOrDefault(prior, Collections.emptyList())) {
+                        recordFault(db, cfg, now, gapThreshold, write, chat);
+                    }
+                    MachineIdentities.reconcilePosition(sql, snapshot, now);
                 }
-                MachineIdentities.reconcilePosition(sql, snapshot, now);
+                if (archive != null) {
+                    for (FaultWrite write : queued.getOrDefault(snapshot.machineId, Collections.emptyList())) {
+                        recordFault(db, cfg, now, gapThreshold, write, chat);
+                    }
+                    if (!MachineIdentities.archive(sql, snapshot, now)) rejected.add(snapshot.machineId);
+                }
             }
             db.recordSnapshots(batch.subList(start, batch.size()), gapThreshold);
-            for (MachineSnapshot snapshot : empty) {
-                for (FaultWrite write : queued.getOrDefault(snapshot.machineId, Collections.emptyList())) {
-                    recordFault(db, cfg, now, gapThreshold, write, chat);
-                }
-                if (!MachineIdentities.archive(sql, snapshot, now)) rejected.add(snapshot.machineId);
-            }
             IdentityCache refreshed = new IdentityCache(sql, worldId);
             refreshed.aliases.forEach((old, current) -> {
                 if (!aliases.containsKey(old)) changes.put(old, current);
@@ -1311,9 +1319,9 @@ final class MonitorRuntime implements AutoCloseable {
             }
         }
         synchronized (liveLock) {
-            for (MachineSnapshot snapshot : empty) {
-                missing.remove(snapshot.machineId, snapshot);
-                alertEvaluator.resume(snapshot.machineId);
+            for (UUID id : empty.keySet()) {
+                missing.remove(id);
+                alertEvaluator.resume(id);
             }
             for (UUID current : changed.keySet()) {
                 UUID prior = replacements.remove(current);
@@ -1334,7 +1342,7 @@ final class MonitorRuntime implements AutoCloseable {
 
     private void flush(MonitorDatabase db, MonitorConfig cfg, long now) throws Exception {
         Map<UUID, UUID> changed = new LinkedHashMap<>();
-        List<MachineSnapshot> empty = new ArrayList<>();
+        Map<UUID, Archive> empty = new HashMap<>();
         List<MachineSnapshot> batch = new ArrayList<>(WRITE_BATCH);
         synchronized (liveLock) {
             var pending = dirty.values().iterator();
@@ -1343,11 +1351,9 @@ final class MonitorRuntime implements AutoCloseable {
                 batch.add(snapshot);
                 UUID prior = replacements.get(snapshot.machineId);
                 if (prior != null) changed.put(snapshot.machineId, prior);
+                Archive archive = missing.get(snapshot.machineId);
+                if (archive != null) empty.put(snapshot.machineId, archive);
                 pending.remove();
-            }
-            for (MachineSnapshot snapshot : missing.values()) {
-                if (empty.size() >= WRITE_BATCH) break;
-                if (!dirty.containsKey(snapshot.machineId)) empty.add(snapshot);
             }
         }
         long gap = gapStart.getAndSet(0);
@@ -1377,7 +1383,8 @@ final class MonitorRuntime implements AutoCloseable {
             retryFault = pending;
             // 新身份可能排在下一批快照中，不能提前消费它的恢复事件。
             synchronized (liveLock) {
-                if (replacements.containsKey(pending.event.machineId)) break;
+                if (replacements.containsKey(pending.event.machineId)
+                    || (!missing.isEmpty() && dirty.containsKey(pending.event.machineId))) break;
             }
             List<InGameAlerts.Alert> pendingChat = new ArrayList<>();
             recordFault(db, cfg, now, gapThreshold, pending, pendingChat);
@@ -1416,6 +1423,8 @@ final class MonitorRuntime implements AutoCloseable {
             dirty.clear();
             for (MachineSnapshot snapshot : batch) {
                 MachineSnapshot newer = later.remove(snapshot.machineId);
+                // 取出本批后游戏线程才确认空位，回滚时仍须先补写本批快照。
+                if (newer != null) missing.replace(snapshot.machineId, Archive.ONLY, Archive.AFTER_WRITE);
                 if (newer != null && changesHistory(snapshot, newer)) markGap(snapshot.observedAt);
                 dirty.put(snapshot.machineId, newer == null ? snapshot : newer);
             }

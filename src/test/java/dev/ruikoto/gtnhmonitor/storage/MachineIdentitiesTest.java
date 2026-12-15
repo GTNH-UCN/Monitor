@@ -192,6 +192,46 @@ class MachineIdentitiesTest {
     }
 
     @Test
+    void archivePrunesMachineTargetsAndRebuildsSummaryWithoutChangingOtherRules() throws Exception {
+        try (Connection db = database(); Statement sql = db.createStatement()) {
+            MachineSnapshot old = machine(1, 22, 1, LOADED);
+            MachineSnapshot keep = machine(2, 22, 2, LOADED);
+            MachineSnapshot replaced = machine(3, 22, 3, LOADED);
+            MachineSnapshot newer = machine(3, 23, 4, LOADED);
+            new SnapshotHistory(db).record(Arrays.asList(old, keep, replaced, newer), 11, 100, true);
+            String a = old.machineId.toString();
+            String b = keep.machineId.toString();
+            String c = replaced.machineId.toString();
+            String insert = "INSERT INTO alert_rules(id,name,scope,target_key,rule_type,created_by,updated_by,updated_at)";
+            sql.execute(insert + " VALUES(1,'multi','MACHINE','" + a + "','STOPPED_RUNNING','a','a',10),"
+                + "(2,'single','MACHINE','" + a + "','STOPPED_RUNNING','a','a',10),"
+                + "(3,'legacy','MACHINE','" + a + "','STOPPED_RUNNING','a','a',10),"
+                + "(4,'model','MODEL','" + a + "','STOPPED_RUNNING','a','a',10)");
+            sql.execute("INSERT INTO alert_rule_targets VALUES(1,'" + a + "','旧'),(1,'" + b + "','保留'),"
+                + "(1,'" + c + "','换型'),(2,'" + a + "','旧'),(4,'" + a + "','型号')");
+            sql.execute("CREATE TRIGGER reject_archive BEFORE DELETE ON alert_rules BEGIN SELECT raise(ABORT,'test'); END");
+            assertThrows(SQLException.class, () -> MachineIdentities.archive(db, old, 10));
+            assertEquals(0, count(sql, "SELECT count(*) FROM machine_identity"));
+            assertEquals(5, count(sql, "SELECT count(*) FROM alert_rule_targets"));
+            sql.execute("DROP TRIGGER reject_archive");
+            assertTrue(MachineIdentities.archive(db, old, 10));
+            assertEquals(2, count(sql, "SELECT count(*) FROM alert_rules"));
+            assertEquals(1, count(sql, "SELECT count(*) FROM alert_rules WHERE id=1 AND target_key='" + b
+                + "' AND target_label='保留 等 2 项' AND trigger_at=0"));
+            assertEquals(1, MachineIdentities.reconcilePosition(db, newer, 11));
+            assertEquals(1, count(sql, "SELECT count(*) FROM alert_rules WHERE id=1 AND target_label='保留'"));
+            // 已经升级的数据库可能仍留有归档前的规则；启动核对必须在没有新冲突时也能修复。
+            sql.execute(insert + " VALUES(5,'stale','MACHINE','" + a + "','STOPPED_RUNNING','a','a',10)");
+            sql.execute("INSERT INTO alert_rule_targets VALUES(5,'" + a + "','旧')");
+            assertEquals(0, MachineIdentities.reconcile(db, 12));
+            assertEquals(2, count(sql, "SELECT count(*) FROM alert_rules"));
+            assertEquals(2, count(sql, "SELECT count(*) FROM alert_rule_targets WHERE rule_id IN (1,4)"));
+            assertEquals(4, count(sql, "SELECT count(*) FROM machine_state_events"));
+            assertEquals(0, count(sql, "SELECT count(*) FROM pragma_foreign_key_check"));
+        }
+    }
+
+    @Test
     void rekeysSettingsAndFlattensChainsWithRollbackOnFailure() throws Exception {
         try (Connection db = database(); Statement sql = db.createStatement()) {
             MachineSnapshot a = machine(-1, 30, 10, LOADED);
@@ -228,7 +268,7 @@ class MachineIdentitiesTest {
             assertEquals(1, count(sql, "SELECT count(*) FROM user_hidden_machines WHERE target_key='" + c.machineId + "'"));
             assertEquals(1, count(sql, "SELECT count(*) FROM alert_rule_targets"));
             assertEquals(1, count(sql, "SELECT count(*) FROM alert_rules a JOIN alert_rule_targets t"
-                + " ON a.target_key=t.target_key WHERE a.target_key='" + c.machineId + "'"));
+                + " ON a.target_key=t.target_key WHERE a.target_key='" + c.machineId + "' AND a.target_label='new'"));
         }
     }
 

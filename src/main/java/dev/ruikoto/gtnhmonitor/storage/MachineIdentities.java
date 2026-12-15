@@ -6,6 +6,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -87,7 +88,9 @@ public final class MachineIdentities {
                     if (!rows.next()) return false;
                 }
             }
-            new Writer(connection, now).retire(old.machineId.toString(), null, "EMPTY");
+            String id = old.machineId.toString();
+            new Writer(connection, now).retire(id, null, "EMPTY");
+            StorageMaintenance.reconcileMachineRuleTargets(connection, Collections.singletonMap(id, null));
             return true;
         });
     }
@@ -129,9 +132,25 @@ public final class MachineIdentities {
                 }
             }
         }
-        if (decisions.isEmpty()) return 0;
-        Writer writer = new Writer(connection, now);
-        for (Decision decision : decisions) writer.retire(decision.old, decision.current, decision.reason);
+        Map<String, String> targets = new HashMap<>();
+        if (position == null) {
+            // 早期 v10 库可能留有已归档机器的规则，只检查现存规则的目标。
+            try (Statement query = connection.createStatement();
+                ResultSet rows = query.executeQuery("SELECT i.old_id FROM machine_identity i WHERE i.current_id IS NULL"
+                    + " AND i.old_id IN (SELECT target_key FROM alert_rules WHERE scope='MACHINE'"
+                    + " UNION SELECT t.target_key FROM alert_rule_targets t JOIN alert_rules r ON r.id=t.rule_id"
+                    + " WHERE r.scope='MACHINE')")) {
+                while (rows.next()) targets.put(rows.getString(1), null);
+            }
+        }
+        if (!decisions.isEmpty()) {
+            Writer writer = new Writer(connection, now);
+            for (Decision decision : decisions) {
+                writer.retire(decision.old, decision.current, decision.reason);
+                targets.put(decision.old, decision.current);
+            }
+        }
+        StorageMaintenance.reconcileMachineRuleTargets(connection, targets);
         return decisions.size();
     }
 
@@ -229,10 +248,6 @@ public final class MachineIdentities {
                 current, old);
             update(db, "DELETE FROM user_hidden_machines WHERE scope='MACHINE' AND target_key=?", old);
             update(db, "UPDATE silences SET machine_id=? WHERE machine_id=? AND until_at>?", current, old, now);
-            update(db, "UPDATE alert_rules SET target_key=? WHERE scope='MACHINE' AND target_key=?", current, old);
-            String targets = " WHERE target_key=? AND rule_id IN (SELECT id FROM alert_rules WHERE scope='MACHINE')";
-            update(db, "UPDATE OR IGNORE alert_rule_targets SET target_key=?" + targets, current, old);
-            update(db, "DELETE FROM alert_rule_targets" + targets, old);
         }
 
         private void retireAlerts(String old, String current) throws SQLException {
