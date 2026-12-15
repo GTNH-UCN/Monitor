@@ -274,6 +274,32 @@ class MachineIdentitiesTest {
     }
 
     @Test
+    void restartGapsUseAdjacentLifetimesEvenAfterFlatteningIdentities() throws Exception {
+        try (Connection db = database()) {
+            MachineSnapshot a = machine(5, 22, 120, LOADED);
+            MachineSnapshot b = machine(5, 22, 210, LOADED);
+            MachineSnapshot c = machine(5, 22, 310, LOADED);
+            SnapshotHistory history = new SnapshotHistory(db);
+            history.record(Collections.singletonList(a), 11, 100, true);
+            history.record(Arrays.asList(b, b.withAvailability(Availability.UNLOADED, 280, 280, 20)), 12, 100, true);
+            history.record(Collections.singletonList(c), 13, 100, true);
+            assertEquals(2, MachineIdentities.reconcile(db, 350));
+            assertEquals(0, MachineIdentities.reconcile(db, 360));
+            for (MachineSnapshot snapshot : Arrays.asList(a, b, c)) {
+                List<MonitorHistory.Gap> gaps = MonitorHistory.history(db, snapshot.machineId, 100, 350, 10, null, null).gaps;
+                assertEquals(2, gaps.size());
+                assertEquals("server_restart", gaps.get(0).reason);
+                assertEquals(120, gaps.get(0).from);
+                assertEquals(210, gaps.get(0).to);
+                assertEquals(280, gaps.get(1).from);
+                assertEquals(310, gaps.get(1).to);
+                assertTrue(RecipeQuery.query(db, world, snapshot.machineId, 350, 130, 200, 10, "", "", null,
+                    13, Collections.emptyMap(), "runs", "", "", 30).get("hasCaptureGaps").getAsBoolean());
+            }
+        }
+    }
+
+    @Test
     void clockRollbackStillAllowsConfirmedUnloadInSameRunOnly() throws Exception {
         try (Connection db = database()) {
             MachineSnapshot first = machine(5, 22, 1000, LOADED);

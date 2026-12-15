@@ -121,19 +121,23 @@ public final class MachineIdentities {
             }
             try (ResultSet rows = query.executeQuery()) {
                 Occupant latest = null;
+                String adjacent = null;
                 String barrier = null;
                 while (rows.next()) {
                     boolean removed = "REMOVED".equals(rows.getString("availability"));
                     if (latest == null || !latest.matches(rows)) {
                         latest = new Occupant(rows);
+                        adjacent = latest.id;
                         barrier = removed ? "DISMANTLED" : null;
                     } else if (removed) {
                         barrier = "DISMANTLED";
                     } else {
                         // 同一位置 A→B→A 也必须断开，不能跨过中途的换型或拆除。
                         if (barrier == null && latest.meta != rows.getInt("meta_id")) barrier = "REPLACED";
-                        decisions.add(new Decision(rows.getString("machine_id"),
-                            barrier == null ? latest.id : null, barrier == null ? "REKEYED" : barrier));
+                        String old = rows.getString("machine_id");
+                        decisions.add(new Decision(old, barrier == null ? latest.id : null,
+                            barrier == null ? "REKEYED" : barrier, adjacent));
+                        adjacent = old;
                     }
                 }
             }
@@ -152,6 +156,14 @@ public final class MachineIdentities {
         if (!decisions.isEmpty()) {
             Writer writer = new Writer(connection, now);
             for (Decision decision : decisions) {
+                // 历史映射扁平化到最新身份，停采区间只跨相邻两代，不能盖住中间机器的正常采样。
+                if (decision.current != null) {
+                    update(connection, "INSERT INTO data_gaps(machine_id,from_at,to_at,reason)"
+                        + " SELECT a.machine_id,a.observed_at,b.first_seen,'server_restart' FROM machines a,machines b"
+                        + " WHERE a.machine_id=? AND b.machine_id=? AND a.observed_at<b.first_seen"
+                        + " AND EXISTS(SELECT 1 FROM server_runs r WHERE r.id>a.run_id AND r.id<=b.run_id"
+                        + " AND r.started_at<=b.first_seen)", decision.old, decision.adjacent);
+                }
                 writer.retire(decision.old, decision.current, decision.reason);
                 targets.put(decision.old, decision.current);
             }
@@ -183,9 +195,10 @@ public final class MachineIdentities {
 
     private static final class Decision {
 
-        final String old, current, reason;
+        final String old, current, reason, adjacent;
 
-        Decision(String old, String current, String reason) {
+        Decision(String old, String current, String reason, String adjacent) {
+            this.adjacent = adjacent;
             this.old = old;
             this.current = current;
             this.reason = reason;
