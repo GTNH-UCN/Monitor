@@ -201,7 +201,10 @@ public final class MachineIdentities {
                 update(db, "UPDATE machine_identity SET current_id=? WHERE current_id=?", current, old);
                 transferSettings(old, current);
                 // 已结束的故障保留原 UUID。新机同类故障已打开时保留新机的事件编号。
-                update(db, "UPDATE OR IGNORE fault_incidents SET machine_id=? WHERE machine_id=? AND ended_at IS NULL",
+                // 只在首次迁移时固定故障起始身份，后续换号保留最初的 UUID。
+                update(db, "UPDATE OR IGNORE fault_incidents SET machine_id=?,"
+                    + " location=json_insert(coalesce(location,'{}'),'$.originalMachineId',machine_id)"
+                    + " WHERE machine_id=? AND ended_at IS NULL",
                     current, old);
                 if (tables.contains("active_rule_alerts")) {
                     update(db, "UPDATE OR IGNORE active_rule_alerts SET machine_id=?,"

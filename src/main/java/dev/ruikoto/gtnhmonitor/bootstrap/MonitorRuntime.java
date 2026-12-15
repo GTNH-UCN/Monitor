@@ -1298,14 +1298,15 @@ final class MonitorRuntime implements AutoCloseable {
             Set<UUID> targets = new LinkedHashSet<>(changes.values());
             targets.remove(null);
             synchronized (faultStateLock) {
+                // 读端不持锁。先在局部副本合入恢复事件，避免把已恢复的故障短暂暴露给采样线程。
+                if (retryFault != null && targets.contains(retryFault.event.machineId)) foldFault(active, retryFault.event);
+                for (FaultWrite pending : faults) {
+                    if (targets.contains(pending.event.machineId)) foldFault(active, pending.event);
+                }
                 for (UUID old : changes.keySet()) openFaults.remove(old);
                 for (UUID id : targets) {
                     if (active.containsKey(id)) openFaults.put(id, active.get(id));
                     else openFaults.remove(id);
-                }
-                if (retryFault != null && targets.contains(retryFault.event.machineId)) foldFault(openFaults, retryFault.event);
-                for (FaultWrite pending : faults) {
-                    if (targets.contains(pending.event.machineId)) foldFault(openFaults, pending.event);
                 }
             }
         }

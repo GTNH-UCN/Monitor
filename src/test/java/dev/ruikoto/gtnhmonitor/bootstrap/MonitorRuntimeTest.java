@@ -184,11 +184,14 @@ class MonitorRuntimeTest {
             assertTrue(runtime.openKinds(last.machineId).isEmpty());
             runtime.read(sql -> {
                 try (Statement q = sql.createStatement();
-                    ResultSet rows = q.executeQuery("SELECT started_at,ended_at,end_change FROM fault_incidents")) {
+                    ResultSet rows = q.executeQuery("SELECT started_at,ended_at,end_change,id FROM fault_incidents")) {
                     assertTrue(rows.next());
                     assertEquals(now + 1, rows.getLong(1));
                     assertEquals(now + 3, rows.getLong(2));
                     assertEquals("RECOVERED", rows.getString(3));
+                    MonitorHistory.Fault fault = MonitorHistory.fault(sql, rows.getLong(4));
+                    assertEquals(old.machineId, fault.originalMachineId);
+                    assertEquals(last.machineId, fault.machineId);
                     assertFalse(rows.next());
                 }
                 return null;

@@ -331,7 +331,8 @@ public final class MonitorHistory {
     }
 
     private static String faultSelect() {
-        return "SELECT f.*,i.current_id,COALESCE(json_extract(f.location,'$.name'),m.name) AS name,"
+        return "SELECT f.*,i.current_id,json_extract(f.location,'$.originalMachineId') AS original_id,"
+            + " COALESCE(json_extract(f.location,'$.name'),m.name) AS name,"
             + " COALESCE(json_extract(f.location,'$.dimension'),m.dimension) AS dimension,"
             + " COALESCE(json_extract(f.location,'$.x'),m.x) AS x,COALESCE(json_extract(f.location,'$.y'),m.y) AS y,"
             + " COALESCE(json_extract(f.location,'$.z'),m.z) AS z,"
@@ -1249,9 +1250,11 @@ public final class MonitorHistory {
         private Fault(ResultSet row) throws SQLException {
             id = row.getLong("id");
             String current = row.getString("current_id");
-            UUID original = UUID.fromString(row.getString("machine_id"));
-            machineId = current == null ? original : UUID.fromString(current);
-            originalMachineId = current == null ? null : original;
+            String stored = row.getString("machine_id");
+            String origin = row.getString("original_id");
+            machineId = UUID.fromString(current == null ? stored : current);
+            UUID original = UUID.fromString(origin == null ? stored : origin);
+            originalMachineId = machineId.equals(original) ? null : original;
             kind = row.getString("kind");
             gtReason = row.getString("gt_reason");
             startedAt = row.getLong("started_at");
