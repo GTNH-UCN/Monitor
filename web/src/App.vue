@@ -1109,7 +1109,7 @@ watch(mobileDetail, open => {
 }, { flush: 'post' })
 
 async function loadDetail(time = buildRange(), silent = false, forceHistory = !silent) {
-  const id = selectedId.value
+  let id = selectedId.value
   if (!id) return
   const epoch = ++detailEpoch
   detailRead?.abort()
@@ -1130,6 +1130,18 @@ async function loadDetail(time = buildRange(), silent = false, forceHistory = !s
   try {
     const machine = await snapshot
     if (epoch !== detailEpoch || id !== selectedId.value) return
+    if (machine.machineId !== id) {
+      // 历史和故障接口同样接受旧 ID，沿用在途请求，后续编辑切换到当前身份。
+      id = machine.machineId
+      selectedId.value = id
+      const target = machineMap.value.get(id)
+      if (target) {
+        revealMachine(target)
+        void nextTick(() => {
+          if (epoch === detailEpoch && selectedId.value === id) void fleet.value?.locate(id)
+        })
+      }
+    }
     detail.value = machine
   } catch (error) {
     if (epoch !== detailEpoch || id !== selectedId.value) return

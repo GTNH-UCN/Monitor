@@ -60,6 +60,284 @@ class MonitorRuntimeTest {
     Path base;
 
     @Test
+    void startupGapsSurviveDelayedStorageOpenAndKeepEarliestTime() throws Exception {
+        Path server = Files.createDirectory(base.resolve("delayed-start"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        long now = System.currentTimeMillis();
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(UUID.randomUUID());
+            runtime.startupGap(now - 500, true);
+            runtime.startupGap(now - 1000, true);
+            runtime.startupGap(now - 2000, false);
+            MonitorRuntime.await(runtime.reload());
+            runStorageTick(runtime, now);
+            assertEquals(2L, runtime.droppedRecipes());
+            assertEquals(1L, runtime.droppedFaults());
+            runtime.read(sql -> {
+                try (Statement q = sql.createStatement();
+                    ResultSet row = q.executeQuery("SELECT (SELECT min(from_at) FROM data_gaps WHERE reason='observation_queue'),"
+                        + " (SELECT min(from_at) FROM recipe_gaps WHERE reason='recipe_queue')")) {
+                    assertTrue(row.next());
+                    assertEquals(now - 2000, row.getLong(1));
+                    assertEquals(now - 1000, row.getLong(2));
+                }
+                return null;
+            });
+        }
+    }
+
+    @Test
+    void reconcilesBothStartupOrdersAndNeverRestoresArchivedSnapshots() throws Exception {
+        Path server = Files.createDirectory(base.resolve("identity-server"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot old = machine(world, 1, now);
+        MachineSnapshot missing = machine(world, 2, now);
+        MachineSnapshot current = machine(world, 1, now + 1);
+        MachineSnapshot newest = machine(world, 1, now + 2);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.publish(old);
+            runtime.publish(missing);
+        }
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            runtime.publish(current);
+            MonitorRuntime.await(runtime.reload());
+            assertEquals(2, runtime.live().size());
+            assertFalse(runtime.live().containsKey(old.machineId));
+            runtime.archiveMissing(runtime.live().get(missing.machineId));
+            assertEquals(1, runtime.live().size());
+        }
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            assertEquals(1, runtime.live().size());
+            assertEquals(current.machineId, runtime.currentId(old.machineId));
+            runtime.publish(newest);
+            assertEquals(Collections.singleton(newest.machineId), runtime.live().keySet());
+            runtime.fault(current, new FaultObservation(current.machineId, 9, 1, now + 3,
+                FaultObservation.Change.STARTED, FaultObservation.Kind.ELECTRIC_POWER_LOSS, "power_loss"));
+        }
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            assertEquals(Collections.singleton(newest.machineId), runtime.live().keySet());
+            assertEquals(newest.machineId, runtime.currentId(old.machineId));
+            assertEquals(2, runtime.priorIds(newest.machineId).size());
+            assertEquals(1L, runtime.identityStats().get("archived").longValue());
+            assertEquals(newest.machineId.toString(), new RuntimeDashboard(runtime).machineDetail(old.machineId)
+                .get("machineId").getAsString());
+            assertTrue(runtime.read(sql -> MonitorHistory.activeKinds(sql, world)).isEmpty());
+        }
+    }
+
+    @Test
+    void queuedFaultSurvivesRollbackAndRecoveryAcrossTwoRekeys() throws Exception {
+        Path server = Files.createDirectory(base.resolve("queued-rekey"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot old = machine(world, 1, now);
+        MachineSnapshot next = withActivity(machine(world, 1, now), Activity.RUNNING, now + 2, 10, 2);
+        MachineSnapshot last = withActivity(machine(world, 1, now), Activity.IDLE, now + 4, 20, 4);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.publish(old);
+            runtime.fault(old, new FaultObservation(old.machineId, 4, 1, now + 1, FaultObservation.Change.STARTED,
+                FaultObservation.Kind.ELECTRIC_POWER_LOSS, "power_loss"));
+            runtime.publish(next);
+            assertTrue(runtime.openNativeKinds(next.machineId).contains(FaultObservation.Kind.ELECTRIC_POWER_LOSS));
+            runtime.fault(next, new FaultObservation(next.machineId, 11, 3, now + 3, FaultObservation.Change.RECOVERED,
+                FaultObservation.Kind.ELECTRIC_POWER_LOSS, null));
+            runtime.publish(last);
+            MonitorRuntime.await(runtime.write(sql -> {
+                try (Statement q = sql.createStatement()) {
+                    q.execute("CREATE TRIGGER fail_rekey BEFORE INSERT ON machine_identity"
+                        + " BEGIN SELECT RAISE(ABORT, 'retry'); END");
+                }
+                return null;
+            }));
+            runStorageTick(runtime, now + 5);
+            assertNotNull(runtime.storageError());
+            assertTrue(runtime.inGameAlerts().drainPending().isEmpty());
+            MonitorRuntime.await(runtime.write(sql -> {
+                try (Statement q = sql.createStatement();
+                    ResultSet rows = q.executeQuery("SELECT count(*) FROM fault_incidents")) {
+                    assertTrue(rows.next());
+                    assertEquals(0, rows.getInt(1));
+                }
+                try (Statement q = sql.createStatement()) {
+                    q.execute("DROP TRIGGER fail_rekey");
+                }
+                return null;
+            }));
+            runStorageTick(runtime, now + 6);
+            assertNull(runtime.storageError());
+            assertEquals(last.machineId, runtime.currentId(old.machineId));
+            assertTrue(runtime.openKinds(last.machineId).isEmpty());
+            runtime.read(sql -> {
+                try (Statement q = sql.createStatement();
+                    ResultSet rows = q.executeQuery("SELECT started_at,ended_at,end_change FROM fault_incidents")) {
+                    assertTrue(rows.next());
+                    assertEquals(now + 1, rows.getLong(1));
+                    assertEquals(now + 3, rows.getLong(2));
+                    assertEquals("RECOVERED", rows.getString(3));
+                    assertFalse(rows.next());
+                }
+                return null;
+            });
+        }
+    }
+
+    @Test
+    void evictedUnloadedMachineKeepsPositionAndRecoveryWaitsForNextSnapshotBatch() throws Exception {
+        Path server = Files.createDirectory(base.resolve("evicted-rekey"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot old = machine(world, 0, now);
+        MachineSnapshot next = withActivity(machine(world, 0, now), Activity.IDLE, now + 3, 10, 3);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.publish(old);
+            runtime.fault(old, new FaultObservation(old.machineId, 2, 1, now, FaultObservation.Change.STARTED,
+                FaultObservation.Kind.STEAM_SUPPLY_LOSS, "steam"));
+            runtime.publish(old.withAvailability(Availability.UNLOADED, now + 1, 3, 2));
+            runStorageTick(runtime, now + 1);
+            for (int i = 1; i < 32_768; i++) {
+                MachineSnapshot loaded = machine(world, i, now);
+                runtime.live().put(loaded.machineId, loaded);
+            }
+            runtime.publish(machine(world, 32_768, now + 2));
+            assertFalse(runtime.live().containsKey(old.machineId));
+            runtime.live().clear();
+            for (int i = 1; i < 512; i++) runtime.publish(machine(world, i, now + 2));
+            runtime.publish(next);
+            runtime.fault(next, new FaultObservation(next.machineId, 11, 3, now + 3, FaultObservation.Change.RECOVERED,
+                FaultObservation.Kind.STEAM_SUPPLY_LOSS, null));
+            runStorageTick(runtime, now + 4);
+            assertEquals(old.machineId, runtime.currentId(old.machineId));
+            runStorageTick(runtime, now + 5);
+            assertNull(runtime.storageError());
+            assertEquals(next.machineId, runtime.currentId(old.machineId));
+            assertTrue(runtime.openNativeKinds(next.machineId).isEmpty());
+            assertTrue(runtime.read(sql -> MonitorHistory.activeKinds(sql, world)).isEmpty());
+        }
+    }
+
+    @Test
+    void identityChangesPreserveUnrelatedGraceAndOnlyMigrateCommittedAlerts() throws Exception {
+        Path server = Files.createDirectory(base.resolve("identity-alerts"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot waiting = machine(world, 1, now);
+        MachineSnapshot old = machine(world, 2, now);
+        MachineSnapshot gone = machine(world, 3, now);
+        MachineSnapshot current = withActivity(machine(world, 2, now), Activity.IDLE, now + 541_000, 20, 20);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.setOnline(Collections.singleton(UUID.randomUUID()));
+            runtime.publish(waiting);
+            runtime.publish(old);
+            runtime.publish(gone);
+            runStorageTick(runtime, now);
+            MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql -> {
+                MonitorHistory.createAlertRule(sql, "等待十分钟", "MACHINE", waiting.machineId.toString(), null,
+                    "PROLONGED_IDLE", 600, null, true, true, UUID.randomUUID(), now);
+                for (MachineSnapshot machine : new MachineSnapshot[] {old, gone}) {
+                    MonitorHistory.createAlertRule(sql, "立即停机", "MACHINE", machine.machineId.toString(), null,
+                        "STOPPED_RUNNING", 0, null, true, true, UUID.randomUUID(), now);
+                }
+                return null;
+            })));
+            for (MachineSnapshot machine : new MachineSnapshot[] {waiting, old, gone}) {
+                runtime.publish(withActivity(machine, Activity.IDLE, now + 1_000, 10, 10));
+            }
+            runStorageTick(runtime, now + 1_000);
+            assertTrue(runtime.openKinds(old.machineId).contains(FaultObservation.Kind.STOPPED_RUNNING));
+            assertTrue(runtime.openKinds(gone.machineId).contains(FaultObservation.Kind.STOPPED_RUNNING));
+            MachineSnapshot unloaded = gone.withAvailability(Availability.UNLOADED, now + 2_000, 11, 11);
+            runtime.publish(unloaded);
+            runStorageTick(runtime, now + 2_000);
+            MonitorRuntime.await(runtime.write(sql -> {
+                try (Statement statement = sql.createStatement()) {
+                    statement.execute("CREATE TRIGGER abort_identity BEFORE INSERT ON machine_identity"
+                        + " BEGIN SELECT RAISE(ABORT, 'identity rollback'); END");
+                }
+                return null;
+            }));
+            runtime.publish(current);
+            runtime.archiveMissing(unloaded);
+            runStorageTick(runtime, now + 541_000);
+            assertNotNull(runtime.storageError());
+            assertEquals(old.machineId, runtime.currentId(old.machineId));
+            assertTrue(runtime.openKinds(old.machineId).contains(FaultObservation.Kind.STOPPED_RUNNING));
+            MonitorRuntime.await(runtime.write(sql -> {
+                try (Statement statement = sql.createStatement()) {
+                    statement.execute("DROP TRIGGER abort_identity");
+                }
+                return null;
+            }));
+            runStorageTick(runtime, now + 542_000);
+            assertNull(runtime.storageError());
+            assertEquals(current.machineId, runtime.currentId(old.machineId));
+            assertTrue(runtime.openKinds(old.machineId).isEmpty());
+            assertTrue(runtime.openKinds(gone.machineId).isEmpty());
+            assertTrue(runtime.openKinds(current.machineId).contains(FaultObservation.Kind.STOPPED_RUNNING));
+            java.util.List<InGameAlerts.Alert> moved = runtime.inGameAlerts().drainPending();
+            assertEquals(1, moved.size());
+            assertEquals(current.machineId, moved.get(0).machineId);
+            assertTrue(runtime.openKinds(waiting.machineId).isEmpty());
+            runStorageTick(runtime, now + 601_000);
+            assertTrue(runtime.openKinds(waiting.machineId).contains(FaultObservation.Kind.PROLONGED_IDLE));
+            assertEquals(1, runtime.inGameAlerts().drainPending().size());
+            runtime.publish(withActivity(current, Activity.RUNNING, now + 602_000, 21, 21));
+            runStorageTick(runtime, now + 602_000);
+            assertTrue(runtime.openKinds(current.machineId).isEmpty());
+            assertEquals(FaultObservation.Change.RECOVERED, runtime.inGameAlerts().drainPending().get(0).change);
+        }
+    }
+
+    @Test
+    void rejectedArchiveRestoresTheMoreRecentPersistedSnapshot() throws Exception {
+        Path server = Files.createDirectory(base.resolve("identity-stale"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            MachineSnapshot old = machine(world, 1, now).withAvailability(Availability.UNLOADED, now, 3, 3);
+            runtime.publish(old);
+            runStorageTick(runtime, now);
+            MonitorRuntime.await(runtime.write(sql -> {
+                try (Statement statement = sql.createStatement()) {
+                    statement.executeUpdate("UPDATE machines SET sequence=4,snapshot_json=json_set(snapshot_json,'$.sequence',4)");
+                }
+                return null;
+            }));
+            runtime.archiveMissing(old);
+            runStorageTick(runtime, now + 1_000);
+            assertNull(runtime.storageError());
+            assertEquals(4, runtime.live().get(old.machineId).sequence);
+            assertEquals(0, runtime.identityStats().get("archived").longValue());
+        }
+    }
+
+    @Test
     void drainsMultipleFaultBatchesAtShutdownAndRestoresOnlyTheActiveWorld() throws Exception {
         Path server = Files.createDirectory(base.resolve("server"));
         Path config = server.resolve("gtnhmonitor.json");

@@ -1,0 +1,275 @@
+package dev.ruikoto.gtnhmonitor.storage;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
+
+/** 单写线程核对物理位置。历史事件保留原始 UUID，连续换号只需一次映射即可找到最新机器。 */
+public final class MachineIdentities {
+
+    private static final String POSITION = "world_id,dimension,x,y,z";
+    private static final String CANDIDATES = "SELECT " + POSITION + ",machine_id,meta_id,availability,run_id,sequence,observed_at"
+        + " FROM machines m WHERE NOT EXISTS(SELECT 1 FROM machine_identity i WHERE i.old_id=m.machine_id)";
+    private static final String REMOVALS = "SELECT " + POSITION
+        + ",old_id AS machine_id,meta_id,'REMOVED' AS availability,run_id,sequence,recorded_at AS observed_at"
+        + " FROM machine_identity WHERE reason='REMOVED'";
+    private static final String AT_POSITION = " AND world_id=? AND dimension=? AND x=? AND y=? AND z=?";
+    // 序列号在一次运行内递增。系统时钟可能回拨，不按墙钟时间推断拆装顺序。
+    private static final String ORDER = " ORDER BY " + POSITION
+        + ",run_id DESC,sequence DESC,observed_at DESC,machine_id";
+
+    private MachineIdentities() {}
+
+    /** 返回当前世界的历史 UUID 映射。值为 null 表示归档，不可分配给新机器。 */
+    static Map<UUID, UUID> aliases(Connection connection, UUID world) throws SQLException {
+        return aliases(connection, world, true);
+    }
+
+    /** 已清理的拆机记录由采集端的固定位图保留，无需在运行时再常驻一份精确映射。 */
+    public static Map<UUID, UUID> liveAliases(Connection connection, UUID world) throws SQLException {
+        return aliases(connection, world, false);
+    }
+
+    private static Map<UUID, UUID> aliases(Connection connection, UUID world, boolean includeRemoved) throws SQLException {
+        Map<UUID, UUID> result = new HashMap<>();
+        try (PreparedStatement query = connection.prepareStatement(
+            "SELECT old_id,current_id FROM machine_identity WHERE world_id=?"
+                + (includeRemoved ? "" : " AND reason<>'REMOVED'"))) {
+            query.setString(1, world.toString());
+            try (ResultSet rows = query.executeQuery()) {
+                while (rows.next()) {
+                    String target = rows.getString(2);
+                    result.put(UUID.fromString(rows.getString(1)), target == null ? null : UUID.fromString(target));
+                }
+            }
+        }
+        return result;
+    }
+
+    /** 升级或启动时核对旧快照，返回新增关联及归档数量。 */
+    public static int reconcile(Connection connection, long now) throws SQLException {
+        return MonitorDatabase.transact(connection, () -> {
+            // 首次导入的历史证据可能已有数月，必须先参与本轮核对。
+            int changes = reconcileRows(connection, null, now);
+            update(connection, "DELETE FROM machine_identity WHERE reason='REMOVED' AND recorded_at<?"
+                + " AND NOT EXISTS(SELECT 1 FROM machines WHERE machine_id=old_id)", now - 30L * SnapshotHistory.DAY);
+            return changes;
+        });
+    }
+
+    /** 位置的实际占用发生变化后，在快照写入事务内复核。 */
+    public static int reconcilePosition(Connection connection, MachineSnapshot snapshot, long now) throws SQLException {
+        return MonitorDatabase.transact(connection, () -> reconcileRows(connection, snapshot, now));
+    }
+
+    /** 仅在区块已完成扫描且原位置为空时调用。位置已变更或已有新观测时忽略过期请求。 */
+    public static boolean archive(Connection connection, MachineSnapshot old, long now) throws SQLException {
+        return MonitorDatabase.transact(connection, () -> {
+            try (PreparedStatement query = connection.prepareStatement(CANDIDATES + AT_POSITION
+                + " AND machine_id=? AND meta_id=? AND observed_at=? AND sequence=? AND availability<>'REMOVED'")) {
+                bindPosition(query, old, 1);
+                query.setString(6, old.machineId.toString());
+                query.setInt(7, old.metaId);
+                query.setLong(8, old.observedAt);
+                query.setLong(9, old.sequence);
+                try (ResultSet rows = query.executeQuery()) {
+                    if (!rows.next()) return false;
+                }
+            }
+            new Writer(connection, now).retire(old.machineId.toString(), null, "EMPTY");
+            return true;
+        });
+    }
+
+    private static void bindPosition(PreparedStatement query, MachineSnapshot snapshot, int start) throws SQLException {
+        query.setString(start, snapshot.worldId.toString());
+        query.setInt(start + 1, snapshot.dimension);
+        query.setInt(start + 2, snapshot.x);
+        query.setInt(start + 3, snapshot.y);
+        query.setInt(start + 4, snapshot.z);
+    }
+
+    private static int reconcileRows(Connection connection, MachineSnapshot position, long now) throws SQLException {
+        // 先关闭游标再改身份表，避免遍历时 NOT EXISTS 的结果变化。只暂存冲突，不复制历史快照。
+        List<Decision> decisions = new ArrayList<>();
+        String where = position == null ? "" : AT_POSITION;
+        try (PreparedStatement query = connection.prepareStatement(
+            CANDIDATES + where + " UNION ALL " + REMOVALS + where + ORDER)) {
+            if (position != null) {
+                bindPosition(query, position, 1);
+                bindPosition(query, position, 6);
+            }
+            try (ResultSet rows = query.executeQuery()) {
+                Occupant latest = null;
+                String barrier = null;
+                while (rows.next()) {
+                    boolean removed = "REMOVED".equals(rows.getString("availability"));
+                    if (latest == null || !latest.matches(rows)) {
+                        latest = new Occupant(rows);
+                        barrier = removed ? "DISMANTLED" : null;
+                    } else if (removed) {
+                        barrier = "DISMANTLED";
+                    } else {
+                        // 同一位置 A→B→A 也必须断开，不能跨过中途的换型或拆除。
+                        if (barrier == null && latest.meta != rows.getInt("meta_id")) barrier = "REPLACED";
+                        decisions.add(new Decision(rows.getString("machine_id"),
+                            barrier == null ? latest.id : null, barrier == null ? "REKEYED" : barrier));
+                    }
+                }
+            }
+        }
+        if (decisions.isEmpty()) return 0;
+        Writer writer = new Writer(connection, now);
+        for (Decision decision : decisions) writer.retire(decision.old, decision.current, decision.reason);
+        return decisions.size();
+    }
+
+    private static final class Occupant {
+
+        final String id, world;
+        final int dimension, x, y, z, meta;
+
+        Occupant(ResultSet rows) throws SQLException {
+            id = rows.getString("machine_id");
+            world = rows.getString("world_id");
+            dimension = rows.getInt("dimension");
+            x = rows.getInt("x");
+            y = rows.getInt("y");
+            z = rows.getInt("z");
+            meta = rows.getInt("meta_id");
+        }
+
+        boolean matches(ResultSet rows) throws SQLException {
+            return x == rows.getInt("x") && y == rows.getInt("y") && z == rows.getInt("z")
+                && dimension == rows.getInt("dimension") && world.equals(rows.getString("world_id"));
+        }
+    }
+
+    private static final class Decision {
+
+        final String old, current, reason;
+
+        Decision(String old, String current, String reason) {
+            this.old = old;
+            this.current = current;
+            this.reason = reason;
+        }
+    }
+
+    private static final class Writer {
+
+        private final Connection db;
+        private final long now;
+        private final Set<String> tables = new HashSet<>();
+
+        Writer(Connection db, long now) throws SQLException {
+            this.db = db;
+            this.now = now;
+            // 旧库的通知模块可能从未启用，相关表由各模块在主库升级后初始化。
+            try (Statement sql = db.createStatement();
+                ResultSet rows = sql.executeQuery("SELECT name FROM sqlite_schema WHERE type='table'")) {
+                while (rows.next()) tables.add(rows.getString(1));
+            }
+            // 老版 QQ 表先于 removed 列存在。身份迁移发生在 QQ 模块自身的兼容升级之前。
+            if (tables.contains("qq_faults")) {
+                try (Statement sql = db.createStatement()) {
+                    boolean hasRemoved;
+                    try (ResultSet row = sql.executeQuery("SELECT 1 FROM pragma_table_info('qq_faults') WHERE name='removed'")) {
+                        hasRemoved = row.next();
+                    }
+                    if (!hasRemoved) sql.execute("ALTER TABLE qq_faults ADD COLUMN removed INTEGER NOT NULL DEFAULT 0");
+                }
+            }
+        }
+
+        void retire(String old, String current, String reason) throws SQLException {
+            update(db, "INSERT INTO machine_identity(old_id,current_id,reason,recorded_at," + POSITION + ",meta_id)"
+                + " SELECT machine_id,?,?,?," + POSITION + ",meta_id FROM machines WHERE machine_id=?",
+                current, reason, now, old);
+            if (current != null) {
+                update(db, "UPDATE machine_identity SET current_id=? WHERE current_id=?", current, old);
+                transferSettings(old, current);
+                // 已结束的故障保留原 UUID。新机同类故障已打开时保留新机的事件编号。
+                update(db, "UPDATE OR IGNORE fault_incidents SET machine_id=? WHERE machine_id=? AND ended_at IS NULL",
+                    current, old);
+                if (tables.contains("active_rule_alerts")) {
+                    update(db, "UPDATE OR IGNORE active_rule_alerts SET machine_id=?,"
+                        + " incident_id=CASE WHEN incident_id IS NULL THEN NULL ELSE"
+                        + " (SELECT id FROM fault_incidents f WHERE f.machine_id=? AND f.kind=active_rule_alerts.kind"
+                        + " AND f.ended_at IS NULL) END WHERE machine_id=?", current, current, old);
+                }
+            }
+            retireAlerts(old, current);
+        }
+
+        private void transferSettings(String old, String current) throws SQLException {
+            if (tables.contains("qq_cooldowns")) dev.ruikoto.gtnhmonitor.qq.QqStore.transferCooldowns(db, old, current);
+            update(db, "INSERT INTO machine_labels(machine_id,alias,group_id,notes,updated_by,updated_at)"
+                + " SELECT ?,alias,group_id,notes,updated_by,updated_at FROM machine_labels WHERE machine_id=?"
+                + " ON CONFLICT(machine_id) DO UPDATE SET alias=coalesce(machine_labels.alias,excluded.alias),"
+                + " group_id=coalesce(machine_labels.group_id,excluded.group_id),"
+                + " notes=coalesce(machine_labels.notes,excluded.notes)", current, old);
+            update(db, "UPDATE OR IGNORE favorites SET machine_id=? WHERE machine_id=?", current, old);
+            update(db, "DELETE FROM favorites WHERE machine_id=?", old);
+            update(db, "UPDATE OR IGNORE user_hidden_machines SET target_key=? WHERE scope='MACHINE' AND target_key=?",
+                current, old);
+            update(db, "DELETE FROM user_hidden_machines WHERE scope='MACHINE' AND target_key=?", old);
+            update(db, "UPDATE silences SET machine_id=? WHERE machine_id=? AND until_at>?", current, old, now);
+            update(db, "UPDATE alert_rules SET target_key=? WHERE scope='MACHINE' AND target_key=?", current, old);
+            String targets = " WHERE target_key=? AND rule_id IN (SELECT id FROM alert_rules WHERE scope='MACHINE')";
+            update(db, "UPDATE OR IGNORE alert_rule_targets SET target_key=?" + targets, current, old);
+            update(db, "DELETE FROM alert_rule_targets" + targets, old);
+        }
+
+        private void retireAlerts(String old, String current) throws SQLException {
+            // 故障或规则投递有独立编号。只静默撤销未能迁移的活动事件，不发恢复或拆除通知。
+            if (tables.contains("active_rule_alerts")) {
+                String canceled = " IN (SELECT event_id FROM active_rule_alerts WHERE machine_id=?)";
+                if (tables.contains("chat_rule_outbox")) {
+                    update(db, "DELETE FROM chat_rule_outbox WHERE event_id" + canceled, old);
+                }
+                if (tables.contains("qq_faults")) {
+                    update(db, "UPDATE qq_faults SET removed=1,recovery_allowed=0 WHERE incident_id" + canceled, old);
+                }
+                update(db, "DELETE FROM active_rule_alerts WHERE machine_id=?", old);
+            }
+            String closed = " IN (SELECT id FROM fault_incidents WHERE machine_id=? AND ended_at IS NULL)";
+            if (tables.contains("chat_alert_incidents")) {
+                update(db, "DELETE FROM chat_alert_incidents WHERE incident_id" + closed, old);
+            }
+            if (tables.contains("chat_rule_outbox")) {
+                if (current == null) update(db, "DELETE FROM chat_rule_outbox WHERE machine_id=?", old);
+                else update(db, "UPDATE chat_rule_outbox SET machine_id=? WHERE machine_id=?", current, old);
+            }
+            if (tables.contains("qq_faults")) {
+                if (current == null) {
+                    update(db, "UPDATE qq_faults SET removed=1,recovery_allowed=0 WHERE machine=? AND recovered IS NULL", old);
+                } else {
+                    update(db, "UPDATE qq_faults SET removed=1,recovery_allowed=0 WHERE incident_id" + closed, old);
+                    update(db, "UPDATE qq_faults SET machine=? WHERE machine=? AND recovered IS NULL AND removed=0",
+                        current, old);
+                }
+            }
+            update(db, "UPDATE fault_incidents SET ended_at=max(started_at,?),end_change='REMOVED'"
+                + " WHERE machine_id=? AND ended_at IS NULL", now, old);
+        }
+    }
+
+    private static void update(Connection connection, String text, Object... args) throws SQLException {
+        try (PreparedStatement sql = connection.prepareStatement(text)) {
+            for (int i = 0; i < args.length; i++) sql.setObject(i + 1, args[i]);
+            sql.executeUpdate();
+        }
+    }
+}

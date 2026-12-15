@@ -177,6 +177,7 @@ public final class QqStore {
         ensureColumn(connection, "qq_batches", "is_notice", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn(connection, "qq_delivery", "plain_fallback", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn(connection, "qq_dispatch", "reservation", "INTEGER");
+        ensureColumn(connection, "qq_cooldowns", "reservation", "INTEGER");
         try (Statement sql = connection.createStatement()) {
             sql.execute("CREATE INDEX IF NOT EXISTS qq_fault_projection ON qq_faults(projected_incident)"
                 + " WHERE projected_incident IS NOT NULL");
@@ -491,9 +492,25 @@ public final class QqStore {
         }
     }
 
+    /** 身份关联事务内按账号、故障或规则、接收人合并冷却。发送中的任务仍以原投递编号结算。 */
+    public static void transferCooldowns(Connection connection, String old, String current) throws SQLException {
+        // 主库迁移早于本模块初始化。
+        ensureColumn(connection, "qq_cooldowns", "reservation", "INTEGER");
+        execute(connection, "INSERT INTO qq_cooldowns(app,machine,kind,target_kind,openid,committed_at,reservation)"
+            + " SELECT app,?,kind,target_kind,openid,committed_at,reservation FROM qq_cooldowns WHERE machine=?"
+            + " ON CONFLICT(app,machine,kind,target_kind,openid) DO UPDATE SET"
+            + " committed_at=coalesce(max(committed_at,excluded.committed_at),committed_at,excluded.committed_at),"
+            + " reservation=coalesce(reservation,excluded.reservation)", current, old);
+        // 两个身份若各有不同投递在途，保留旧占位供 finish 或崩溃恢复独立结算。领取时同时检查该行。
+        execute(connection, "DELETE FROM qq_cooldowns AS old WHERE machine=? AND (reservation IS NULL OR EXISTS"
+            + " (SELECT 1 FROM qq_cooldowns c WHERE c.app=old.app AND c.machine=? AND c.kind=old.kind"
+            + " AND c.target_kind=old.target_kind AND c.openid=old.openid AND c.reservation=old.reservation))",
+            old, current);
+    }
+
     static void recoverInterrupted(Connection connection, String app) throws SQLException {
-        execute(connection, "UPDATE qq_cooldowns SET committed_at=coalesce((SELECT attempted_at FROM qq_delivery"
-            + " WHERE id=reservation),committed_at),reservation=NULL WHERE app=? AND reservation IN"
+        execute(connection, "UPDATE qq_cooldowns SET committed_at=(SELECT coalesce(max(committed_at,attempted_at),"
+            + " committed_at,attempted_at) FROM qq_delivery WHERE id=reservation),reservation=NULL WHERE app=? AND reservation IN"
             + " (SELECT id FROM qq_delivery WHERE app=? AND state='SENDING')", app, app);
         execute(connection, "UPDATE qq_dispatch SET reservation=NULL WHERE app=? AND reservation IN"
             + " (SELECT id FROM qq_delivery WHERE app=? AND state='SENDING')", app, app);
@@ -799,8 +816,8 @@ public final class QqStore {
         execute(connection, "UPDATE qq_dispatch SET reservation=NULL WHERE app=? AND reservation=?", app, work.id);
         if (result.state == SendResult.State.TARGET_UNAVAILABLE) setAvailability(connection, app, work.target, false);
         if (result.state == SendResult.State.SENT || result.state == SendResult.State.DELIVERY_UNKNOWN) {
-            execute(connection, "UPDATE qq_cooldowns SET committed_at=?,reservation=NULL WHERE app=? AND reservation=?",
-                now, app, work.id);
+            execute(connection, "UPDATE qq_cooldowns SET committed_at=max(coalesce(committed_at,?1),?1),"
+                + "reservation=NULL WHERE app=?2 AND reservation=?3", now, app, work.id);
         } else {
             // 平台已明确未送达。释放占用，重试仍沿用同一投递任务并重新核验冷却。
             execute(connection, "UPDATE qq_cooldowns SET reservation=NULL WHERE app=? AND reservation=?", app, work.id);
@@ -854,12 +871,17 @@ public final class QqStore {
     private static List<Incident> loadIncidents(Connection connection, long deliveryId) throws SQLException {
         List<Incident> result = new ArrayList<>();
         // 待发期间可能已补齐部分工具，领取时以当前故障记录为准。
-        try (PreparedStatement query = query(connection, "SELECT f.incident_id,f.machine,f.name,f.dimension,f.x,f.y,f.z,"
+        try (PreparedStatement query = query(connection, "SELECT f.incident_id,coalesce(a.current_id,f.machine),"
+            + "f.name,f.dimension,f.x,f.y,f.z,"
             + " f.kind,coalesce(i.gt_reason,f.detail),f.started,f.recovered,f.alert_rule_id,f.removed"
             + " FROM qq_delivery d JOIN qq_delivery_faults df ON df.delivery=d.id"
             + " JOIN qq_faults f ON f.app=d.app AND f.incident_id=df.incident_id"
             + " LEFT JOIN fault_incidents i ON i.id=f.incident_id AND f.kind='MAINTENANCE_FAILURE'"
-            + " WHERE d.id=? AND df.state NOT IN ('MUTED','PRIVATE_HANDLED') ORDER BY f.incident_id", deliveryId);
+            + " LEFT JOIN machine_identity a ON a.old_id=f.machine"
+            + " WHERE d.id=? AND df.state NOT IN ('MUTED','PRIVATE_HANDLED')"
+            // 普通拆机通知保留原有提示。身份核对静默归档的旧任务不再发送，包括已经进入重试的原生故障。
+            + " AND (a.old_id IS NULL OR a.reason='REMOVED' OR (a.current_id IS NOT NULL AND f.removed=0"
+            + " AND NOT EXISTS(SELECT 1 FROM machine_identity WHERE old_id=a.current_id))) ORDER BY f.incident_id", deliveryId);
             ResultSet rows = query.executeQuery()) {
             while (rows.next()) {
                 String reason = rows.getString(9);
@@ -884,10 +906,13 @@ public final class QqStore {
         // 以规则隔离自定义消息冷却，保留原生故障已有的机器和类别冷却。
         String cooldownKind = incident.ruleId == 0 ? incident.kind.name() : incident.kind.name() + '/' + incident.ruleId;
         return number(connection, "INSERT INTO qq_cooldowns(app,machine,kind,target_kind,openid,reservation)"
-            + " VALUES(?,?,?,?,?,?) ON CONFLICT(app,machine,kind,target_kind,openid) DO UPDATE"
+            + " SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS(SELECT 1 FROM machine_identity a"
+            + " JOIN qq_cooldowns c ON c.machine=a.old_id WHERE a.current_id=?2 AND c.app=?1 AND c.kind=?3"
+            + " AND c.target_kind=?4 AND c.openid=?5 AND (c.reservation IS NOT NULL OR c.committed_at>?7))"
+            + " ON CONFLICT(app,machine,kind,target_kind,openid) DO UPDATE"
             + " SET reservation=excluded.reservation WHERE (qq_cooldowns.reservation IS NULL"
             + " OR qq_cooldowns.reservation=excluded.reservation) AND"
-            + " (committed_at IS NULL OR committed_at<=?) RETURNING reservation", config.appId, incident.machineId,
+            + " (committed_at IS NULL OR committed_at<=?7) RETURNING reservation", config.appId, incident.machineId,
             cooldownKind, work.target.kind, work.target.openId, work.id, now - config.cooldownSeconds * 1000L) != 0;
     }
 

@@ -32,6 +32,7 @@ import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.SendResult;
 import dev.ruikoto.gtnhmonitor.qq.QqTransport.Target;
+import dev.ruikoto.gtnhmonitor.storage.MachineIdentities;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 
@@ -852,6 +853,95 @@ class QqStoreTest {
             assertNull(claim(c, config, Collections.emptySet(), START + 12000));
             QqStore.maintain(c, config.appId, config.appId, START + 31L * 86_400_000);
             assertTrue(QqStore.deliveries(c, 1).isEmpty());
+        }
+    }
+
+    private static MachineSnapshot occupant(UUID id, int meta, int sequence) {
+        return new MachineSnapshot(id, PLAYER, 0, -1, 62, 13, meta, "研磨机", "Machine",
+            MachineSnapshot.Availability.LOADED, MachineSnapshot.Activity.IDLE, true, true,
+            MachineSnapshot.EnergyKind.EU, START + sequence, sequence, sequence, 0, 0, null, null);
+    }
+
+    @Test
+    void mergeKeepsMostRecentCooldownPerRecipientAndRuleOnLegacySchemas() throws Exception {
+        try (Connection c = database(); Statement sql = c.createStatement()) {
+            sql.execute("ALTER TABLE qq_cooldowns DROP COLUMN reservation");
+            sql.execute("INSERT INTO qq_cooldowns VALUES('app','old','fault','GROUP','a',20),"
+                + "('app','current','fault','GROUP','a',10),('app','old','fault','GROUP','b',30),"
+                + "('app','current','fault','GROUP','b',40),('app','old','fault/1','GROUP','a',50)");
+            QqStore.transferCooldowns(c, "old", "current");
+            try (ResultSet rows = sql.executeQuery("SELECT machine,committed_at FROM qq_cooldowns ORDER BY committed_at")) {
+                for (int expected : new int[] { 20, 40, 50 }) {
+                    assertTrue(rows.next());
+                    assertEquals("current", rows.getString(1));
+                    assertEquals(expected, rows.getInt(2));
+                }
+                assertFalse(rows.next());
+            }
+        }
+    }
+
+    @Test
+    void identityChangeKeepsCooldownAfterRetryAndCancelsArchivedRequests() throws Exception {
+        UUID current = UUID.randomUUID();
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        Set<UUID> offline = Collections.emptySet();
+        try (MonitorDatabase db = MonitorDatabase.open(directory.resolve("rekey.db"), START)) {
+            db.recordSnapshot(occupant(MACHINE, 1, 1));
+            db.execute(c -> {
+                QqStore.initialize(c);
+                registerGroup(c, config.appId);
+                record(c, config, 1, MACHINE, START, STARTED);
+                QqStore.Work original = claim(c, config, offline, START + 10000);
+                db.recordSnapshot(occupant(current, 1, 2));
+                assertEquals(1, MachineIdentities.reconcile(c, START + 10001));
+                QqStore.finish(c, config.appId, original, state(SendResult.State.RETRY), START + 10002);
+                QqStore.Work retry = claim(c, config, offline, START + 12002);
+                assertEquals(original.id, retry.id);
+                assertTrue(retry.content.contains("/gtmon tp " + current));
+                QqStore.finish(c, config.appId, retry, state(SendResult.State.SENT), START + 12003);
+                record(c, config, 2, current, START + 13000, STARTED);
+                assertNull(claim(c, config, offline, START + 23000));
+                assertEquals("SUPPRESSED", QqStore.deliveries(c, 2).get(0).status);
+
+                record(c, config, 3, current, START + 620000, STARTED);
+                QqStore.Work queued = claim(c, config, offline, START + 630000);
+                QqStore.finish(c, config.appId, queued, state(SendResult.State.RETRY), START + 630001);
+                db.recordSnapshot(occupant(UUID.randomUUID(), 2, 3));
+                assertEquals(1, MachineIdentities.reconcile(c, START + 630002));
+                assertNull(claim(c, config, offline, START + 632001));
+                assertEquals("CANCELLED", QqStore.deliveries(c, 3).get(0).status);
+                return null;
+            });
+        }
+    }
+
+    @Test
+    void independentlySettlesTwoInFlightClaimsAfterIdentityMerge() throws Exception {
+        UUID current = UUID.randomUUID();
+        QqConfig config = config(QqConfig.Route.GROUP_ONLY);
+        Set<UUID> offline = Collections.emptySet();
+        try (MonitorDatabase db = MonitorDatabase.open(directory.resolve("merge.db"), START)) {
+            db.recordSnapshot(occupant(MACHINE, 1, 1));
+            db.recordSnapshot(occupant(current, 1, 2));
+            db.execute(c -> {
+                QqStore.initialize(c);
+                registerGroup(c, config.appId);
+                record(c, config, 1, MACHINE, START, STARTED);
+                assertNotNull(claim(c, config, offline, START + 10000));
+                record(c, config, 2, current, START + 11000, STARTED);
+                QqStore.Work second = claim(c, config, offline, START + 21000);
+                assertEquals(1, MachineIdentities.reconcile(c, START + 21001));
+                QqStore.finish(c, config.appId, second, state(SendResult.State.REJECTED), START + 21002);
+                record(c, config, 3, current, START + 22000, STARTED);
+                assertNull(claim(c, config, offline, START + 32000));
+                QqStore.recoverInterrupted(c, config.appId);
+                record(c, config, 4, current, START + 33000, STARTED);
+                assertNull(claim(c, config, offline, START + 43000));
+                record(c, config, 5, current, START + 610000, STARTED);
+                assertNotNull(claim(c, config, offline, START + 620000));
+                return null;
+            });
         }
     }
 

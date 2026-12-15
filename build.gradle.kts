@@ -1,11 +1,16 @@
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 import java.io.File
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 
 plugins {
     id("com.gtnewhorizons.gtnhconvention")
 }
 
-val releaseVersion = providers.gradleProperty("modReleaseVersion").get()
+// 一次构建只取一次北京时间，保证文件名、FML 注解和 mcmod.info 一致。
+val releaseVersion = ZonedDateTime.now(ZoneId.of("Asia/Shanghai"))
+    .format(DateTimeFormatter.ofPattern("yyyy.MM.dd.HHmmss"))
 version = releaseVersion
 extra["modVersion"] = releaseVersion
 
@@ -47,6 +52,7 @@ val buildWeb = tasks.register<Exec>("buildWeb") {
     outputs.dir(webDir.dir("dist"))
 }
 tasks.processResources {
+    inputs.property("releaseVersion", releaseVersion)
     dependsOn(buildWeb)
     from(webDir.dir("dist")) { into("dashboard") }
 }

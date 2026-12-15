@@ -7,7 +7,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.EnumSet;
-import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -20,10 +19,12 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.StatCollector;
 import net.minecraft.world.ChunkCoordIntPair;
+import net.minecraft.world.ChunkPosition;
 import net.minecraft.world.World;
 import net.minecraft.world.WorldServer;
 import net.minecraft.world.chunk.Chunk;
@@ -88,7 +89,12 @@ public final class MachineTracker implements AutoCloseable {
     };
     private final Thread serverThread = Thread.currentThread();
     private final Map<BaseMetaTileEntity, Tracked> byTile = new IdentityHashMap<>();
-    private final Map<UUID, Tracked> byId = new HashMap<>();
+    private final Supplier<MachineIdentityIndex> restoredIdentities;
+    private final Consumer<MachineSnapshot> archiveMissing;
+    private final Set<List<Integer>> earlyRemovals = new LinkedHashSet<>();
+    private final StartupEvents<BaseMetaTileEntity> startup;
+    private final BiConsumer<Long, Boolean> startupGap;
+    private MachineIdentityIndex identities;
     private final Map<Chunk, Set<Tracked>> byChunk = new IdentityHashMap<>();
     private final Set<Chunk> discovery = new LinkedHashSet<>();
     private final Deque<WorldScan> rescans = new ArrayDeque<>();
@@ -104,6 +110,8 @@ public final class MachineTracker implements AutoCloseable {
     private TileEntity[] scanTiles = new TileEntity[0];
     private Chunk scanChunk;
     private int scanRemaining;
+    private MachineSnapshot[] scanMissing;
+    private int missingRemaining;
     private long tick;
     private long sequence;
     private int intervalTicks = 20;
@@ -115,11 +123,18 @@ public final class MachineTracker implements AutoCloseable {
     private final long[] observedSampleNanos = new long[observedNanos.length];
     private int overBudgetTicks;
     private long currentHookNanos;
-    private SampleStats lastStats = new SampleStats(this);
+    private SampleStats lastStats;
 
     public MachineTracker(WorldServer overworld, Consumer<MachineSnapshot> snapshots,
         BiConsumer<MachineSnapshot, FaultObservation> faults, Function<UUID, Set<Kind>> storedFaults,
-        BooleanSupplier faultsRestored, Predicate<RecipeCommit> commits) {
+        BooleanSupplier faultsRestored, Predicate<RecipeCommit> commits, Supplier<MachineIdentityIndex> restoredIdentities,
+        Consumer<MachineSnapshot> archiveMissing, BiConsumer<Long, Boolean> startupGap) {
+        this.startupGap = startupGap;
+        startup = new StartupEvents<>(startupGap);
+        lastStats = new SampleStats(this);
+        this.restoredIdentities = restoredIdentities;
+        this.archiveMissing = archiveMissing;
+        this.identities = restoredIdentities.get();
         this.worldId = MonitorWorldData.getOrCreate(overworld);
         this.snapshots = snapshots;
         this.commits = commits;
@@ -175,6 +190,7 @@ public final class MachineTracker implements AutoCloseable {
         if (event.phase != TickEvent.Phase.END) return;
         long start = System.nanoTime();
         tick++;
+        if (identities == null) identities = restoredIdentities.get();
         if (tick % RESCAN_TICKS == 0 && rescans.isEmpty()) beginRescan();
         long end = start + budgetNanos;
         long now = System.nanoTime();
@@ -182,7 +198,7 @@ public final class MachineTracker implements AutoCloseable {
         // 按到期次序逐步打散同一 tick 内集中加载的机器，避免每隔一秒集中采样。
         int sampleQuota = (sampling.size() + intervalTicks - 1) / intervalTicks;
         int changes = 0;
-        boolean hasDiscovery = true;
+        boolean hasDiscovery = identities != null;
         boolean discoverFirst = (tick & 1) == 0;
         while (changes < machinesPerTick && now < end && (hasDiscovery || sampleQuota > 0)) {
             boolean discovering = hasDiscovery && (discoverFirst || sampleQuota == 0);
@@ -214,20 +230,58 @@ public final class MachineTracker implements AutoCloseable {
     }
 
     void validate(BaseMetaTileEntity tile) {
-        if (tile.getWorldObj() instanceof WorldServer) validation.add(tile);
+        if (!(tile.getWorldObj() instanceof WorldServer)) return;
+        if (identities != null) validation.add(tile);
+        else {
+            // 数据库长期离线时由后续区块扫描发现机器，避免校验队列持有已卸载的方块实体。
+            Chunk chunk = loadedChunk(tile);
+            if (chunk != null) discovery.add(chunk);
+        }
     }
 
     void invalidate(BaseMetaTileEntity tile) {
         validation.remove(tile);
+        startup.invalidate(tile);
         Tracked tracked = byTile.get(tile);
         if (tracked != null) {
             detach(tracked, tracked.chunk.isChunkLoaded ? Availability.REMOVED : Availability.UNLOADED);
+        } else if (tile.getMetaTileEntity() != null && loadedChunk(tile) != null) {
+            // 拆除早于首轮扫描时也保留这个边界，防止同位置同型号的重建继承旧身份。
+            int dimension = tile.getWorldObj().provider.dimensionId;
+            if (identities == null) {
+                List<Integer> position = Arrays.asList(dimension, tile.xCoord, tile.yCoord, tile.zCoord);
+                if (earlyRemovals.size() < 32_768) earlyRemovals.add(position);
+                else if (!earlyRemovals.contains(position)) startupGap.accept(System.currentTimeMillis(), false);
+            } else archivePending(identities.pendingAt(dimension, tile.xCoord, tile.yCoord, tile.zCoord));
         }
+    }
+
+    private void archivePending(MachineSnapshot pending) {
+        if (pending == null) return;
+        archiveMissing.accept(pending);
+        identities.forget(pending);
+    }
+
+    // 同机新钩子须排在未回放的旧事件后面。其他机器独立恢复，避免高负载下队列永远追不上。
+    private boolean buffering(BaseMetaTileEntity tile) {
+        return identities == null || !earlyRemovals.isEmpty() || startup.pending(tile);
     }
 
     void committed(IGregTechTileEntity base, GTRecipe recipe, int parallel) {
         if (!(base instanceof BaseMetaTileEntity)) return;
-        Tracked tracked = findOrAdd((BaseMetaTileEntity) base);
+        BaseMetaTileEntity tile = (BaseMetaTileEntity) base;
+        if (buffering(tile)) {
+            long now = System.currentTimeMillis();
+            try {
+                startup.recipe(tile, tile.getMetaTileID(), tick, now, recipe == null ? null : recipes.copy(recipe), parallel);
+            } catch (RuntimeException ex) {
+                startup.interruptRecipe(tile);
+                startupGap.accept(now, true);
+                throw ex;
+            }
+            return;
+        }
+        Tracked tracked = findOrAdd(tile);
         if (tracked == null) return;
         // 新周期的资源转换有独立失败边界，不能回用前一个周期的配方。
         List<RecipeSnapshot.Resource> previous = tracked.pendingOutputs;
@@ -257,7 +311,14 @@ public final class MachineTracker implements AutoCloseable {
 
     void multiProgress(IGregTechTileEntity tile) {
         if (!(tile instanceof BaseMetaTileEntity)) return;
-        Tracked tracked = findForProgress((BaseMetaTileEntity) tile);
+        BaseMetaTileEntity base = (BaseMetaTileEntity) tile;
+        if (buffering(base)) {
+            IMetaTileEntity machine = base.getMetaTileEntity();
+            boolean preserve = machine instanceof MTEMultiBlockBase && hasMaintenanceDefect((MTEMultiBlockBase) machine);
+            startup.fault(base, base.getMetaTileID(), tick, System.currentTimeMillis(), Change.RECOVERED, null, null, preserve);
+            return;
+        }
+        Tracked tracked = findForProgress(base);
         if (tracked != null && (tracked.startupRecoveryPending || !tracked.active.isEmpty())) recover(tracked);
     }
 
@@ -265,6 +326,12 @@ public final class MachineTracker implements AutoCloseable {
         IGregTechTileEntity base = machine.getBaseMetaTileEntity();
         if (!(base instanceof BaseMetaTileEntity)) return;
         BaseMetaTileEntity tile = (BaseMetaTileEntity) base;
+        if (buffering(tile)) {
+            Kind kind = tile.isSteampowered() ? Kind.STEAM_SUPPLY_LOSS : Kind.ELECTRIC_POWER_LOSS;
+            startup.fault(tile, tile.getMetaTileID(), tick, System.currentTimeMillis(),
+                success ? Change.RECOVERED : Change.STARTED, kind, success ? null : "drainEnergyForProcess", false);
+            return;
+        }
         Tracked tracked = success ? findForProgress(tile) : findOrAdd(tile);
         if (tracked == null || (success && !tracked.startupRecoveryPending && tracked.active.isEmpty())) return;
         Kind kind = tile.isSteampowered() ? Kind.STEAM_SUPPLY_LOSS : Kind.ELECTRIC_POWER_LOSS;
@@ -282,17 +349,30 @@ public final class MachineTracker implements AutoCloseable {
         Tracked tracked = byTile.get(tile);
         if (tracked != null) return tracked;
         UUID previous = ((TrackedMachineIdentity) tile).gtnhmonitor$getId();
-        if (previous == null || (faultsRestored.getAsBoolean() && storedFaults.apply(previous).isEmpty())) return null;
+        if (previous == null || (faultsRestored.getAsBoolean() && storedFaults.apply(previous).isEmpty())) {
+            MachineSnapshot prior = pendingMachine(tile);
+            if (prior == null || prior.metaId != tile.getMetaTileID() || storedFaults.apply(prior.machineId).isEmpty()) {
+                return null;
+            }
+        }
         return findOrAdd(tile, false);
     }
 
     void shutdown(MTEMultiBlockBase machine, ShutDownReason reason) {
         if (!(machine.getBaseMetaTileEntity() instanceof BaseMetaTileEntity)) return;
         BaseMetaTileEntity tile = (BaseMetaTileEntity) machine.getBaseMetaTileEntity();
+        boolean deferred = buffering(tile);
         Tracked current = byTile.get(tile);
-        if (current != null) current.boundary = ++sequence;
+        if (deferred) startup.interruptRecipe(tile);
+        else if (current != null) current.boundary = ++sequence;
         Kind kind = classify(tile, machine, reason);
         if (kind == null) return;
+        if (deferred) {
+            String detail = kind == Kind.MAINTENANCE_FAILURE && hasMaintenanceDefect(machine)
+                ? maintenanceReason(machine) : reasonCode(reason);
+            startup.fault(tile, tile.getMetaTileID(), tick, System.currentTimeMillis(), Change.STARTED, kind, detail, false);
+            return;
+        }
         Tracked tracked = findOrAdd(tile, false);
         if (tracked != null && !tracked.active.contains(kind)) {
             String detail = kind == Kind.MAINTENANCE_FAILURE && hasMaintenanceDefect(machine)
@@ -300,6 +380,54 @@ public final class MachineTracker implements AutoCloseable {
             if (kind == Kind.MAINTENANCE_FAILURE) tracked.lastMaintenanceReason = detail;
             changeFault(tracked, Change.STARTED, kind, detail, false);
         }
+    }
+
+    private void replay(StartupEvents.Event<BaseMetaTileEntity> event) {
+        BaseMetaTileEntity tile = event.tile();
+        Tracked tracked = tile == null || tile.isInvalid() || tile.getMetaTileID() != event.meta ? null : findOrAdd(tile, false);
+        if (tracked == null) {
+            startup.dropped(event);
+            return;
+        }
+        try {
+            replay(tracked, event);
+            // GT 只保留当前周期的待输出物，等本机回放完毕后再读取一次。
+            if (!event.interruptedAfter && !startup.pending(tile) && tracked.recipe != null && tile.getMaxProgress() > 0) {
+                tracked.pendingOutputs = RecipeCapture.copyPendingOutputs(tile.getMetaTileEntity(), tracked.pendingOutputs);
+            }
+        } finally {
+            if (event.interruptedAfter) {
+                tracked.boundary = ++sequence;
+                tracked.recipe = null;
+                tracked.parallel = 0;
+                tracked.runSequence = 0;
+                tracked.steamPerTick = null;
+                tracked.pendingOutputs = Collections.emptyList();
+            }
+        }
+    }
+
+    private void replay(Tracked tracked, StartupEvents.Event<BaseMetaTileEntity> event) {
+        if (event.recipe != null) {
+            tracked.recipe = event.recipe;
+            tracked.parallel = event.parallel;
+            tracked.runSequence = ++sequence;
+            tracked.commitTick = event.tick;
+            tracked.steamPerTick = null;
+            long boundary = tracked.boundary;
+            tracked.boundary = tracked.runSequence;
+            if (commits.test(new RecipeCommit(tracked.id, worldId, tracked.runSequence, event.tick, event.now,
+                event.recipe, event.parallel, boundary))) tracked.boundary = boundary;
+            return;
+        }
+        if (event.change == Change.STARTED) {
+            if (tracked.active.contains(event.kind)) return;
+            if (event.kind == Kind.MAINTENANCE_FAILURE) tracked.lastMaintenanceReason = event.reason;
+        } else {
+            tracked.startupRecoveryPending = false;
+            if (tracked.active.isEmpty() || (event.kind != null && !tracked.active.contains(event.kind))) return;
+        }
+        changeFault(tracked, event.change, event.kind, event.reason, false, event.preserve, event.tick, event.now);
     }
 
     private void beginRescan() {
@@ -328,6 +456,22 @@ public final class MachineTracker implements AutoCloseable {
     }
 
     private boolean discoverNext() {
+        if (!earlyRemovals.isEmpty()) {
+            List<Integer> pos = earlyRemovals.iterator().next();
+            earlyRemovals.remove(pos);
+            archivePending(identities.pendingAt(pos.get(0), pos.get(1), pos.get(2), pos.get(3)));
+            return true;
+        }
+        if (startup.size() > 0) {
+            StartupEvents.Event<BaseMetaTileEntity> event = startup.poll();
+            try {
+                replay(event);
+            } catch (RuntimeException ex) {
+                startup.dropped(event);
+                GregTechObservations.report(ex);
+            }
+            return true;
+        }
         if (!validation.isEmpty()) {
             BaseMetaTileEntity tile = validation.iterator().next();
             validation.remove(tile);
@@ -335,14 +479,30 @@ public final class MachineTracker implements AutoCloseable {
             return true;
         }
         if (scanRemaining == 0) {
-            scanChunk = null;
+            if (scanChunk != null) {
+                if (scanMissing == null) {
+                    scanMissing = identities.candidates(scanChunk.worldObj.provider.dimensionId,
+                        scanChunk.xPosition, scanChunk.zPosition);
+                    missingRemaining = scanMissing == null ? 0 : scanMissing.length;
+                }
+                if (missingRemaining > 0) {
+                    try {
+                        checkMissing(scanMissing[--missingRemaining]);
+                    } catch (RuntimeException ex) {
+                        // 保留候选记录，等下一次已加载区块复扫。
+                        GregTechObservations.report(ex);
+                    }
+                    return true;
+                }
+                clearScan();
+            }
             Chunk chunk = nextChunk();
             if (chunk == null) return false;
-            if (chunk.isChunkLoaded && !chunk.chunkTileEntityMap.isEmpty()) {
+            if (chunk.isChunkLoaded) {
                 // 跨 tick 不持有可变 Map 的迭代器，复用单个区块的缓冲区并在消费后立即释放引用。
                 scanChunk = chunk;
                 scanRemaining = chunk.chunkTileEntityMap.size();
-                scanTiles = chunk.chunkTileEntityMap.values().toArray(scanTiles);
+                if (scanRemaining > 0) scanTiles = chunk.chunkTileEntityMap.values().toArray(scanTiles);
             }
             return true;
         }
@@ -352,7 +512,24 @@ public final class MachineTracker implements AutoCloseable {
         return true;
     }
 
+    /** 区块扫描可能跨多个 tick。复查区块实例和当前位置，不能调用会加载区块或创建方块实体的查询。 */
+    private void checkMissing(MachineSnapshot snapshot) {
+        if (!scanChunk.isChunkLoaded || !(scanChunk.worldObj.getChunkProvider() instanceof ChunkProviderServer)) return;
+        ChunkProviderServer provider = (ChunkProviderServer) scanChunk.worldObj.getChunkProvider();
+        long key = ChunkCoordIntPair.chunkXZ2Int(scanChunk.xPosition, scanChunk.zPosition);
+        if (provider.loadedChunkHashMap.getValueByKey(key) != scanChunk
+            || identities.pendingAt(snapshot.dimension, snapshot.x, snapshot.y, snapshot.z) != snapshot) return;
+        int x = snapshot.x & 15;
+        int z = snapshot.z & 15;
+        TileEntity current = scanChunk.chunkTileEntityMap.get(new ChunkPosition(x, snapshot.y, z));
+        if (current instanceof BaseMetaTileEntity
+            || (current == null && scanChunk.getBlock(x, snapshot.y, z) == GregTechAPI.sBlockMachines)) return;
+        archivePending(snapshot);
+    }
+
     private void clearScan() {
+        scanMissing = null;
+        missingRemaining = 0;
         Arrays.fill(scanTiles, 0, scanRemaining, null);
         scanRemaining = 0;
         scanChunk = null;
@@ -376,20 +553,31 @@ public final class MachineTracker implements AutoCloseable {
             return true;
         }
         IMetaTileEntity machine = tracked.tile.getMetaTileEntity();
-        if (machine == null) {
+        if (machine == null || startup.pending(tracked.tile)) {
             tracked.lastSampleTick = tick;
             sampling.addLast(tracked);
             return true;
         }
         try {
+            // 部分升级操作原地替换 MTE，方块实体本身未经过 invalidate。
+            if (tracked.metaId != tracked.tile.getMetaTileID()) {
+                detach(tracked, Availability.REMOVED);
+                findOrAdd(tracked.tile);
+                return true;
+            }
             tracked.active.addAll(storedFaults.apply(tracked.id));
             publish(tracked, machine, true, true);
         } catch (RuntimeException ex) {
             GregTechObservations.report(ex);
+            if (byTile.get(tracked.tile) != tracked) return true;
         }
         tracked.lastSampleTick = tick;
         sampling.addLast(tracked);
         return true;
+    }
+
+    private MachineSnapshot pendingMachine(BaseMetaTileEntity tile) {
+        return identities.pendingAt(tile.getWorldObj().provider.dimensionId, tile.xCoord, tile.yCoord, tile.zCoord);
     }
 
     private Tracked findOrAdd(BaseMetaTileEntity tile) {
@@ -397,26 +585,33 @@ public final class MachineTracker implements AutoCloseable {
     }
 
     private Tracked findOrAdd(BaseMetaTileEntity tile, boolean seedBaseline) {
+        // 数据库恢复期间保留扫描和校验队列，避免提前写入随机 UUID。
+        if (identities == null || !earlyRemovals.isEmpty()) return null;
         Tracked existing = byTile.get(tile);
-        if (existing != null) return existing;
+        if (existing != null && existing.metaId == tile.getMetaTileID()) return existing;
         if (tile.isInvalid() || tile.getMetaTileEntity() == null) return null;
         Chunk chunk = loadedChunk(tile);
-        if (chunk == null) return null;
+        if (chunk == null || chunk.chunkTileEntityMap.get(new ChunkPosition(tile.xCoord & 15, tile.yCoord,
+            tile.zCoord & 15)) != tile) return null;
+        if (existing != null) detach(existing, Availability.REMOVED);
         TrackedMachineIdentity holder = (TrackedMachineIdentity) tile;
-        UUID id = holder.gtnhmonitor$getId();
-        boolean restoredIdentity = id != null && !byId.containsKey(id);
-        if (id == null || byId.containsKey(id)) {
-            if (id != null) LOG.warn("发现重复机器 UUID {}，为新位置重新分配标识", id);
-            id = UUID.randomUUID();
+        UUID stored = holder.gtnhmonitor$getId();
+        // claim 会消费原位置。先取旧故障，让换号后的第一次扣能或推进也能记录恢复。
+        MachineSnapshot prior = pendingMachine(tile);
+        UUID id = identities.claim(stored, chunk.worldObj.provider.dimensionId, tile.xCoord, tile.yCoord, tile.zCoord,
+            tile.getMetaTileID());
+        if (!id.equals(stored)) {
             holder.gtnhmonitor$setId(id);
             chunk.setChunkModified();
         }
         Tracked tracked = new Tracked(tile, chunk, id, tick);
         tracked.boundary = ++sequence;
-        tracked.startupRecoveryPending = restoredIdentity && !faultsRestored.getAsBoolean();
+        tracked.startupRecoveryPending = !faultsRestored.getAsBoolean();
         tracked.active.addAll(storedFaults.apply(id));
+        if (prior != null && prior.metaId == tile.getMetaTileID() && !prior.machineId.equals(id)) {
+            tracked.active.addAll(storedFaults.apply(prior.machineId));
+        }
         byTile.put(tile, tracked);
-        byId.put(id, tracked);
         byChunk.computeIfAbsent(chunk, ignored -> new LinkedHashSet<>()).add(tracked);
         sampling.addLast(tracked);
         IMetaTileEntity machine = tile.getMetaTileEntity();
@@ -458,7 +653,7 @@ public final class MachineTracker implements AutoCloseable {
 
     private void detach(Tracked tracked, Availability availability) {
         byTile.remove(tracked.tile);
-        byId.remove(tracked.id);
+        if (availability == Availability.REMOVED) identities.retire(tracked.id);
         Set<Tracked> machines = byChunk.get(tracked.chunk);
         if (machines != null) {
             machines.remove(tracked);
@@ -467,6 +662,7 @@ public final class MachineTracker implements AutoCloseable {
         MachineSnapshot previous = tracked.snapshot;
         if (previous == null) return;
         tracked.snapshot = previous.withAvailability(availability, System.currentTimeMillis(), ++sequence, tick);
+        if (availability == Availability.UNLOADED) identities.remember(tracked.snapshot);
         snapshots.accept(tracked.snapshot);
         if (availability == Availability.REMOVED) {
             changeFault(tracked, Change.REMOVED, null, null, false);
@@ -634,10 +830,15 @@ public final class MachineTracker implements AutoCloseable {
 
     private void changeFault(Tracked tracked, Change change, Kind kind, String reason, boolean baseline,
         boolean preserveMaintenance) {
+        changeFault(tracked, change, kind, reason, baseline, preserveMaintenance, tick, System.currentTimeMillis());
+    }
+
+    private void changeFault(Tracked tracked, Change change, Kind kind, String reason, boolean baseline,
+        boolean preserveMaintenance, long observedTick, long observedAt) {
         if (change == Change.STARTED) {
             tracked.boundary = ++sequence;
             tracked.active.add(kind);
-            tracked.lastFaultTick = tick;
+            tracked.lastFaultTick = observedTick;
         } else if (change == Change.RECOVERED && kind != null) {
             tracked.active.remove(kind);
         } else if (preserveMaintenance) {
@@ -647,7 +848,7 @@ public final class MachineTracker implements AutoCloseable {
             tracked.lastMaintenanceReason = null;
         }
         faults.accept(tracked.snapshot, new FaultObservation(
-            tracked.id, ++sequence, tick, System.currentTimeMillis(), change, kind, reason, baseline,
+            tracked.id, ++sequence, observedTick, observedAt, change, kind, reason, baseline,
             preserveMaintenance));
     }
 
@@ -749,7 +950,8 @@ public final class MachineTracker implements AutoCloseable {
 
         private SampleStats(MachineTracker tracker) {
             machines = tracker.byTile.size();
-            int pending = tracker.discovery.size() + tracker.validation.size() + tracker.scanRemaining;
+            int pending = tracker.discovery.size() + tracker.validation.size() + tracker.scanRemaining
+                + tracker.earlyRemovals.size() + tracker.missingRemaining + tracker.startup.size();
             for (WorldScan scan : tracker.rescans) pending += scan.remaining;
             awaitingDiscovery = pending;
             Tracked first = tracker.sampling.peekFirst();
@@ -778,6 +980,8 @@ public final class MachineTracker implements AutoCloseable {
     @Override
     public void close() {
         GregTechObservations.install(null);
+        startup.close();
+        if (!earlyRemovals.isEmpty()) startupGap.accept(System.currentTimeMillis(), false);
         MinecraftForge.EVENT_BUS.unregister(this);
         FMLCommonHandler.instance().bus().unregister(this);
     }
@@ -786,6 +990,7 @@ public final class MachineTracker implements AutoCloseable {
 
         final BaseMetaTileEntity tile;
         final Chunk chunk;
+        final int metaId;
         final UUID id;
         final EnumSet<Kind> active = EnumSet.noneOf(Kind.class);
         boolean startupRecoveryPending;
@@ -819,6 +1024,7 @@ public final class MachineTracker implements AutoCloseable {
         Tracked(BaseMetaTileEntity tile, Chunk chunk, UUID id, long lastSampleTick) {
             this.tile = tile;
             this.chunk = chunk;
+            this.metaId = tile.getMetaTileID();
             this.id = id;
             this.lastSampleTick = lastSampleTick;
         }

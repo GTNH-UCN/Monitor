@@ -161,6 +161,21 @@ test('中文名和图标材质包应用到看板，未滚动到的图标不预�
   expect(downloaded.has('/api/v1/resources/modernity-179')).toBe(false)
 })
 
+test('旧机器详情自动定位当前身份，复制的传送指令使用当前 UUID', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  await mockMonitor(page)
+  const current = { ...machine, machineId: 'b1000000-0000-4000-8000-000000000000', alias: '恢复的研磨机' }
+  await page.route('**/api/v1/machines/' + machine.machineId, route =>
+    route.fulfill({ json: { ...current, previousMachineIds: [machine.machineId] } }))
+  await page.route('**/api/v1/machines/' + current.machineId, route => route.fulfill({ json: current }))
+  await page.goto('/')
+  await page.getByRole('button', { name: /大型蒸汽研磨机.*运行中/ }).click()
+  await expect(page.getByRole('heading', { name: '恢复的研磨机 (大型蒸汽研磨机)', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '更多传送操作', exact: true }).click()
+  await page.getByRole('button', { name: '复制传送指令', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('/gtmon tp ' + current.machineId)
+})
+
 test('复制坐标和安全传送指令，并用本人的会话完成网页传送', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   await mockMonitor(page)
@@ -1678,9 +1693,9 @@ test('通知规则支持拼音筛选、键盘全选和清空，以及多型号�
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: '添加通知规则' }).click()
   await expect(page.getByText('共匹配 3 台')).toBeVisible()
-  await expect(page.getByText('LV 电动泵', { exact: true })).toBeVisible()
-  await expect(page.getByText('MV 电动泵', { exact: true })).toBeVisible()
-  await expect(page.getByText('HV 电动泵', { exact: true })).toBeVisible()
+  for (const pump of pumps.slice(0, 3)) {
+    await expect(page.locator('.rule-target-chip').and(page.getByText(pump.name, { exact: true }))).toBeVisible()
+  }
   await page.getByRole('button', { name: '编辑', exact: true }).click()
   await expect(page.getByText('已选 3 种 · 当前 3 台')).toBeVisible()
 })

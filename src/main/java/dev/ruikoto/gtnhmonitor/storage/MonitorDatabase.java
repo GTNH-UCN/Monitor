@@ -82,7 +82,7 @@ public final class MonitorDatabase implements AutoCloseable {
                 statement.execute("PRAGMA busy_timeout=2000");
                 statement.execute("PRAGMA foreign_keys=ON");
             }
-            StorageSchema.migrate(connection);
+            StorageSchema.migrate(connection, path);
             try (Statement statement = connection.createStatement();
                 ResultSet result = statement.executeQuery("PRAGMA journal_mode=WAL")) {
                 if (!result.next() || !"wal".equalsIgnoreCase(result.getString(1))) {

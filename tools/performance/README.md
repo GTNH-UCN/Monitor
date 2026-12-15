@@ -56,11 +56,11 @@ GTNH 2.9.2 隔离实例，3 GiB 堆、4 个可见逻辑处理器，使用 `--run
 
 ## 执行
 
-先正常构建 MOD，保留构建生成的 `build/rfg/recompiled_minecraft-1.7.10.jar` 供游戏内提醒加载类型。准备 Python 3.9 或更新版本、JDK 25 的 javac、Java 26 的 java 和相同版本的 Log4J API/Core JAR。可执行下列命令。
+先正常构建 MOD，保留构建生成的 `build/rfg/recompiled_minecraft-1.7.10.jar` 供游戏内提醒加载类型。准备 Python 3.9 或更新版本、JDK 25 的 javac、Java 26 的 java 和相同版本的 Log4J API/Core JAR。将示例文件名换成实际构建的日期版本后执行下列命令。
 
 ```bash
 python3 tools/performance/backend_load.py \
-  --jar build/libs/gtnhmonitor-0.1.0.jar \
+  --jar build/libs/gtnhmonitor-2026.12.15.122707.jar \
   --javac /path/to/jdk25/bin/javac \
   --java /path/to/jre26/bin/java \
   --log4j-api /path/to/log4j-api.jar \

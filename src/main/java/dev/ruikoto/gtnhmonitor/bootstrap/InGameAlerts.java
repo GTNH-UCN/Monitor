@@ -7,6 +7,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -154,6 +155,23 @@ final class InGameAlerts {
         try (PreparedStatement sql = connection.prepareStatement("DELETE FROM chat_rule_outbox WHERE event_id=?")) {
             sql.setLong(1, eventId);
             sql.executeUpdate();
+        }
+    }
+
+    /** 只改尚未领取的消息。已取出的消息仍按原事件编号登记送达，不重发。 */
+    synchronized void reconcileIdentities(Map<UUID, UUID> changes, List<Alert> committed) {
+        enqueueAll(committed);
+        if (changes.isEmpty() || pending.isEmpty()) return;
+        List<Alert> queued = new ArrayList<>();
+        pending.drainTo(queued);
+        for (Alert alert : queued) {
+            if (!changes.containsKey(alert.machineId)) pending.add(alert);
+            else {
+                UUID current = changes.get(alert.machineId);
+                if (current != null) pending.add(new Alert(alert.incidentId, current, alert.machineName,
+                    alert.dimension, alert.x, alert.y, alert.z, alert.kind, alert.change, alert.detail,
+                    alert.observedAt, alert.recipient, alert.notice, alert.ruleId));
+            }
         }
     }
 

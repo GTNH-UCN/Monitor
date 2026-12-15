@@ -40,6 +40,7 @@ import com.google.gson.JsonObject;
 import dev.ruikoto.gtnhmonitor.auth.DashboardAuth;
 import dev.ruikoto.gtnhmonitor.assets.DisplayAssets;
 import dev.ruikoto.gtnhmonitor.config.MonitorConfig;
+import dev.ruikoto.gtnhmonitor.gt.MachineIdentityIndex;
 import dev.ruikoto.gtnhmonitor.gt.MachineTracker;
 import dev.ruikoto.gtnhmonitor.gt.MaintenanceDetail;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
@@ -52,6 +53,7 @@ import dev.ruikoto.gtnhmonitor.qq.QqConfig;
 import dev.ruikoto.gtnhmonitor.qq.QqService;
 import dev.ruikoto.gtnhmonitor.qq.QqStore;
 import dev.ruikoto.gtnhmonitor.storage.ActivityLog;
+import dev.ruikoto.gtnhmonitor.storage.MachineIdentities;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory.AlertRule;
@@ -81,6 +83,12 @@ final class MonitorRuntime implements AutoCloseable {
     private final AtomicBoolean tickQueued = new AtomicBoolean();
     private final Object liveLock = new Object();
     private final ConcurrentHashMap<UUID, MachineSnapshot> live = new ConcurrentHashMap<>();
+    // 位置索引只随身份变更维护，正常采样无额外查询。以下三个集合由 liveLock 保护。
+    private final Map<Position, UUID> occupants = new HashMap<>();
+    private final Map<UUID, UUID> replacements = new LinkedHashMap<>();
+    private final Map<UUID, MachineSnapshot> missing = new LinkedHashMap<>();
+    private volatile MachineIdentityIndex identityIndex;
+    private volatile Map<UUID, UUID> aliases = Collections.emptyMap();
     private final Set<UUID> inactiveMachines = new LinkedHashSet<>();
     // liveLock 仅保护内存操作。替换已有快照不改变排队位置，避免连续更新插队。
     private final Map<UUID, MachineSnapshot> dirty = new LinkedHashMap<>();
@@ -207,11 +215,33 @@ final class MonitorRuntime implements AutoCloseable {
 
     void publish(MachineSnapshot snapshot) {
         synchronized (liveLock) {
+            if (aliases.containsKey(snapshot.machineId) || missing.containsKey(snapshot.machineId)) return;
             if ((dirty.size() >= MAX_LIVE && !dirty.containsKey(snapshot.machineId))
                 || (live.size() >= MAX_LIVE && !live.containsKey(snapshot.machineId) && !evictInactiveMachine())) {
                 droppedMachines.incrementAndGet();
                 markGap(snapshot.observedAt);
                 return;
+            }
+            MachineSnapshot last = live.get(snapshot.machineId);
+            if (last == null || last.availability != snapshot.availability || last.x != snapshot.x
+                || last.y != snapshot.y || last.z != snapshot.z || last.dimension != snapshot.dimension
+                || !last.worldId.equals(snapshot.worldId)) {
+                if (last != null) occupants.remove(new Position(last), last.machineId);
+                if (snapshot.availability == MachineSnapshot.Availability.REMOVED) {
+                    if (last == null) occupants.remove(new Position(snapshot), snapshot.machineId);
+                } else {
+                    UUID prior = occupants.put(new Position(snapshot), snapshot.machineId);
+                    if (prior != null && !prior.equals(snapshot.machineId)) {
+                        // 写线程提交前若再次卸载、换号，下一次注册仍能找到尚未恢复的原生故障。
+                        MachineSnapshot previous = live.get(prior);
+                        if (previous != null && previous.metaId == snapshot.metaId) {
+                            Set<Kind> inherited = openNativeKinds(prior);
+                            if (!inherited.isEmpty()) openFaults.putIfAbsent(snapshot.machineId, inherited);
+                        }
+                        deferReplacement(snapshot.machineId, prior);
+                        hideSuperseded(prior);
+                    }
+                }
             }
             alertEvaluator.observe(snapshot);
             MachineSnapshot previous = live.put(snapshot.machineId, snapshot);
@@ -227,10 +257,92 @@ final class MonitorRuntime implements AutoCloseable {
         }
     }
 
+    private void deferReplacement(UUID current, UUID previous) {
+        if (replacements.putIfAbsent(current, previous) == null) {
+            alertEvaluator.defer(previous);
+            alertEvaluator.defer(current);
+        }
+    }
+
+    private void hideSuperseded(UUID id) {
+        live.remove(id);
+        inactiveMachines.remove(id);
+        invalidateFaultPages();
+        generation.incrementAndGet();
+    }
+
+    void archiveMissing(MachineSnapshot snapshot) {
+        synchronized (liveLock) {
+            MachineSnapshot current = live.get(snapshot.machineId);
+            if (current != null && (current != snapshot || (current.availability != MachineSnapshot.Availability.UNKNOWN
+                && current.availability != MachineSnapshot.Availability.UNLOADED))) return;
+            if (missing.putIfAbsent(snapshot.machineId, snapshot) != null) return;
+            alertEvaluator.defer(snapshot.machineId);
+            occupants.remove(new Position(snapshot), snapshot.machineId);
+            hideSuperseded(snapshot.machineId);
+        }
+    }
+
+    MachineIdentityIndex identityIndex() { return identityIndex; }
+
+    UUID currentId(UUID id) {
+        UUID target = aliases.get(id);
+        return target == null ? id : target;
+    }
+
+    List<UUID> priorIds(UUID id) {
+        List<UUID> prior = new ArrayList<>();
+        aliases.forEach((old, target) -> {
+            if (id.equals(target)) prior.add(old);
+        });
+        return prior;
+    }
+
+    Map<String, Long> identityStats() {
+        MachineIdentityIndex index = identityIndex;
+        Map<UUID, UUID> identities = aliases;
+        long linked = identities.values().stream().filter(Objects::nonNull).count();
+        Map<String, Long> result = new LinkedHashMap<>();
+        result.put("linked", linked);
+        result.put("archived", identities.size() - linked);
+        result.put("recovered", index == null ? 0L : index.recoveredCount());
+        result.put("conflicts", index == null ? 0L : index.conflictCount());
+        synchronized (liveLock) {
+            result.put("pending", (index == null ? 0L : index.pendingCount()) + replacements.size() + missing.size());
+        }
+        return result;
+    }
+
+    private static final class Position {
+        final UUID world;
+        final int dimension, x, y, z;
+
+        Position(MachineSnapshot snapshot) {
+            world = snapshot.worldId;
+            dimension = snapshot.dimension;
+            x = snapshot.x;
+            y = snapshot.y;
+            z = snapshot.z;
+        }
+
+        @Override
+        public int hashCode() {
+            return (((world.hashCode() * 31 + dimension) * 31 + x) * 31 + y) * 31 + z;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof Position)) return false;
+            Position p = (Position) other;
+            return x == p.x && y == p.y && z == p.z && dimension == p.dimension && world.equals(p.world);
+        }
+    }
+
     private boolean evictInactiveMachine() {
         var candidates = inactiveMachines.iterator();
         if (!candidates.hasNext()) return false;
         UUID evicted = candidates.next();
+        // 淘汰只释放实时快照。未加载机器的位置仍用于识别换号，直到拆除或归档。
         live.remove(evicted);
         invalidateFaultPages();
         alertEvaluator.discardBaseline(evicted);
@@ -245,6 +357,18 @@ final class MonitorRuntime implements AutoCloseable {
             || first.energyKind != second.energyKind
             || !java.util.Objects.equals(first.recipe == null ? null : first.recipe.recipeId,
                 second.recipe == null ? null : second.recipe.recipeId);
+    }
+
+    /** 启动事件未能安全重放时，保留最早的缺口，避免网页误报完整采集。 */
+    void startupGap(long observedAt, boolean recipe) {
+        markGap(observedAt);
+        if (recipe) {
+            droppedRecipes.incrementAndGet();
+            recipeGapStart.accumulateAndGet(Math.max(1L, observedAt),
+                (old, value) -> old == 0 ? value : Math.min(old, value));
+        } else {
+            droppedFaults.incrementAndGet();
+        }
     }
 
     boolean recipeCommitted(RecipeCommit event) {
@@ -273,7 +397,13 @@ final class MonitorRuntime implements AutoCloseable {
     long databaseRunId() throws IOException { return requireDatabase().runId(); }
 
     void fault(MachineSnapshot snapshot, FaultObservation observation) {
+        // 同一游戏线程先发事件再发布替代快照。换号后才到达的旧实体回调已经失效。
+        synchronized (liveLock) {
+            if (missing.containsKey(observation.machineId) || (!replacements.isEmpty()
+                && replacements.containsValue(observation.machineId))) return;
+        }
         synchronized (faultStateLock) {
+            if (aliases.containsKey(observation.machineId)) return;
             foldFault(openFaults, observation);
             generation.incrementAndGet();
             if (!faults.offer(new FaultWrite(snapshot, observation))) {
@@ -307,8 +437,10 @@ final class MonitorRuntime implements AutoCloseable {
         ConcurrentHashMap<UUID, Set<Kind>> combined = new ConcurrentHashMap<>(saved);
         synchronized (faultStateLock) {
             // 写线程尚未开始消费队列。用启动期间的观察覆盖磁盘旧状态，再一次性公布。
-            if (retryFault != null) foldFault(combined, retryFault.event);
-            for (FaultWrite pending : faults) foldFault(combined, pending.event);
+            if (retryFault != null && !aliases.containsKey(retryFault.event.machineId)) foldFault(combined, retryFault.event);
+            for (FaultWrite pending : faults) {
+                if (!aliases.containsKey(pending.event.machineId)) foldFault(combined, pending.event);
+            }
             openFaults = combined;
             faultsRestored = true;
         }
@@ -646,23 +778,45 @@ final class MonitorRuntime implements AutoCloseable {
         try {
             opened = MonitorDatabase.open(candidate.databasePath, now);
             UUID activeWorld = worldId;
-            opened.execute(connection -> {
+            MachineIdentityIndex prepared = opened.execute(connection -> {
                 QqStore.initialize(connection);
                 InGameAlerts.initialize(connection);
                 RuleAlertEvents.initialize(connection);
-                labels = MonitorHistory.labels(connection);
-                alertRules = MonitorHistory.alertRules(connection);
-                for (MachineSnapshot snapshot : MonitorHistory.lastMachines(connection, activeWorld, now - TimeUnit.HOURS.toMillis(24))) {
+                MachineIdentities.reconcile(connection, now);
+                reloadIdentities(connection);
+                List<MachineSnapshot> restored = MonitorHistory.lastMachines(connection, activeWorld, now - TimeUnit.HOURS.toMillis(24));
+                for (MachineSnapshot snapshot : restored) {
                     synchronized (liveLock) {
-                        if (live.size() >= MAX_LIVE) break;
-                        if (live.putIfAbsent(snapshot.machineId, snapshot) == null) inactiveMachines.add(snapshot.machineId);
+                        if (live.containsKey(snapshot.machineId) || missing.containsKey(snapshot.machineId)) continue;
+                        if (snapshot.availability != MachineSnapshot.Availability.REMOVED) {
+                            UUID current = occupants.putIfAbsent(new Position(snapshot), snapshot.machineId);
+                            if (current != null) {
+                                deferReplacement(current, snapshot.machineId);
+                                continue;
+                            }
+                        }
+                        if (live.size() >= MAX_LIVE) continue;
+                        live.put(snapshot.machineId, snapshot);
+                        inactiveMachines.add(snapshot.machineId);
                     }
                 }
                 generation.incrementAndGet();
                 auth.initialize(connection, candidate.databasePath.resolveSibling("auth.json"));
-                return null;
+                if (activeWorld == null || identityIndex != null) return identityIndex;
+                Set<UUID> retired = new LinkedHashSet<>();
+                try (var query = connection.prepareStatement(
+                    "SELECT machine_id FROM machines WHERE world_id<>? OR availability='REMOVED'"
+                        + " UNION ALL SELECT old_id FROM machine_identity")) {
+                    query.setString(1, activeWorld.toString());
+                    try (var rows = query.executeQuery()) {
+                        while (rows.next()) retired.add(UUID.fromString(rows.getString(1)));
+                    }
+                }
+                return new MachineIdentityIndex(restored, retired);
             });
             restoreRuleAlerts(opened, activeWorld, now);
+            identityIndex = prepared;
+            LOG.info("机器身份恢复完成 {}", identityStats());
             database = opened;
             invalidateFaultPages();
             maintenanceAt = now + 60_000;
@@ -811,8 +965,10 @@ final class MonitorRuntime implements AutoCloseable {
             }
         }
         try {
-            labels = currentDb.execute(MonitorHistory::labels);
-            alertRules = currentDb.execute(MonitorHistory::alertRules);
+            currentDb.execute(sql -> {
+                reloadIdentities(sql);
+                return null;
+            });
         } catch (Exception ex) {
             LOG.warn("清理已移除机器后刷新标签与规则缓存失败", ex);
         }
@@ -1053,13 +1209,144 @@ final class MonitorRuntime implements AutoCloseable {
         }
     }
 
-    private void flush(MonitorDatabase db, MonitorConfig cfg, long now) throws java.sql.SQLException {
+    private static final class IdentityCache {
+        final Map<UUID, UUID> aliases;
+        final Map<UUID, MonitorHistory.Labels> labels;
+        final List<AlertRule> rules;
+
+        IdentityCache(java.sql.Connection sql, UUID world) throws java.sql.SQLException {
+            aliases = world == null ? Collections.emptyMap() : MachineIdentities.liveAliases(sql, world);
+            labels = MonitorHistory.labels(sql);
+            rules = MonitorHistory.alertRules(sql);
+        }
+    }
+
+    private void reloadIdentities(java.sql.Connection connection) throws java.sql.SQLException {
+        applyIdentities(new IdentityCache(connection, worldId));
+    }
+
+    private void applyIdentities(IdentityCache cache) {
+        aliases = cache.aliases;
+        labels = cache.labels;
+        alertRules = cache.rules;
+    }
+
+    /** 在同一事务读取转移后的设置和故障。只有提交成功才能改动内存中的绑定和待发通知。 */
+    private void reconcileBatch(MonitorDatabase db, List<MachineSnapshot> batch, Map<UUID, UUID> changed,
+        List<MachineSnapshot> empty, MonitorConfig cfg, long gapThreshold, long now) throws Exception {
+        Map<UUID, UUID> changes = new HashMap<>();
+        Map<UUID, Set<Kind>> active = new HashMap<>();
+        Set<UUID> rejected = new LinkedHashSet<>();
+        List<MachineSnapshot> retained = new ArrayList<>();
+        // 游戏线程先发布旧机事件再换号。旧事件与身份转移一同提交，失败时保留原队列和投递顺序。
+        Set<UUID> retiring = new LinkedHashSet<>(changed.values());
+        for (MachineSnapshot snapshot : empty) retiring.add(snapshot.machineId);
+        Map<UUID, List<FaultWrite>> queued = new HashMap<>();
+        List<FaultWrite> pendingWrites = new ArrayList<>();
+        if (retryFault != null) pendingWrites.add(retryFault);
+        pendingWrites.addAll(faults);
+        for (FaultWrite write : pendingWrites) {
+            UUID id = write.event.machineId;
+            if (retiring.contains(id)) queued.computeIfAbsent(id, key -> new ArrayList<>()).add(write);
+        }
+        List<InGameAlerts.Alert> chat = new ArrayList<>();
+        IdentityCache cache = db.execute(sql -> MonitorDatabase.transact(sql, () -> {
+            // 按首次发布顺序处理连续换号 A→B→C，B 的恢复必须在 A 的故障转入之后生效。
+            int start = 0;
+            for (int i = 0; i < batch.size(); i++) {
+                MachineSnapshot snapshot = batch.get(i);
+                UUID prior = changed.get(snapshot.machineId);
+                if (prior == null) continue;
+                db.recordSnapshots(batch.subList(start, i + 1), gapThreshold);
+                start = i + 1;
+                for (FaultWrite write : queued.getOrDefault(prior, Collections.emptyList())) {
+                    recordFault(db, cfg, now, gapThreshold, write, chat);
+                }
+                MachineIdentities.reconcilePosition(sql, snapshot, now);
+            }
+            db.recordSnapshots(batch.subList(start, batch.size()), gapThreshold);
+            for (MachineSnapshot snapshot : empty) {
+                for (FaultWrite write : queued.getOrDefault(snapshot.machineId, Collections.emptyList())) {
+                    recordFault(db, cfg, now, gapThreshold, write, chat);
+                }
+                if (!MachineIdentities.archive(sql, snapshot, now)) rejected.add(snapshot.machineId);
+            }
+            IdentityCache refreshed = new IdentityCache(sql, worldId);
+            refreshed.aliases.forEach((old, current) -> {
+                if (!aliases.containsKey(old)) changes.put(old, current);
+            });
+            if (!changes.isEmpty()) active.putAll(MonitorHistory.activeKinds(sql, worldId));
+            // 扫描证据过期时保留最新持久快照，不能把未确认的归档当作成功。
+            rejected.removeAll(refreshed.aliases.keySet());
+            if (!rejected.isEmpty()) {
+                for (MachineSnapshot snapshot : MonitorHistory.lastMachines(sql, worldId, now - TimeUnit.HOURS.toMillis(24))) {
+                    if (rejected.contains(snapshot.machineId)) retained.add(snapshot);
+                }
+            }
+            return refreshed;
+        }));
+        if (!queued.isEmpty()) {
+            if (retryFault != null && queued.containsKey(retryFault.event.machineId)) retryFault = null;
+            Set<FaultWrite> committed = new LinkedHashSet<>();
+            queued.values().forEach(committed::addAll);
+            faults.removeIf(committed::contains);
+        }
+        applyIdentities(cache);
+        alertEvaluator.reconcileIdentities(changes);
+        inGameAlerts.reconcileIdentities(changes, chat);
+        if (!changes.isEmpty()) {
+            Set<UUID> targets = new LinkedHashSet<>(changes.values());
+            targets.remove(null);
+            synchronized (faultStateLock) {
+                for (UUID old : changes.keySet()) openFaults.remove(old);
+                for (UUID id : targets) {
+                    if (active.containsKey(id)) openFaults.put(id, active.get(id));
+                    else openFaults.remove(id);
+                }
+                if (retryFault != null && targets.contains(retryFault.event.machineId)) foldFault(openFaults, retryFault.event);
+                for (FaultWrite pending : faults) {
+                    if (targets.contains(pending.event.machineId)) foldFault(openFaults, pending.event);
+                }
+            }
+        }
+        synchronized (liveLock) {
+            for (MachineSnapshot snapshot : empty) {
+                missing.remove(snapshot.machineId, snapshot);
+                alertEvaluator.resume(snapshot.machineId);
+            }
+            for (UUID current : changed.keySet()) {
+                UUID prior = replacements.remove(current);
+                alertEvaluator.resume(prior);
+                alertEvaluator.resume(current);
+            }
+            for (MachineSnapshot snapshot : retained) {
+                if (live.containsKey(snapshot.machineId)) continue;
+                if (snapshot.availability != MachineSnapshot.Availability.REMOVED
+                    && occupants.putIfAbsent(new Position(snapshot), snapshot.machineId) != null) continue;
+                live.put(snapshot.machineId, snapshot);
+                inactiveMachines.add(snapshot.machineId);
+            }
+        }
+        invalidateFaultPages();
+        generation.incrementAndGet();
+    }
+
+    private void flush(MonitorDatabase db, MonitorConfig cfg, long now) throws Exception {
+        Map<UUID, UUID> changed = new LinkedHashMap<>();
+        List<MachineSnapshot> empty = new ArrayList<>();
         List<MachineSnapshot> batch = new ArrayList<>(WRITE_BATCH);
         synchronized (liveLock) {
             var pending = dirty.values().iterator();
             while (pending.hasNext() && batch.size() < WRITE_BATCH) {
-                batch.add(pending.next());
+                MachineSnapshot snapshot = pending.next();
+                batch.add(snapshot);
+                UUID prior = replacements.get(snapshot.machineId);
+                if (prior != null) changed.put(snapshot.machineId, prior);
                 pending.remove();
+            }
+            for (MachineSnapshot snapshot : missing.values()) {
+                if (empty.size() >= WRITE_BATCH) break;
+                if (!dirty.containsKey(snapshot.machineId)) empty.add(snapshot);
             }
         }
         long gap = gapStart.getAndSet(0);
@@ -1074,8 +1361,12 @@ final class MonitorRuntime implements AutoCloseable {
         }
         long gapThreshold = Math.min(60_000, Math.max(5_000, cfg.samplingIntervalMs * 3L));
         try {
-            db.recordSnapshots(batch, gapThreshold);
-        } catch (java.sql.SQLException ex) {
+            if (changed.isEmpty() && empty.isEmpty()) {
+                db.recordSnapshots(batch, gapThreshold);
+            } else {
+                reconcileBatch(db, batch, changed, empty, cfg, gapThreshold, now);
+            }
+        } catch (Exception ex) {
             restoreBatch(batch);
             throw ex;
         }
@@ -1083,37 +1374,51 @@ final class MonitorRuntime implements AutoCloseable {
             FaultWrite pending = retryFault == null ? faults.poll() : retryFault;
             if (pending == null) break;
             retryFault = pending;
-            if (pending.snapshot != null) db.recordSnapshots(Collections.singletonList(pending.snapshot), gapThreshold);
+            // 新身份可能排在下一批快照中，不能提前消费它的恢复事件。
+            synchronized (liveLock) {
+                if (replacements.containsKey(pending.event.machineId)) break;
+            }
             List<InGameAlerts.Alert> pendingChat = new ArrayList<>();
-            db.record(pending.event, (connection, incident, event) -> {
-                MachineSnapshot machine = pending.snapshot;
-                if (event.change == FaultObservation.Change.REMOVED) {
-                    qq.removeFault(connection, incident);
-                    InGameAlerts.removeIncident(connection, incident);
-                    return;
-                }
-                if (event.baseline || machine == null) return;
-                String detail = event.kind == Kind.MAINTENANCE_FAILURE && MaintenanceDetail.isToolDetail(event.gtReason)
-                    ? event.gtReason : null;
-                String machineName = resolveMachineName(machine);
-                qq.recordFault(connection, new QqFault(incident, event.machineId,
-                    machineName, machine.dimension,
-                    machine.x, machine.y, machine.z, event.kind, event.change, event.observedAt, false, detail));
-                InGameAlerts.recordNative(connection, cfg, incident, machine, machineName, event, detail, now,
-                    pendingChat);
-            });
+            recordFault(db, cfg, now, gapThreshold, pending, pendingChat);
             invalidateFaultPages();
             inGameAlerts.enqueueAll(pendingChat);
             retryFault = null;
         }
     }
 
+    private void recordFault(MonitorDatabase db, MonitorConfig cfg, long now, long gapThreshold, FaultWrite pending,
+        List<InGameAlerts.Alert> pendingChat) throws java.sql.SQLException {
+        if (pending.snapshot != null) db.recordSnapshots(Collections.singletonList(pending.snapshot), gapThreshold);
+        db.record(pending.event, (connection, incident, event) -> {
+            MachineSnapshot machine = pending.snapshot;
+            if (event.change == FaultObservation.Change.REMOVED) {
+                qq.removeFault(connection, incident);
+                InGameAlerts.removeIncident(connection, incident);
+                return;
+            }
+            if (event.baseline || machine == null) return;
+            String detail = event.kind == Kind.MAINTENANCE_FAILURE && MaintenanceDetail.isToolDetail(event.gtReason)
+                ? event.gtReason : null;
+            String machineName = resolveMachineName(machine);
+            qq.recordFault(connection, new QqFault(incident, event.machineId,
+                machineName, machine.dimension,
+                machine.x, machine.y, machine.z, event.kind, event.change, event.observedAt, false, detail));
+            InGameAlerts.recordNative(connection, cfg, incident, machine, machineName, event, detail, now,
+                pendingChat);
+        });
+    }
+
     private void restoreBatch(List<MachineSnapshot> batch) {
         synchronized (liveLock) {
+            // 重试仍须先写前一批，避免后续换号越过尚未提交的前驱。
+            Map<UUID, MachineSnapshot> later = new LinkedHashMap<>(dirty);
+            dirty.clear();
             for (MachineSnapshot snapshot : batch) {
-                MachineSnapshot newer = dirty.putIfAbsent(snapshot.machineId, snapshot);
+                MachineSnapshot newer = later.remove(snapshot.machineId);
                 if (newer != null && changesHistory(snapshot, newer)) markGap(snapshot.observedAt);
+                dirty.put(snapshot.machineId, newer == null ? snapshot : newer);
             }
+            dirty.putAll(later);
         }
     }
 
@@ -1132,7 +1437,7 @@ final class MonitorRuntime implements AutoCloseable {
         if (missing != 0) {
             try {
                 db.execute(sql -> {
-                    RecipeHistory.gap(sql, missing, now, "recipe_queue");
+                    RecipeHistory.gap(sql, missing, Math.max(missing + 1, now), "recipe_queue");
                     return null;
                 });
             } catch (Exception ex) {
@@ -1331,7 +1636,7 @@ final class MonitorRuntime implements AutoCloseable {
                 if (cfg != null) {
                     do {
                         flush(closing, cfg, System.currentTimeMillis());
-                    } while ((!dirty.isEmpty() || !faults.isEmpty() || retryFault != null)
+                    } while ((!dirty.isEmpty() || !missing.isEmpty() || !faults.isEmpty() || retryFault != null)
                         && System.nanoTime() < deadline);
                     while ((!recipeQueue.isEmpty() || !recipeBatch.isEmpty() || recipeGapStart.get() != 0)
                         && System.nanoTime() < deadline) {
@@ -1359,7 +1664,7 @@ final class MonitorRuntime implements AutoCloseable {
                     });
                     LOG.warn("停服写入剩余 {} 条配方，已登记明细缺口", recipeQueue.size() + recipeBatch.size());
                 }
-                if (!dirty.isEmpty() || !faults.isEmpty() || retryFault != null) {
+                if (!dirty.isEmpty() || !missing.isEmpty() || !faults.isEmpty() || retryFault != null) {
                     long now = System.currentTimeMillis();
                     long from = now;
                     for (MachineSnapshot snapshot : dirty.values()) from = Math.min(from, snapshot.observedAt);

@@ -103,6 +103,9 @@ class MonitorHistoryTest {
                 + "NULL,1,0,'" + account + "','" + player + "',20)");
             sql.execute("INSERT INTO alert_rule_targets VALUES(1,'" + machine + "','研磨机')");
             sql.execute("CREATE TABLE machine_state_events(id INTEGER PRIMARY KEY)");
+            sql.execute("CREATE TABLE machines(machine_id TEXT PRIMARY KEY,world_id TEXT,dimension INTEGER,"
+                + "x INTEGER,y INTEGER,z INTEGER,meta_id INTEGER,availability TEXT,removed_at INTEGER,"
+                + "observed_at INTEGER,run_id INTEGER,sequence INTEGER,first_seen INTEGER)");
             sql.execute("PRAGMA user_version=5");
 
             StorageSchema.migrate(connection);
@@ -443,6 +446,55 @@ class MonitorHistoryTest {
             }
         } finally {
             callers.shutdownNow();
+        }
+    }
+
+    @Test
+    void linkedHistoryCombinesBucketsAndRanksWithoutLosingOriginalIdsOrReopeningStaleSettings() throws Exception {
+        UUID current = UUID.randomUUID();
+        try (MonitorDatabase db = MonitorDatabase.open(base.resolve("identity-history.db"), 0)) {
+            db.recordSnapshot(snapshot(1, 1_000, RUNNING, null));
+            db.recordSnapshot(snapshot(2, 2_000, IDLE, null));
+            db.record(new FaultObservation(machine, 3, 3, 2_100, STARTED, ELECTRIC_POWER_LOSS, "power_loss"));
+            db.record(new FaultObservation(machine, 4, 4, 2_200, RECOVERED, ELECTRIC_POWER_LOSS, null));
+            db.recordGap(machine, 2_300, 2_400, "queue_overflow");
+            db.execute(c -> MonitorHistory.setLabels(c, machine, "主机", null, null, player, 2_500));
+            db.recordSnapshot(new MachineSnapshot(current, world, 0, 3, 60, 0, 43, "研磨机", "GtMachine",
+                LOADED, RUNNING, true, null, MachineSnapshot.EnergyKind.EU, 3_000, 5, 5, 0, 0, 60L, null));
+            db.recordSnapshot(new MachineSnapshot(current, world, 0, 3, 60, 0, 43, "研磨机", "GtMachine",
+                LOADED, IDLE, true, null, MachineSnapshot.EnergyKind.EU, 5_000, 6, 6, 0, 0, 60L, null));
+            db.execute(c -> MachineIdentities.reconcile(c, 6_000));
+            db.read(c -> {
+                assertEquals(current, MonitorHistory.canonicalId(c, machine));
+                assertEquals(1, MonitorHistory.lastMachines(c, world, 0).size());
+                assertEquals(Collections.singleton(current), MonitorHistory.labels(c).keySet());
+                MonitorHistory.History history = MonitorHistory.history(c, current, 0, 6_000, 2, null, null);
+                assertEquals(current, history.events.get(0).originalMachineId);
+                assertEquals(1, history.buckets.size());
+                assertEquals(3_000, history.buckets.get(0).runningMs);
+                assertEquals("50", history.buckets.get(0).energyPerTick);
+                assertEquals(1, history.gaps.size());
+                assertEquals(0L, history.coverage.actualFrom);
+                assertEquals(5_000L, history.coverage.actualTo);
+                MonitorHistory.StateEvent tail = history.events.get(1);
+                MonitorHistory.History next = MonitorHistory.history(c, machine, 0, 6_000, 2, tail.observedAt, tail.id);
+                assertEquals(2, next.events.size());
+                assertEquals(machine, next.events.get(0).originalMachineId);
+                assertNull(next.nextCursor);
+                MonitorHistory.Fault fault = MonitorHistory.faults(c, current, false, 0, 6_000, 2, null, null).items.get(0);
+                assertEquals(current, fault.machineId);
+                assertEquals(machine, fault.originalMachineId);
+                List<MonitorHistory.Rank> ranks = MonitorHistory.statistics(c, 0, 6_000, 10).machineRanks;
+                assertEquals(1, ranks.size());
+                assertEquals(current, ranks.get(0).machineId);
+                assertEquals(3_000, ranks.get(0).runningMs);
+                assertEquals("主机", ranks.get(0).name);
+                return null;
+            });
+            assertThrows(IllegalArgumentException.class, () ->
+                db.execute(c -> MonitorHistory.setFavorite(c, player, machine, true)));
+            assertThrows(IllegalArgumentException.class, () ->
+                db.execute(c -> MonitorHistory.setLabels(c, machine, "过期", null, null, player, 6_100)));
         }
     }
 

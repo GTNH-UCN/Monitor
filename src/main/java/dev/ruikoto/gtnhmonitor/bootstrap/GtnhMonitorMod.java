@@ -82,7 +82,8 @@ public final class GtnhMonitorMod {
         WorldServer overworld = DimensionManager.getWorld(0);
         if (overworld != null) {
             machines = new MachineTracker(overworld, runtime::publish, runtime::fault, runtime::openNativeKinds,
-                runtime::faultsRestored, runtime::recipeCommitted);
+                runtime::faultsRestored, runtime::recipeCommitted, runtime::identityIndex, runtime::archiveMissing,
+                runtime::startupGap);
             runtime.setWorldId(machines.worldId());
             runtime.setCoverage(MachineTracker.coverage());
         }

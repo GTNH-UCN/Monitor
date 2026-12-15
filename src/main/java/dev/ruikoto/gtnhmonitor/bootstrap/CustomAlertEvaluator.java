@@ -49,6 +49,7 @@ final class CustomAlertEvaluator {
     private final Map<UUID, MachineTrack> tracks = new HashMap<>();
     private final Map<BindingKey, RuleBinding> bindings = new HashMap<>();
     private final ConcurrentHashMap<UUID, SampleBaseline> pendingBaselines = new ConcurrentHashMap<>();
+    private final Map<UUID, Integer> deferred = new ConcurrentHashMap<>();
     private RuleIndex index = new RuleIndex(Collections.emptyList());
 
     /** 游戏线程只汇总已采集的正向证据，规则绑定与防抖状态仍由存储线程独占。 */
@@ -74,6 +75,55 @@ final class CustomAlertEvaluator {
         bindings.keySet().removeIf(key -> machineIds.contains(key.machineId));
     }
 
+    /** 身份事务提交前，暂不把消失的旧 UUID 当作撤销告警，也不让新 UUID 重复触发。 */
+    void defer(UUID machine) {
+        deferred.merge(machine, 1, Integer::sum);
+    }
+
+    void resume(UUID machine) {
+        deferred.computeIfPresent(machine, (id, count) -> count == 1 ? null : count - 1);
+    }
+
+    /** 按已提交的映射迁移运行证据与规则计时。独立归档只丢弃本机状态，旧投递由同一数据库事务撤销。 */
+    void reconcileIdentities(Map<UUID, UUID> changes) {
+        if (changes.isEmpty()) return;
+        changes.forEach((old, current) -> {
+            MachineTrack previous = tracks.remove(old);
+            SampleBaseline baseline = pendingBaselines.remove(old);
+            if (current == null || previous == null && baseline == null) return;
+            MachineTrack track = tracks.computeIfAbsent(current, ignored -> new MachineTrack());
+            if (previous != null) {
+                track.wasObserved |= previous.wasObserved;
+                track.wasRunning |= previous.wasRunning;
+                track.lastRunningAt = Math.max(track.lastRunningAt, previous.lastRunningAt);
+            }
+            if (baseline != null) {
+                track.wasObserved = true;
+                track.wasRunning |= baseline.running;
+                if (baseline.running) track.lastRunningAt = Math.max(track.lastRunningAt, baseline.observedAt);
+            }
+        });
+        Map<BindingKey, RuleBinding> moved = new HashMap<>();
+        bindings.entrySet().removeIf(entry -> {
+            BindingKey key = entry.getKey();
+            if (!changes.containsKey(key.machineId)) return false;
+            UUID current = changes.get(key.machineId);
+            if (current != null) {
+                moved.merge(new BindingKey(key.ruleId, current), entry.getValue(), CustomAlertEvaluator::preferActive);
+            }
+            return true;
+        });
+        moved.forEach((key, binding) -> bindings.merge(key, binding, CustomAlertEvaluator::preferActive));
+    }
+
+    private static RuleBinding preferActive(RuleBinding current, RuleBinding previous) {
+        // 目标已有持久化事件时，数据库的 UPDATE OR IGNORE 同样保留该事件。
+        if (current.active || previous.active) return current.active ? current : previous;
+        if (previous.conditionSince != null
+            && (current.conditionSince == null || previous.conditionSince < current.conditionSince)) return previous;
+        return current;
+    }
+
     /** 启动恢复：重建重启前未结自定义告警的绑定，并对已无匹配规则的孤儿告警执行静默关闭。 */
     void restoreState(Map<UUID, Set<Kind>> openFaults, List<AlertRule> rules, Map<UUID, MachineSnapshot> live,
         long now, TransitionHandler handler) throws Exception {
@@ -82,7 +132,8 @@ final class CustomAlertEvaluator {
 
     void restoreState(Map<UUID, Set<Kind>> openFaults, List<AlertRule> rules, Map<UUID, MachineSnapshot> live,
         long now, TransitionHandler orphan, LegacyRuleLinker matchedRule) throws Exception {
-        bindings.clear();
+        // 写连接重开时，只重建持久化的活动事件。未触发规则仍沿用内存里的宽限计时。
+        bindings.values().removeIf(binding -> binding.active);
         for (MachineSnapshot snapshot : live.values()) {
             MachineTrack track = tracks.computeIfAbsent(snapshot.machineId, ignored -> new MachineTrack());
             if (snapshot.availability == Availability.LOADED) {
@@ -153,6 +204,7 @@ final class CustomAlertEvaluator {
             BindingKey key = entry.getKey();
             AlertRule rule = index.enabled.get(key.ruleId);
             MachineSnapshot machine = live.get(key.machineId);
+            if (deferred.containsKey(key.machineId)) continue;
             RuleBinding binding = entry.getValue();
             if (!appliesTo(rule, machine, binding.kind, binding.threshold, binding.fault)
                 || (binding.active && rule.oneShot)) {
@@ -160,6 +212,7 @@ final class CustomAlertEvaluator {
             }
         }
         for (BindingKey stale : staleKeys) {
+            if (deferred.containsKey(stale.machineId)) continue;
             RuleBinding existing = bindings.get(stale);
             if (existing != null && existing.active) {
                 MachineSnapshot snapshot = live.get(stale.machineId);
@@ -173,7 +226,8 @@ final class CustomAlertEvaluator {
         // 清理已彻底不在 live 中的轨迹
         Set<UUID> liveIds = live.keySet();
         for (Iterator<UUID> it = tracks.keySet().iterator(); it.hasNext();) {
-            if (!liveIds.contains(it.next())) it.remove();
+            UUID id = it.next();
+            if (!liveIds.contains(id) && !deferred.containsKey(id)) it.remove();
         }
 
         // 评估所有当前机器快照（非 MACHINE_REMOVED 规则先于 MACHINE_REMOVED 执行，避免移除收敛误伤新告警）
@@ -186,6 +240,7 @@ final class CustomAlertEvaluator {
         Set<Long> consumed = new HashSet<>();
         BitSet matching = new BitSet();
         for (MachineSnapshot machine : machines) {
+            if (deferred.containsKey(machine.machineId)) continue;
             MachineTrack track = tracks.computeIfAbsent(machine.machineId, ignored -> new MachineTrack());
             SampleBaseline baseline = pendingBaselines.get(machine.machineId);
             // 并发发布的新观察不能作为较早快照的停机证据。

@@ -22,6 +22,7 @@ import subprocess
 import time
 import uuid
 import zipfile
+import zlib
 
 from fml_client import HOST, USERNAME, joined_without_monitor, probe_without_monitor
 
@@ -372,6 +373,32 @@ def sql_rows(database: Path, statement: str, parameters: tuple = ()) -> list[sql
         return connection.execute(statement, parameters).fetchall()
     finally:
         connection.close()
+
+
+def simulate_missing_identity(world: Path, machine_id: str) -> None:
+    """仅在本次生成的隔离世界中隐藏末地石研磨机的两个 UUID 标签，保留另一台作对照。"""
+    check(world.parent == FIXTURE and re.fullmatch(r"gtmon-smoke-[0-9a-f]{12}-World", world.name),
+          "只能更改本次隔离世界的身份测试数据")
+    region = world / "region/r.0.0.mca"
+    check(region.resolve() == region, "隔离世界区域路径不符")
+    with region.open("r+b") as stream:
+        entry = stream.read(4)  # 两台测试机器均位于区块 (0,0)
+        offset = int.from_bytes(entry[:3], "big") * 4096
+        capacity = entry[3] * 4096
+        check(offset >= 8192 and capacity > 0, "测试区块未保存")
+        stream.seek(offset)
+        size = int.from_bytes(stream.read(4), "big")
+        check(1 < size <= capacity - 4 and stream.read(1) == b"\x02", "测试区块压缩格式不符")
+        data = zlib.decompress(stream.read(size - 1))
+        raw = uuid.UUID(machine_id).bytes
+        for suffix, value in ((b"Most", raw[:8]), (b"Least", raw[8:])):
+            tag = b"gtnhmonitor:machineUuid" + suffix + value
+            check(data.count(tag) == 1, "找不到唯一的测试机身份标签")
+            data = data.replace(tag, b"_" + tag[1:])
+        encoded = zlib.compress(data)
+        check(len(encoded) + 5 <= capacity, "模拟身份丢失超出原区块空间")
+        stream.seek(offset)
+        stream.write((len(encoded) + 1).to_bytes(4, "big") + b"\x02" + encoded)
 
 
 def live_machine(database: Path, *, different_from: str | None = None) -> sqlite3.Row | None:
@@ -865,10 +892,11 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
     game_port, web_port = available_ports()
     properties = fixture / "server.properties"
     config = fixture / "config" / "gtnhmonitor.json"
-    jar_destination = fixture / "mods" / jar.name
     with reserve_fixture(fixture), ExitStack() as cleanup:
-        existing = {path for path in (fixture / "mods").glob("gtnhmonitor-*.jar")}
-        check(existing <= {jar_destination}, "隔离实例有其他 GTNH Monitor JAR，先确认版本")
+        existing = list((fixture / "mods").glob("gtnhmonitor-*.jar"))
+        check(len(existing) <= 1, "隔离实例有多份 GTNH Monitor JAR，先确认版本")
+        # 日期版本每次构建都会变化。沿用隔离实例的唯一安装路径，退出时由 stage_file 恢复。
+        jar_destination = existing[0] if existing else fixture / "mods" / jar.name
         cleanup.enter_context(stage_file(properties, output / "original-server.properties"))
         cleanup.enter_context(stage_file(config, output / "original-gtnhmonitor.json"))
         cleanup.enter_context(stage_file(jar_destination, output / "original-monitor.jar"))
@@ -1020,6 +1048,7 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                               f"{{mID:19061s,nbtVersion:{GT_NBT_VERSION},mWorks:0b}}")
                 bloody_hell_id = verify_bloody_hell(first, database, web_port)
 
+        simulate_missing_identity(fixture / level_name, committed["machine_id"])
         with LocalServer(java, fixture, output / "restart.log", heap, scenarios=tick_scenario) as second:
             second.ready(timeout)
             viewer_profile(web_port, viewer)
@@ -1032,6 +1061,12 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
                 and loaded["run_id"] != machine["run_id"],
                 "服务器重启后机器 UUID 或世界 UUID 未保留",
             )
+            second.wait_for("缺失 UUID 的研磨机恢复原身份", lambda: sql_rows(database,
+                "SELECT 1 FROM machines WHERE machine_id=? AND run_id=? AND availability='LOADED'",
+                (committed["machine_id"], loaded["run_id"])), seconds=45)
+            check(len(sql_rows(database, "SELECT machine_id FROM machines WHERE dimension=0 AND x=? AND y=? AND z=?",
+                               RECIPE_COORDINATES)) == 1, "身份恢复生成了重复机器")
+            print("NBT 缺失的研磨机恢复原 UUID，数据库无重复机器", flush=True)
             restarted_runs = committed_history()
             check(len(restarted_runs) == 1 and restarted_runs[0]["id"] == runs[0]["id"]
                   and not restarted_runs[0]["running"], "重启后逐次配方丢失、重复或沿用运行状态")
@@ -1093,18 +1128,20 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
         print("两次本地停服均通过游戏控制台完成", flush=True)
 
 
-def default_mod_jar() -> Path:
-    props = (ROOT / "gradle.properties").read_text(encoding="utf-8")
-    match = re.search(r"^\s*modReleaseVersion\s*=\s*(\S+)\s*$", props, re.MULTILINE)
-    if not match:
-        raise ValueError("gradle.properties 缺少 modReleaseVersion")
-    return ROOT / f"build/libs/gtnhmonitor-{match.group(1)}.jar"
+def default_mod_jar(libs: Path) -> Path:
+    # 固定宽度的北京时间可直接排序，不让旧版、开发包或中间产物参与选择。
+    releases = (p for p in libs.glob("gtnhmonitor-*.jar")
+                if re.fullmatch(r"gtnhmonitor-\d{4}\.\d{2}\.\d{2}\.\d{6}\.jar", p.name) and p.is_file())
+    latest = max(releases, default=None)
+    if latest is None:
+        raise ValueError("未找到日期版本的正式 JAR，请先构建或指定 --jar")
+    return latest
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--java", type=Path, default=RUNTIME, help="测试用 Temurin 26 java")
-    parser.add_argument("--jar", type=Path, default=default_mod_jar())
+    parser.add_argument("--jar", type=Path, help="默认选择 build/libs 中日期版本最新的正式包")
     parser.add_argument("--heap", default="4G", help="Java 测试实例堆，默认 4G")
     parser.add_argument("--startup-timeout", type=int, default=240)
     parser.add_argument("--runtime-only", action="store_true", help="仅验证启动、HTTP 和 FML 握手")
@@ -1127,7 +1164,8 @@ def main() -> None:
     display_pack = args.display_pack.resolve() if args.display_pack else None
     if display_pack is not None and not display_pack.is_dir():
         parser.error("--display-pack 必须是资源包目录")
-    run(FIXTURE.resolve(), args.java.resolve(), args.jar.resolve(), args.heap, args.startup_timeout, args.runtime_only,
+    jar = args.jar or default_mod_jar(ROOT / "build" / "libs")
+    run(FIXTURE.resolve(), args.java.resolve(), jar.resolve(), args.heap, args.startup_timeout, args.runtime_only,
         args.javac.resolve(), scenarios, display_pack, args.tst)
     print("隔离实例原配置与 MOD JAR 已恢复。正版身份握手需由真实玩家验收。", flush=True)
 

@@ -9,6 +9,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -38,7 +39,7 @@ public final class RecipeQuery {
     private final JsonObject page = new JsonObject();
     private final Connection sql;
     private final String world;
-    private final String machine;
+    private final UUID requestedMachine;
     private final long now;
     private final int limit;
     private final String term;
@@ -48,7 +49,7 @@ public final class RecipeQuery {
     private final DisplayAssets assets;
     private final long currentRun;
     private final Map<UUID, MachineSnapshot> live;
-    private final int filter;
+    private int filter;
     private long from;
     private long to;
     private long cutoff;
@@ -70,7 +71,7 @@ public final class RecipeQuery {
         }
         this.sql = sql;
         this.world = world.toString();
-        this.machine = machine == null ? null : machine.toString();
+        this.requestedMachine = machine;
         this.now = now;
         this.from = from;
         this.to = to;
@@ -122,18 +123,24 @@ public final class RecipeQuery {
     }
 
     private JsonObject read(String cursor, SearchIndex index) throws SQLException, IOException {
+        MonitorHistory.HistoryIds identities = requestedMachine == null ? null : new MonitorHistory.HistoryIds(sql, requestedMachine);
+        if (identities != null) filter = 31 * filter + identities.members.hashCode();
         snapshot(cursor);
-        coverage();
+        coverage(identities);
         try (PreparedStatement lookup = sql.prepareStatement("SELECT r.id,CASE WHEN octet_length(r.recipe_json)<=?"
             + " THEN r.recipe_json END FROM json_each(?) k CROSS JOIN recipe_snapshots r ON r.id=k.value")) {
             lookup.setInt(1, MonitorHistory.MAX_ONE_RECIPE_BYTES);
             String ids = matchingTemplates(lookup, index);
             if (ids == null || !ids.equals("[]")) {
-                if (lower() < to) {
-                    blocks(ids);
-                    if (migrating && segment <= 0) legacy(ids);
+                // 分别沿各 UUID 的时间索引读取，合用分页堆，避免多身份 IN 查询对大块载荷全量排序。
+                List<String> machines = identities == null ? Collections.singletonList(null) : identities.members;
+                for (String machine : machines) {
+                    if (lower() < to) {
+                        blocks(ids, machine);
+                        if (migrating && segment <= 0) legacy(ids, machine);
+                    }
+                    if (segment == 0) observations(ids, machine);
                 }
-                if (segment == 0) observations(ids);
             }
             render(lookup);
         }
@@ -184,10 +191,10 @@ public final class RecipeQuery {
             + ":" + maxSequence + ":" + maxObservation + ":" + evicted + ":" + expired + ":" + filter;
     }
 
-    private void coverage() throws SQLException {
+    private void coverage(MonitorHistory.HistoryIds identities) throws SQLException {
         String text = "SELECT EXISTS(SELECT 1 FROM recipe_gaps WHERE reason<>'recipe_corrupt' AND to_at>? AND from_at<?)"
             + " OR EXISTS(SELECT 1 FROM data_gaps WHERE to_at>? AND from_at<?"
-            + (machine == null ? "" : " AND (machine_id IS NULL OR machine_id=?)")
+            + (identities == null ? "" : " AND (machine_id IS NULL OR machine_id" + identities.predicate + ")")
             + "), (SELECT b.first_at FROM recipe_blocks b JOIN recipe_machines m ON m.id=b.machine_key"
             + " WHERE m.world_id=? ORDER BY b.first_at LIMIT 1),"
             + " (SELECT started_at FROM recipe_runs WHERE world_id=? ORDER BY started_at LIMIT 1),"
@@ -198,7 +205,7 @@ public final class RecipeQuery {
             query.setLong(i++, to);
             query.setLong(i++, from);
             query.setLong(i++, to);
-            if (machine != null) query.setString(i++, machine);
+            if (identities != null) query.setString(i++, identities.argument);
             query.setString(i++, world);
             query.setString(i++, world);
             query.setLong(i++, from);
@@ -372,7 +379,7 @@ public final class RecipeQuery {
         if (newest.size() > limit + 1) newest.remove();
     }
 
-    private void blocks(String ids) throws SQLException {
+    private void blocks(String ids, String machine) throws SQLException {
         // 限定块末尾时间可按时间索引直接定位到当前页。单个块可能跨过游标，故不能直接用游标截断块末尾。
         String index = segment != 0 ? "recipe_block_segment" : machine != null ? "recipe_block_machine"
             : !recipeId.isEmpty() ? "recipe_block_template" : "recipe_block_time";
@@ -543,7 +550,7 @@ public final class RecipeQuery {
         return row.count > 0;
     }
 
-    private void legacy(String ids) throws SQLException {
+    private void legacy(String ids, String machine) throws SQLException {
         String text = "SELECT started_at,run_id,sequence,-id,parallel,machine_id,recipe_id FROM recipe_runs"
             + " WHERE started_at>=? AND started_at<? AND world_id=?"
             + (machine == null ? "" : " AND machine_id=?")
@@ -564,7 +571,7 @@ public final class RecipeQuery {
 
     private long upper() { return before == null ? to : before.at + 1; }
 
-    private void observations(String ids) throws SQLException {
+    private void observations(String ids, String machine) throws SQLException {
         String text = "SELECT e.observed_at,0,-e.id,0,NULL,e.machine_id,e.recipe_id,e.recipe_sequence,b.entries,b.payload"
             + " FROM machine_state_events e JOIN machines m ON m.machine_id=e.machine_id"
             // 同一机器、同一轮次的加工段遇到缺口即断开。先用序号索引定位最近一块，避免扫描整台机器。
@@ -625,9 +632,28 @@ public final class RecipeQuery {
         return false;
     }
 
+    // 只解析入选当前页的身份；块去重仍使用提交时的原始机器编号。
+    private Map<String, String> aliases() throws SQLException {
+        if (newest.isEmpty()) return Collections.emptyMap();
+        JsonArray ids = new JsonArray();
+        for (Entry row : newest) ids.add(row.machineId);
+        Map<String, String> aliases = new HashMap<>();
+        try (PreparedStatement query = sql.prepareStatement(
+            "SELECT old_id,current_id FROM machine_identity WHERE old_id IN (SELECT value FROM json_each(?))"
+                + " AND world_id=? AND current_id IS NOT NULL")) {
+            query.setString(1, ids.toString());
+            query.setString(2, world);
+            try (ResultSet rows = query.executeQuery()) {
+                while (rows.next()) aliases.put(rows.getString(1), rows.getString(2));
+            }
+        }
+        return aliases;
+    }
+
     private void render(PreparedStatement lookup) throws SQLException, IOException {
         JsonArray items = new JsonArray();
         page.add("items", items);
+        Map<String, String> aliases = aliases();
         List<Entry> rows = new ArrayList<>(newest);
         rows.sort(ORDER.reversed());
         int remaining = MonitorHistory.MAX_HISTORY_RECIPE_BYTES;
@@ -650,7 +676,9 @@ public final class RecipeQuery {
             JsonObject item = new JsonObject();
             boolean commit = row.run != 0;
             item.addProperty("id", commit ? row.run + ":" + row.sequence : Long.toString(row.sequence));
-            item.addProperty("machineId", row.machineId);
+            String machineId = aliases.getOrDefault(row.machineId, row.machineId);
+            item.addProperty("machineId", machineId);
+            if (!machineId.equals(row.machineId)) item.addProperty("originalMachineId", row.machineId);
             item.addProperty("source", commit ? "commit" : "observation");
             item.addProperty("startedAt", row.first);
             item.addProperty("unit", "EU/t");
@@ -674,7 +702,7 @@ public final class RecipeQuery {
                     item.addProperty("count", row.count);
                 }
             }
-            MachineSnapshot current = live.get(UUID.fromString(row.machineId));
+            MachineSnapshot current = live.get(UUID.fromString(machineId));
             boolean same = row.run == currentRun && current != null && current.runSequence == row.sequence;
             boolean stale = same && (current.observedAt < now - 60_000
                 || current.availability != MachineSnapshot.Availability.LOADED);

@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from verify_local_server import BOOTSTRAP, MAX_PROCESS_ARGUMENT_BYTES, other_server_running
+from verify_local_server import BOOTSTRAP, MAX_PROCESS_ARGUMENT_BYTES, default_mod_jar, other_server_running
 
 
 class FixtureProcessTest(unittest.TestCase):
@@ -16,6 +16,16 @@ class FixtureProcessTest(unittest.TestCase):
         self.fixture = root / "服务器隔离实例"
         self.fixture.mkdir()
         (self.fixture / BOOTSTRAP).touch()
+
+    def test_latest_release_ignores_legacy_and_development_jars(self):
+        for suffix in ("0.1.0", "2027.01.01.000000-dev", "2027.01.01.000000-dev-preshadow"):
+            (self.fixture / f"gtnhmonitor-{suffix}.jar").touch()
+        with self.assertRaises(ValueError):
+            default_mod_jar(self.fixture)
+        latest = self.fixture / "gtnhmonitor-2026.12.15.000001.jar"
+        latest.touch()
+        (self.fixture / "gtnhmonitor-2026.12.14.235959.jar").touch()
+        self.assertEqual(default_mod_jar(self.fixture), latest)
 
     def process(self, cwd, *args):
         folder = self.proc / "1234"

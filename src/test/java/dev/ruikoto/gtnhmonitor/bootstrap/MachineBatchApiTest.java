@@ -51,7 +51,7 @@ class MachineBatchApiTest {
             UUID other = UUID.randomUUID();
             long now = System.currentTimeMillis();
             for (UUID id : Arrays.asList(first, second)) {
-                runtime.publish(new MachineSnapshot(id, world, 0, 0, 60, 0, 43, "研磨机", "GtMachine",
+                runtime.publish(new MachineSnapshot(id, world, 0, id.equals(first) ? 0 : 1, 60, 0, 43, "研磨机", "GtMachine",
                     MachineSnapshot.Availability.LOADED, MachineSnapshot.Activity.RUNNING, true, null,
                     MachineSnapshot.EnergyKind.EU, now, 1, 1, 1, 10, 40L, null));
             }

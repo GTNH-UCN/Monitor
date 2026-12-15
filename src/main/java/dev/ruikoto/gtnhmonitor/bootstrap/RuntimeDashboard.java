@@ -70,13 +70,17 @@ final class RuntimeDashboard implements DashboardBackend {
 
     @Override
     public JsonObject machineDetail(UUID id) {
-        MachineSnapshot machine = runtime.live().get(id);
+        MachineSnapshot machine = runtime.live().get(runtime.currentId(id));
         return machine == null ? null : project(machine, true);
     }
 
     private JsonObject project(MachineSnapshot machine, boolean detail) {
         JsonObject json = new JsonObject();
         json.addProperty("machineId", machine.machineId.toString());
+        if (detail) {
+            List<UUID> prior = runtime.priorIds(machine.machineId);
+            if (!prior.isEmpty()) json.add("previousMachineIds", JSON.toJsonTree(prior));
+        }
         json.addProperty("worldId", machine.worldId.toString());
         json.addProperty("dimension", machine.dimension);
         json.addProperty("x", machine.x);
@@ -197,7 +201,7 @@ final class RuntimeDashboard implements DashboardBackend {
             }
             if (request.path.matches("/machines/[^/]+/labels")) {
                 if (!request.method.equals("PATCH")) return method("PATCH");
-                UUID id = uuidPart(request, 2);
+                UUID id = runtime.currentId(uuidPart(request, 2));
                 return Response.ok(sharedWrite(request, sql -> {
                     requireBoundAccount(sql, request);
                     return MonitorHistory.setLabels(sql, id,
@@ -213,7 +217,7 @@ final class RuntimeDashboard implements DashboardBackend {
                 }
                 MachineTeleport teleports = runtime.teleports();
                 if (teleports == null) throw MachineTeleport.unavailable();
-                return Response.ok(MonitorRuntime.await(teleports.enqueue(request.player, uuidPart(request, 2))));
+                return Response.ok(MonitorRuntime.await(teleports.enqueue(request.player, runtime.currentId(uuidPart(request, 2)))));
             }
             if (request.path.equals("/recipes")) {
                 if (!request.method.equals("GET")) return method("GET");
@@ -626,6 +630,7 @@ final class RuntimeDashboard implements DashboardBackend {
                 health.addProperty("backupRunning", !runtime.lastBackup().isDone());
                 health.addProperty("pendingMachines", runtime.pendingMachines());
                 health.addProperty("pendingRecipes", runtime.pendingRecipes());
+                health.add("identities", JSON.toJsonTree(runtime.identityStats()));
                 health.add("sampling", JSON.toJsonTree(runtime.samplingStats()));
                 DisplayAssets catalog = runtime.assets();
                 if (catalog != null) health.add("displayAssets", catalog.manifest());

@@ -56,6 +56,37 @@ class RecipeQueryTest {
     }
 
     @Test
+    void linkedIdentitiesShareRecipePagesWithoutDuplicateObservationsOrCrossWorldResults() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(directory.resolve("identity-recipes.db"), 0)) {
+            RecipeHistory.record(db, Arrays.asList(commit(other, 1, 10, 1), commit(machine, 2, 11, 2),
+                new RecipeCommit(other, UUID.randomUUID(), 3, 3, 12, template, 1)), 20, 1L << 30);
+            db.recordSnapshot(new MachineSnapshot(other, world, 0, 1, 2, 3, 4, "机器", "type",
+                MachineSnapshot.Availability.LOADED, MachineSnapshot.Activity.RUNNING, true, true,
+                MachineSnapshot.EnergyKind.EU, 10, 1, 1, 2, 20, 64L, 1, 1, template, Collections.emptyList()));
+            db.recordSnapshot(new MachineSnapshot(machine, world, 0, 1, 2, 3, 4, "机器", "type",
+                MachineSnapshot.Availability.LOADED, MachineSnapshot.Activity.RUNNING, true, true,
+                MachineSnapshot.EnergyKind.EU, 11, 2, 2, 2, 20, 64L, 2, 2, template, Collections.emptyList()));
+            db.recordGap(other, 1, 5, "sampling_gap");
+            db.execute(c -> MachineIdentities.reconcile(c, 20));
+            for (String view : new String[] {"segments", "runs"}) {
+                for (UUID id : new UUID[] {machine, other, null}) {
+                    JsonObject latest = db.read(sql -> RecipeQuery.query(sql, world, id, 20, 0, 20, 1,
+                        "", "", null, db.runId(), live, view, "", "", 30));
+                    assertTrue(latest.get("hasCaptureGaps").getAsBoolean());
+                    assertEquals(2, first(latest).get("sequence").getAsInt());
+                    assertFalse(first(latest).has("originalMachineId"));
+                    JsonObject previous = db.read(sql -> RecipeQuery.query(sql, world, id, 20, 0, 20, 1,
+                        latest.get("nextCursor").getAsString(), "", null, db.runId(), live, view, "", "", 30));
+                    assertFalse(previous.has("nextCursor"));
+                    assertEquals(1, first(previous).get("sequence").getAsInt());
+                    assertEquals(machine.toString(), first(previous).get("machineId").getAsString());
+                    assertEquals(other.toString(), first(previous).get("originalMachineId").getAsString());
+                }
+            }
+        }
+    }
+
+    @Test
     void concurrentMachinesKeepSequenceOrderAndSeparateParallelValuesAcrossLongBlocks() throws Exception {
         try (MonitorDatabase db = MonitorDatabase.open(directory.resolve("synchronized.db"), 0)) {
             long seq = 0;

@@ -34,7 +34,43 @@ public final class MonitorHistory {
     static final int MAX_ONE_RECIPE_BYTES = 64 * 1024;
     private static final String FAULT_WORLD_FILTER = " AND (m.world_id=? OR m.world_id IS NULL)";
 
+    private static final String CURRENT = " AND NOT EXISTS (SELECT 1 FROM machine_identity WHERE old_id=machine_id)";
+    private static final String CURRENT_TARGET = " AND (scope<>'MACHINE' OR NOT EXISTS"
+        + " (SELECT 1 FROM machine_identity WHERE old_id=target_key))";
+
     private MonitorHistory() {}
+
+    /** 关联已扁平化，独立归档的机器只允许查询自身历史。 */
+    public static UUID canonicalId(Connection connection, UUID machineId) throws SQLException {
+        try (PreparedStatement query = connection.prepareStatement(
+            "SELECT current_id FROM machine_identity WHERE old_id=? AND current_id IS NOT NULL")) {
+            query.setString(1, machineId.toString());
+            try (ResultSet row = query.executeQuery()) {
+                return row.next() ? UUID.fromString(row.getString(1)) : machineId;
+            }
+        }
+    }
+
+    // 同一页各查询共用身份集合。无旧身份时保留单机等值查找，避免为排序扫描全部历史。
+    static final class HistoryIds {
+        final List<String> members = new ArrayList<>();
+        final String predicate;
+        final String argument;
+
+        HistoryIds(Connection connection, UUID machineId) throws SQLException {
+            String current = canonicalId(connection, machineId).toString();
+            members.add(current);
+            try (PreparedStatement query = connection.prepareStatement(
+                "SELECT old_id FROM machine_identity WHERE current_id=? ORDER BY old_id")) {
+                query.setString(1, current);
+                try (ResultSet rows = query.executeQuery()) {
+                    while (rows.next()) members.add(rows.getString(1));
+                }
+            }
+            predicate = members.size() == 1 ? "=?" : " IN (SELECT value FROM json_each(?))";
+            argument = members.size() == 1 ? current : SnapshotHistory.GSON.toJson(members);
+        }
+    }
 
     /** 在 Forge 启动线程解析快照与嵌套配方的 Gson 适配器，避免恢复线程并发触发 LaunchWrapper 类转换。 */
     public static void prepareSnapshotCodec() {
@@ -50,7 +86,7 @@ public final class MonitorHistory {
         throws SQLException {
         if (limit < 1 || limit > MAX_RESTORED_MACHINES) throw new IllegalArgumentException("恢复快照数量无效");
         try (PreparedStatement sql = connection.prepareStatement(
-            "SELECT snapshot_json FROM machines WHERE availability<>'REMOVED'"
+            "SELECT snapshot_json FROM machines WHERE availability<>'REMOVED'" + CURRENT
                 + (worldId == null ? "" : " AND world_id=?") + " ORDER BY observed_at DESC,machine_id LIMIT ?")) {
             if (worldId != null) sql.setString(1, worldId.toString());
             sql.setInt(worldId == null ? 1 : 2, limit);
@@ -80,7 +116,7 @@ public final class MonitorHistory {
         List<MachineSnapshot> result = lastMachines(connection, worldId);
         try (PreparedStatement sql = connection.prepareStatement(
             "SELECT snapshot_json, COALESCE(removed_at, observed_at) AS removed_at FROM machines"
-                + " WHERE availability='REMOVED' AND COALESCE(removed_at, observed_at)>?"
+                + " WHERE availability='REMOVED' AND COALESCE(removed_at, observed_at)>?" + CURRENT
                 + (worldId == null ? "" : " AND world_id=?") + " ORDER BY observed_at DESC LIMIT 2000")) {
             sql.setLong(1, removedAfter);
             if (worldId != null) sql.setString(2, worldId.toString());
@@ -105,7 +141,8 @@ public final class MonitorHistory {
         Map<UUID, Set<FaultObservation.Kind>> result = new LinkedHashMap<>();
         String text = "SELECT f.machine_id,f.kind FROM fault_incidents f"
             + (worldId == null ? "" : " LEFT JOIN machines m ON m.machine_id=f.machine_id")
-            + " WHERE f.ended_at IS NULL" + (worldId == null ? "" : FAULT_WORLD_FILTER);
+            + " WHERE f.ended_at IS NULL AND NOT EXISTS (SELECT 1 FROM machine_identity WHERE old_id=f.machine_id)"
+            + (worldId == null ? "" : FAULT_WORLD_FILTER);
         try (PreparedStatement sql = connection.prepareStatement(text)) {
             if (worldId != null) sql.setString(1, worldId.toString());
             try (ResultSet rows = sql.executeQuery()) {
@@ -123,10 +160,11 @@ public final class MonitorHistory {
         Long beforeId) throws SQLException {
         validateRange(from, to);
         validatePage(limit, beforeAt, beforeId);
+        HistoryIds ids = new HistoryIds(connection, machineId);
         String text = "SELECT e.*,octet_length(r.recipe_json) AS recipe_bytes,"
             + " CASE WHEN octet_length(r.recipe_json)<=? THEN r.recipe_json END AS recipe_json"
             + " FROM machine_state_events e LEFT JOIN recipe_snapshots r"
-            + " ON r.id=e.recipe_id WHERE e.machine_id=? AND e.observed_at>=? AND e.observed_at<?"
+            + " ON r.id=e.recipe_id WHERE e.machine_id" + ids.predicate + " AND e.observed_at>=? AND e.observed_at<?"
             + cursorClause("e.observed_at", "e.id", beforeAt)
             + " ORDER BY e.observed_at DESC,e.id DESC LIMIT ?";
         List<StateEvent> events = new ArrayList<>();
@@ -134,7 +172,7 @@ public final class MonitorHistory {
         boolean recipesTruncated = false;
         try (PreparedStatement sql = connection.prepareStatement(text)) {
             sql.setInt(1, MAX_ONE_RECIPE_BYTES);
-            sql.setString(2, machineId.toString());
+            sql.setString(2, ids.argument);
             sql.setLong(3, from);
             sql.setLong(4, to);
             int at = setCursor(sql, 5, beforeAt, beforeId);
@@ -157,20 +195,20 @@ public final class MonitorHistory {
             StateEvent tail = events.get(limit - 1);
             nextCursor = cursor(tail.observedAt, tail.id);
         }
-        List<Gap> gaps = gaps(connection, machineId, from, to);
-        List<Bucket> buckets = buckets(connection, machineId, from, to);
-        Coverage coverage = coverage(connection, machineId, from, to, gaps.size() > MAX_ROWS,
+        List<Gap> gaps = gaps(connection, ids, from, to);
+        List<Bucket> buckets = buckets(connection, ids, from, to);
+        Coverage coverage = coverage(connection, ids, from, to, gaps.size() > MAX_ROWS,
             buckets.size() > MAX_BUCKETS, recipesTruncated);
         if (gaps.size() > MAX_ROWS) gaps.remove(MAX_ROWS);
         if (buckets.size() > MAX_BUCKETS) buckets.remove(MAX_BUCKETS);
         return new History(events, buckets, gaps, coverage, nextCursor);
     }
 
-    private static List<Gap> gaps(Connection connection, UUID machineId, long from, long to) throws SQLException {
+    private static List<Gap> gaps(Connection connection, HistoryIds ids, long from, long to) throws SQLException {
         try (PreparedStatement sql = connection.prepareStatement(
-            "SELECT * FROM data_gaps WHERE (machine_id=? OR machine_id IS NULL) AND from_at<? AND to_at>?"
+            "SELECT * FROM data_gaps WHERE (machine_id" + ids.predicate + " OR machine_id IS NULL) AND from_at<? AND to_at>?"
                 + " ORDER BY from_at,id LIMIT ?")) {
-            sql.setString(1, machineId.toString());
+            sql.setString(1, ids.argument);
             sql.setLong(2, to);
             sql.setLong(3, from);
             sql.setInt(4, MAX_ROWS + 1);
@@ -187,12 +225,18 @@ public final class MonitorHistory {
         }
     }
 
-    private static List<Bucket> buckets(Connection connection, UUID machineId, long from, long to)
+    private static List<Bucket> buckets(Connection connection, HistoryIds ids, long from, long to)
         throws SQLException {
+        // 切换 UUID 时可能落入同一个时间桶，能耗必须先合并权重和采样时长再取平均值。
+        boolean combine = ids.members.size() > 1;
+        String fields = combine ? "started_at,bucket_ms,SUM(observed_ms) AS observed_ms,SUM(running_ms) AS running_ms,"
+            + "SUM(unknown_ms) AS unknown_ms,SUM(unloaded_ms) AS unloaded_ms,"
+            + "SUM(energy_observed_ms) AS energy_observed_ms,SUM(energy_weighted) AS energy_weighted" : "*";
         try (PreparedStatement sql = connection.prepareStatement(
-            "SELECT * FROM metric_buckets WHERE machine_id=? AND started_at BETWEEN ? AND ?"
-                + " AND started_at<? AND started_at+bucket_ms>? ORDER BY started_at,bucket_ms LIMIT ?")) {
-            sql.setString(1, machineId.toString());
+            "SELECT " + fields + " FROM metric_buckets WHERE machine_id" + ids.predicate
+                + " AND started_at BETWEEN ? AND ? AND started_at<? AND started_at+bucket_ms>?"
+                + (combine ? " GROUP BY started_at,bucket_ms" : "") + " ORDER BY started_at,bucket_ms LIMIT ?")) {
+            sql.setString(1, ids.argument);
             sql.setLong(2, Math.max(0, from - SnapshotHistory.QUARTER));
             sql.setLong(3, to);
             sql.setLong(4, to);
@@ -206,14 +250,14 @@ public final class MonitorHistory {
         }
     }
 
-    private static Coverage coverage(Connection connection, UUID machineId, long from, long to,
+    private static Coverage coverage(Connection connection, HistoryIds ids, long from, long to,
         boolean gapsTruncated, boolean bucketsTruncated, boolean recipesTruncated) throws SQLException {
         try (PreparedStatement sql = connection.prepareStatement(
-            "SELECT m.observed_at,"
-                + " (SELECT min(observed_at) FROM machine_state_events WHERE machine_id=m.machine_id) AS event_from,"
-                + " (SELECT min(started_at) FROM metric_buckets WHERE machine_id=m.machine_id) AS metric_from"
-                + " FROM machines m WHERE m.machine_id=?")) {
-            sql.setString(1, machineId.toString());
+            "SELECT max(m.observed_at) AS observed_at,"
+                + " min((SELECT min(observed_at) FROM machine_state_events WHERE machine_id=m.machine_id)) AS event_from,"
+                + " min((SELECT min(started_at) FROM metric_buckets WHERE machine_id=m.machine_id)) AS metric_from"
+                + " FROM machines m WHERE m.machine_id" + ids.predicate)) {
+            sql.setString(1, ids.argument);
             try (ResultSet row = sql.executeQuery()) {
                 Long actualFrom = null;
                 Long actualTo = null;
@@ -245,10 +289,12 @@ public final class MonitorHistory {
         int limit, Long beforeAt, Long beforeId, Long groupId, UUID worldId) throws SQLException {
         validateRange(from, to);
         validatePage(limit, beforeAt, beforeId);
-        String machineFilter = machineId == null ? "" : " AND f.machine_id=?";
+        HistoryIds ids = machineId == null ? null : new HistoryIds(connection, machineId);
+        String machineFilter = ids == null ? "" : " AND f.machine_id" + ids.predicate;
         String groupFilter = groupId == null ? "" : " AND f.group_id=?";
         boolean filterWorld = Boolean.TRUE.equals(open) && worldId != null;
-        String stateFilter = open == null ? "" : open ? " AND f.ended_at IS NULL" : " AND f.ended_at IS NOT NULL";
+        String stateFilter = open == null ? " AND (f.ended_at IS NOT NULL OR i.old_id IS NULL)"
+            : open ? " AND f.ended_at IS NULL AND i.old_id IS NULL" : " AND f.ended_at IS NOT NULL";
         String text = faultSelect() + " WHERE f.started_at>=? AND f.started_at<?" + machineFilter + groupFilter
             + stateFilter + (filterWorld ? FAULT_WORLD_FILTER : "") + cursorClause("f.started_at", "f.id", beforeAt)
             + " ORDER BY f.started_at DESC,f.id DESC LIMIT ?";
@@ -257,7 +303,7 @@ public final class MonitorHistory {
             sql.setLong(1, from);
             sql.setLong(2, to);
             int at = 3;
-            if (machineId != null) sql.setString(at++, machineId.toString());
+            if (ids != null) sql.setString(at++, ids.argument);
             if (groupId != null) sql.setLong(at++, groupId);
             if (filterWorld) sql.setString(at++, worldId.toString());
             at = setCursor(sql, at, beforeAt, beforeId);
@@ -285,12 +331,12 @@ public final class MonitorHistory {
     }
 
     private static String faultSelect() {
-        return "SELECT f.*,COALESCE(json_extract(f.location,'$.name'),m.name) AS name,"
+        return "SELECT f.*,i.current_id,COALESCE(json_extract(f.location,'$.name'),m.name) AS name,"
             + " COALESCE(json_extract(f.location,'$.dimension'),m.dimension) AS dimension,"
             + " COALESCE(json_extract(f.location,'$.x'),m.x) AS x,COALESCE(json_extract(f.location,'$.y'),m.y) AS y,"
             + " COALESCE(json_extract(f.location,'$.z'),m.z) AS z,"
             + " COALESCE(json_extract(f.location,'$.metaId'),m.meta_id) AS meta_id FROM fault_incidents f"
-            + " LEFT JOIN machines m ON m.machine_id=f.machine_id";
+            + " LEFT JOIN machines m ON m.machine_id=f.machine_id LEFT JOIN machine_identity i ON i.old_id=f.machine_id";
     }
 
     public static boolean acknowledge(Connection connection, long incidentId, UUID actor, long now) throws SQLException {
@@ -329,12 +375,13 @@ public final class MonitorHistory {
         }
         List<Rank> ranks = new ArrayList<>();
         try (PreparedStatement sql = connection.prepareStatement(
-            "SELECT d.machine_id,COALESCE(l.alias,m.name) AS name,l.alias AS alias,"
+            "SELECT COALESCE(i.current_id,d.machine_id) AS machine_id,COALESCE(l.alias,m.name) AS name,l.alias AS alias,"
                 + " m.name AS original_name,m.meta_id AS display_meta_id," + totals
-                + " FROM daily_rollups d LEFT JOIN machines m ON m.machine_id=d.machine_id"
-                + " LEFT JOIN machine_labels l ON l.machine_id=d.machine_id"
-                + " WHERE d.started_at>=? AND d.started_at<? GROUP BY d.machine_id"
-                + " ORDER BY fault_count DESC,running_ms DESC,d.machine_id LIMIT ?")) {
+                + " FROM daily_rollups d LEFT JOIN machine_identity i ON i.old_id=d.machine_id"
+                + " LEFT JOIN machines m ON m.machine_id=COALESCE(i.current_id,d.machine_id)"
+                + " LEFT JOIN machine_labels l ON l.machine_id=m.machine_id"
+                + " WHERE d.started_at>=? AND d.started_at<? GROUP BY 1"
+                + " ORDER BY fault_count DESC,running_ms DESC,1 LIMIT ?")) {
             sql.setLong(1, start);
             sql.setLong(2, end);
             sql.setInt(3, limit);
@@ -402,7 +449,7 @@ public final class MonitorHistory {
 
     public static Map<UUID, Labels> labels(Connection connection) throws SQLException {
         try (Statement sql = connection.createStatement();
-            ResultSet rows = sql.executeQuery("SELECT machine_id,alias,group_id,notes FROM machine_labels")) {
+            ResultSet rows = sql.executeQuery("SELECT machine_id,alias,group_id,notes FROM machine_labels WHERE 1" + CURRENT)) {
             Map<UUID, Labels> result = new LinkedHashMap<>();
             while (rows.next()) {
                 result.put(
@@ -422,6 +469,7 @@ public final class MonitorHistory {
         // 批量追加和单机编辑共用换行约定，备注之外的文本仍禁止所有控制字符。
         String cleanNotes = cleanText(notes == null ? null : notes.replace("\r\n", "\n"), 280, false, true);
         MonitorDatabase.transaction(connection, () -> {
+            requireMachineExists(connection, machineId.toString());
             try (PreparedStatement sql = connection.prepareStatement(
                 "INSERT INTO machine_labels(machine_id,alias,group_id,notes,updated_by,updated_at) VALUES(?,?,?,?,?,?)"
                     + " ON CONFLICT(machine_id) DO UPDATE SET alias=excluded.alias,group_id=excluded.group_id,"
@@ -441,7 +489,7 @@ public final class MonitorHistory {
 
     public static Set<UUID> favorites(Connection connection, UUID playerId) throws SQLException {
         try (PreparedStatement sql = connection.prepareStatement(
-            "SELECT machine_id FROM favorites WHERE player_id=? ORDER BY machine_id")) {
+            "SELECT machine_id FROM favorites WHERE player_id=?" + CURRENT + " ORDER BY machine_id")) {
             sql.setString(1, playerId.toString());
             try (ResultSet rows = sql.executeQuery()) {
                 Set<UUID> result = new LinkedHashSet<>();
@@ -453,6 +501,7 @@ public final class MonitorHistory {
 
     public static boolean setFavorite(Connection connection, UUID playerId, UUID machineId, boolean enabled)
         throws SQLException {
+        if (enabled) requireMachineExists(connection, machineId.toString());
         String text = enabled ? "INSERT INTO favorites(player_id,machine_id) VALUES(?,?) ON CONFLICT DO NOTHING"
             : "DELETE FROM favorites WHERE player_id=? AND machine_id=?";
         try (PreparedStatement sql = connection.prepareStatement(text)) {
@@ -464,7 +513,7 @@ public final class MonitorHistory {
 
     public static List<Silence> silences(Connection connection, long now) throws SQLException {
         try (PreparedStatement sql = connection.prepareStatement(
-            "SELECT * FROM silences WHERE until_at>? ORDER BY until_at,id")) {
+            "SELECT * FROM silences WHERE until_at>?" + CURRENT + " ORDER BY until_at,id")) {
             sql.setLong(1, now);
             try (ResultSet rows = sql.executeQuery()) {
                 List<Silence> result = new ArrayList<>();
@@ -615,7 +664,7 @@ public final class MonitorHistory {
 
     public static List<UserHiddenMachine> userHiddenMachines(Connection connection, UUID accountId) throws SQLException {
         try (PreparedStatement sql = connection.prepareStatement(
-            "SELECT id,scope,target_key,label,created_at FROM user_hidden_machines WHERE account_id=?"
+            "SELECT id,scope,target_key,label,created_at FROM user_hidden_machines WHERE account_id=?" + CURRENT_TARGET
                 + " ORDER BY created_at DESC,id DESC LIMIT 500")) {
             sql.setString(1, accountId.toString());
             try (ResultSet rows = sql.executeQuery()) {
@@ -635,7 +684,7 @@ public final class MonitorHistory {
         MonitorDatabase.transaction(connection, () -> {
             if ("MACHINE".equals(cleanScope)) requireMachineExists(connection, cleanKey);
             if (!userHiddenExists(connection, accountId, cleanScope, cleanKey)
-                && countRows(connection, "SELECT COUNT(*) FROM user_hidden_machines WHERE account_id=?",
+                && countRows(connection, "SELECT COUNT(*) FROM user_hidden_machines WHERE account_id=?" + CURRENT_TARGET,
                     accountId.toString()) >= 500) {
                 throw new IllegalArgumentException("个人隐藏记录最多保存 500 条");
             }
@@ -1037,7 +1086,7 @@ public final class MonitorHistory {
 
     private static void requireMachineExists(Connection connection, String machineId) throws SQLException {
         try (PreparedStatement query = connection.prepareStatement(
-            "SELECT 1 FROM machines WHERE machine_id=? LIMIT 1")) {
+            "SELECT 1 FROM machines WHERE machine_id=?" + CURRENT)) {
             query.setString(1, machineId);
             try (ResultSet row = query.executeQuery()) {
                 if (!row.next()) throw new IllegalArgumentException("目标机器不存在或已被清理");
@@ -1179,6 +1228,7 @@ public final class MonitorHistory {
 
         public final long id;
         public final UUID machineId;
+        public final UUID originalMachineId;
         public final String kind;
         public final String gtReason;
         public final long startedAt;
@@ -1198,7 +1248,10 @@ public final class MonitorHistory {
 
         private Fault(ResultSet row) throws SQLException {
             id = row.getLong("id");
-            machineId = UUID.fromString(row.getString("machine_id"));
+            String current = row.getString("current_id");
+            UUID original = UUID.fromString(row.getString("machine_id"));
+            machineId = current == null ? original : UUID.fromString(current);
+            originalMachineId = current == null ? null : original;
             kind = row.getString("kind");
             gtReason = row.getString("gt_reason");
             startedAt = row.getLong("started_at");
@@ -1239,6 +1292,7 @@ public final class MonitorHistory {
     public static final class StateEvent {
 
         public final long id;
+        public final UUID originalMachineId;
         public final long observedAt;
         public final long runId;
         public final long sequence;
@@ -1255,6 +1309,7 @@ public final class MonitorHistory {
 
         private StateEvent(ResultSet row, Map<String, RecipeSnapshot> templates) throws SQLException {
             id = row.getLong("id");
+            originalMachineId = UUID.fromString(row.getString("machine_id"));
             observedAt = row.getLong("observed_at");
             runId = row.getLong("run_id");
             sequence = row.getLong("sequence");

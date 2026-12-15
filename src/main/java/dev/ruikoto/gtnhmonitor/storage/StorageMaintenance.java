@@ -150,6 +150,13 @@ public final class StorageMaintenance {
     private boolean expire(long historyCut, long dailyCut, long now) throws SQLException {
         long recipeCut = RecipeHistory.maintain(connection, now);
         boolean more = deleteBefore("recipe_gaps", "to_at", Math.min(historyCut, recipeCut));
+        // 长期不停服也定期释放拆除标记。已关联的历史身份不参与这项回收。
+        try (PreparedStatement expire = connection.prepareStatement(
+            "DELETE FROM machine_identity WHERE rowid IN (SELECT rowid FROM machine_identity"
+                + " WHERE reason='REMOVED' AND recorded_at<? LIMIT " + EXPIRE_BATCH + ")")) {
+            expire.setLong(1, now - 30L * SnapshotHistory.DAY);
+            more |= expire.executeUpdate() == EXPIRE_BATCH;
+        }
         more |= deleteBefore("machine_state_events", "observed_at", historyCut);
         more |= deleteBefore("fault_incidents", "ended_at", historyCut);
         // 部分粒度的桶跨越截止时间时保留整桶，网页会标明聚合粒度。
@@ -185,13 +192,20 @@ public final class StorageMaintenance {
     /** 永久清理已移除满 24 小时的机器及其关联外键记录，关闭残留未结故障，并保留历史故障与日汇总。 */
     private List<UUID> purgeRemovedMachines(long cutoff, long now, List<Long> closedIncidents) throws SQLException {
         List<UUID> removed = new ArrayList<>();
+        Set<UUID> retained = new LinkedHashSet<>();
         try (PreparedStatement select = connection.prepareStatement(
-            "SELECT machine_id FROM machines WHERE availability='REMOVED'"
+            "SELECT machine_id,EXISTS(SELECT 1 FROM machine_identity WHERE current_id=machines.machine_id)"
+                + " FROM machines WHERE availability='REMOVED'"
+                + " AND NOT EXISTS (SELECT 1 FROM machine_identity WHERE old_id=machines.machine_id)"
                 + " AND (removed_at<=? OR (removed_at IS NULL AND observed_at<=?)) LIMIT " + MACHINE_BATCH)) {
             select.setLong(1, cutoff);
             select.setLong(2, cutoff);
             try (ResultSet rows = select.executeQuery()) {
-                while (rows.next()) removed.add(UUID.fromString(rows.getString(1)));
+                while (rows.next()) {
+                    UUID id = UUID.fromString(rows.getString(1));
+                    removed.add(id);
+                    if (rows.getBoolean(2)) retained.add(id);
+                }
             }
         }
         if (removed.isEmpty()) return removed;
@@ -214,6 +228,19 @@ public final class StorageMaintenance {
             }
         }
         pruneAlertRulesForRemovedMachines(removed);
+        // 被关联的最终身份仍是历史查询入口。退出实时目录，保留原始快照和关联记录。
+        if (!retained.isEmpty()) {
+            try (PreparedStatement archive = connection.prepareStatement(
+                "INSERT INTO machine_identity(old_id,reason,recorded_at,world_id,dimension,x,y,z,meta_id)"
+                    + " SELECT machine_id,'DISMANTLED',?,world_id,dimension,x,y,z,meta_id FROM machines WHERE machine_id=?")) {
+                for (UUID id : retained) {
+                    archive.setLong(1, now);
+                    archive.setString(2, id.toString());
+                    archive.addBatch();
+                }
+                archive.executeBatch();
+            }
+        }
         String[] childTables = {
             "DELETE FROM machine_labels WHERE machine_id=?",
             "DELETE FROM favorites WHERE machine_id=?",
@@ -230,6 +257,7 @@ public final class StorageMaintenance {
         for (String sql : childTables) {
             try (PreparedStatement delete = connection.prepareStatement(sql)) {
                 for (UUID id : removed) {
+                    if (retained.contains(id)) continue;
                     delete.setString(1, id.toString());
                     delete.addBatch();
                 }

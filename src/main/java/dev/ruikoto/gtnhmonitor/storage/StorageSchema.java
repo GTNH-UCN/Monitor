@@ -1,5 +1,6 @@
 package dev.ruikoto.gtnhmonitor.storage;
 
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -7,11 +8,15 @@ import java.sql.Statement;
 
 final class StorageSchema {
 
-    static final int VERSION = 9;
+    static final int VERSION = 10;
 
     private StorageSchema() {}
 
     static void migrate(Connection connection) throws SQLException {
+        migrate(connection, null);
+    }
+
+    static void migrate(Connection connection, Path database) throws SQLException {
         try (Statement sql = connection.createStatement()) {
             int version;
             try (ResultSet row = sql.executeQuery("PRAGMA user_version")) {
@@ -38,9 +43,33 @@ final class StorageSchema {
                 if (version < 7) versionSeven(sql);
                 if (version < 8) versionEight(sql);
                 if (version < 9) versionNine(sql);
+                if (version < 10) {
+                    versionTen(sql);
+                    if (database != null && version > 0) RemovalEvidence.load(connection, database);
+                    MachineIdentities.reconcile(connection, System.currentTimeMillis());
+                }
                 sql.execute("PRAGMA user_version=" + VERSION);
             });
         }
+    }
+
+    private static void versionTen(Statement sql) throws SQLException {
+        // 保留原机器及其历史外键。current_id 直接指向最终身份，NULL 表示独立归档。
+        sql.execute("CREATE TABLE IF NOT EXISTS machine_identity(old_id TEXT PRIMARY KEY NOT NULL,"
+            + " current_id TEXT CHECK(current_id<>old_id),reason TEXT NOT NULL,recorded_at INTEGER NOT NULL,"
+            + " world_id TEXT NOT NULL,dimension INTEGER NOT NULL,x INTEGER NOT NULL,y INTEGER NOT NULL,"
+            + " z INTEGER NOT NULL,meta_id INTEGER NOT NULL,run_id INTEGER,sequence INTEGER)");
+        sql.execute("CREATE INDEX IF NOT EXISTS machine_identity_current ON machine_identity(current_id)");
+        sql.execute("CREATE INDEX IF NOT EXISTS machines_position ON machines(world_id,dimension,x,y,z)");
+        sql.execute("CREATE INDEX IF NOT EXISTS identity_removal_age ON machine_identity(recorded_at) WHERE reason='REMOVED'");
+        sql.execute("CREATE INDEX IF NOT EXISTS identity_removal_position"
+            + " ON machine_identity(world_id,dimension,x,y,z,run_id,sequence) WHERE reason='REMOVED'");
+        // 拆除顺序必须随标记保留，仅凭 UUID 无法区分同一位置的前后两台机器。
+        sql.execute("CREATE TRIGGER IF NOT EXISTS machine_identity_removed AFTER DELETE ON machines"
+            + " WHEN OLD.availability='REMOVED' BEGIN"
+            + " INSERT INTO machine_identity(old_id,reason,recorded_at,world_id,dimension,x,y,z,meta_id,run_id,sequence)"
+            + " VALUES(OLD.machine_id,'REMOVED',coalesce(OLD.removed_at,OLD.observed_at),"
+            + " OLD.world_id,OLD.dimension,OLD.x,OLD.y,OLD.z,OLD.meta_id,OLD.run_id,OLD.sequence) ON CONFLICT(old_id) DO NOTHING; END");
     }
 
     private static void versionNine(Statement sql) throws SQLException {
