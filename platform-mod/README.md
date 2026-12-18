@@ -20,6 +20,17 @@ protocol/build/install/gtnh-platform-game-protocol/bin/gtnh-platform-game-protoc
 
 临时测试入口如要求凭据，可在测试进程环境中提供 `GTNH_GAME_TEST_BEARER` 或 `GTNH_GAME_TEST_START_PROOF`。HTTPS 回放采用独立 PKCS12 信任库和客户端密钥库，由 `GTNH_GAME_TEST_TRUSTSTORE`、`GTNH_GAME_TEST_KEYSTORE`、`GTNH_GAME_TEST_TRUST_PASSWORD`、`GTNH_GAME_TEST_KEY_PASSWORD` 指定。回放工具报告状态和批次压缩字节数，数据库断言由接收端的集成套件执行。
 
+## AE 本机跨进程模拟
+
+在当前目录运行 `../gradlew -p simulator --offline test installDist`。使用上文的本机 mTLS 证书配置，在已开启模拟器的测试 Portal 中确认合成预演后运行下列命令。
+
+```bash
+simulator/build/install/gtnh-platform-game-simulator/bin/gtnh-platform-game-simulator \
+  https://127.0.0.1:18140 /path/to/fixture.json /path/to/isolated-journal store
+```
+
+测试夹具根据已知的模拟网格、在线权限及网页已确认订单独立准备。模拟器校验服务签发的许可与夹具完整相符，再消费执行意图。`accept` 仅报告接受，`store` 依次报告接受、完成和入库，`lose-receipt` 模拟提交后结果未知。命令只接受本机 HTTPS 地址，输出领取结果、模拟调用次数和作业标识。复用同一对账目录时保留已经消费的执行意图。
+
 ## 游戏端范围
 
 启用采集需同时配置 `GTNH_PLATFORM_OBSERVATION=true`、`GTNH_PLATFORM_SERVER_ID`、`GTNH_PLATFORM_WORLD_ID`、`GTNH_PLATFORM_GAME_BUILD`、`GTNH_PLATFORM_GAME_ORIGIN`、`GTNH_PLATFORM_START_PROOF`，以及 `GTNH_PLATFORM_TRUSTSTORE`、`GTNH_PLATFORM_KEYSTORE`、`GTNH_PLATFORM_TRUST_PASSWORD` 和 `GTNH_PLATFORM_KEY_PASSWORD`。更换启动批次需要配置 `GTNH_PLATFORM_PREVIOUS_BOOT`。启动证明和密钥材料应由受保护的运行环境注入。

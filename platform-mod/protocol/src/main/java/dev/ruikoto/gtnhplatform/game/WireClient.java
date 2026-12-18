@@ -25,12 +25,19 @@ public final class WireClient implements CaptureSender.Transport {
 
     public enum Route {
         HELLO("hello"), BATCHES("batches"), IDENTITIES("identities"),
-        BINDING_REPORT("bindings/minecraft/report"), CONTROL_POLL("control/poll"), CONTROL_RESULT("control/result");
+        BINDING_REPORT("bindings/minecraft/report"), CONTROL_POLL("control/poll"), CONTROL_RESULT("control/result"),
+        LOCAL_AE_CLAIM("ae/claim", true), LOCAL_AE_RESULT("ae/result", true);
 
         final String path;
+        final boolean replayOnly;
 
         Route(String path) {
+            this(path, false);
+        }
+
+        Route(String path, boolean replayOnly) {
             this.path = path;
+            this.replayOnly = replayOnly;
         }
     }
 
@@ -50,6 +57,7 @@ public final class WireClient implements CaptureSender.Transport {
     private final URI origin;
     private final SSLSocketFactory tls;
     private final String localToken;
+    private final boolean replay;
 
     private WireClient(URI target, SSLSocketFactory tls, String localToken, boolean replay) {
         String scheme = target.getScheme();
@@ -71,6 +79,7 @@ public final class WireClient implements CaptureSender.Transport {
         this.origin = target;
         this.tls = tls;
         this.localToken = localToken;
+        this.replay = replay;
     }
 
     public static WireClient forMod(URI origin, Path trustStore, char[] trustPassword, Path keyStore, char[] keyPassword)
@@ -104,6 +113,9 @@ public final class WireClient implements CaptureSender.Transport {
 
     @Override
     public Response post(Route route, byte[] json, boolean gzip) throws IOException {
+        if (route.replayOnly && (!replay || !"https".equals(origin.getScheme()))) {
+            throw new IllegalArgumentException("AE 模拟路由仅可通过本机 HTTPS 回放调用");
+        }
         byte[] payload = gzip ? gzip(json) : json;
         HttpURLConnection connection = (HttpURLConnection) origin.resolve("/game/v1/" + route.path).toURL()
             .openConnection(Proxy.NO_PROXY);

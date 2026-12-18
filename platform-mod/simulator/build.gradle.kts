@@ -1,5 +1,5 @@
 plugins {
-    java
+    application
 }
 
 version = "0.1.0"
@@ -9,8 +9,14 @@ repositories {
 }
 
 dependencies {
+    implementation("dev.ruikoto.gtnhplatform:game-protocol:0.1.0")
+    implementation("com.google.code.gson:gson:2.13.2")
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.3")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.10.3")
+}
+
+application {
+    mainClass = "dev.ruikoto.gtnhplatform.game.SimulatedAeReplayMain"
 }
 
 dependencyLocking {

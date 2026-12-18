@@ -11,10 +11,13 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import com.sun.net.httpserver.HttpServer;
 
@@ -72,5 +75,22 @@ final class WireClientTest {
         }) {
             assertThrows(IllegalArgumentException.class, () -> WireClient.forReplay(URI.create(url), null, null));
         }
+    }
+
+    @Test
+    void aeReplayRoutesRejectPlainHttpAndTheProductionClient(@TempDir Path directory) throws Exception {
+        WireClient plain = WireClient.forReplay(URI.create("http://127.0.0.1:18140"), null, null);
+        assertThrows(IllegalArgumentException.class, () -> plain.post(WireClient.Route.LOCAL_AE_CLAIM, new byte[0], false));
+
+        Path storeFile = directory.resolve("empty.p12");
+        char[] password = "fixture-only".toCharArray();
+        KeyStore store = KeyStore.getInstance("PKCS12");
+        store.load(null, password);
+        try (OutputStream stream = Files.newOutputStream(storeFile)) {
+            store.store(stream, password);
+        }
+        WireClient production = WireClient.forMod(URI.create("https://game.invalid:18140"), storeFile, password, storeFile, password);
+        assertThrows(IllegalArgumentException.class,
+            () -> production.post(WireClient.Route.LOCAL_AE_RESULT, new byte[0], false));
     }
 }
