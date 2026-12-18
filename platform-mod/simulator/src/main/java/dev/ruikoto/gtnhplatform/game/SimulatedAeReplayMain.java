@@ -33,7 +33,7 @@ public final class SimulatedAeReplayMain {
     private SimulatedAeReplayMain() {}
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4 || !Set.of("accept", "store", "lose-receipt").contains(args[3])) {
+        if (args.length != 4 || !Set.of("accept", "store", "lose-receipt", "disconnect-after-submit").contains(args[3])) {
             throw new IllegalArgumentException("需要本机 HTTPS 源、夹具 JSON、对账目录及模拟方式");
         }
         URI origin = URI.create(args[0]);
@@ -80,6 +80,10 @@ public final class SimulatedAeReplayMain {
         simulator.preview(expected);
         Result outcome = simulator.execute(work,
             "lose-receipt".equals(mode) ? Interruption.SUBMITTED_WITHOUT_RECEIPT : Interruption.NONE);
+        if ("disconnect-after-submit".equals(mode)) {
+            summary("claimed", outcome, simulator.submissions());
+            return;
+        }
         report(wire, work, outcome);
         if ("store".equals(mode) && outcome.state() == State.ACCEPTED) {
             report(wire, work, simulator.observe(work, true, false));
