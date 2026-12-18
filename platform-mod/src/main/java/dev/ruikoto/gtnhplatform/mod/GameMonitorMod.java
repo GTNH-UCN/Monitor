@@ -22,6 +22,7 @@ import dev.ruikoto.gtnhplatform.game.WireClient;
 import gregtech.api.metatileentity.implementations.MTEBasicMachine;
 import gregtech.api.metatileentity.implementations.MTEMultiBlockBase;
 import gregtech.api.util.GTRecipe;
+import net.minecraft.world.World;
 import net.minecraftforge.common.MinecraftForge;
 
 @Mod(modid = GameMonitorMod.ID, name = "GTNH Platform Monitor", version = "0.1.0", acceptableRemoteVersions = "*",
@@ -109,6 +110,12 @@ public final class GameMonitorMod {
     public static boolean observingMachines() {
         ForgeObserver current = activeObserver;
         return current != null && current.onGameThread();
+    }
+
+    /** 暂存采掘前的只读证据。返回的回调只在同一次原版采掘成功后调用。 */
+    public static Runnable capturePlayerHarvest(World world, int x, int y, int z) {
+        ForgeObserver current = activeObserver;
+        return current == null ? null : current.capturePlayerHarvest(world, x, y, z);
     }
 
     /** 接收 GT 单方块的成功提交与同一次调用捕获的配方，空配方记作缺口。 */

@@ -1,6 +1,8 @@
 package dev.ruikoto.gtnhplatform.mod;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -11,9 +13,12 @@ import java.util.UUID;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import net.minecraft.init.Blocks;
 import net.minecraft.tileentity.TileEntity;
+import net.minecraft.world.ChunkCoordIntPair;
 import net.minecraft.world.World;
 import net.minecraft.world.WorldServer;
+import net.minecraft.world.chunk.Chunk;
 import net.minecraftforge.common.DimensionManager;
 import net.minecraftforge.event.world.ChunkEvent;
 import net.minecraftforge.event.world.WorldEvent;
@@ -61,7 +66,8 @@ final class ForgeObserver {
     private static final int RECIPES_PER_FRAME = 512;
     private static final int TEMPLATES_PER_FRAME = 64;
     private static final int UNLOAD_SCAN_PER_TICK = 128;
-    private static final int UNLOADS_PER_FRAME = 512;
+    private static final int UNAVAILABLE_PER_FRAME = 512;
+    private static final int MAX_PENDING_HARVESTS = 128;
     private static final int MAX_EVENTS = 4096;
     private static final int MAX_DIRECTORY = 2048;
     private static final int MAX_COVERAGE = 2048;
@@ -72,7 +78,8 @@ final class ForgeObserver {
     private final Map<Integer, Unload> worldEpochs = new HashMap<>();
     private final Map<UUID, Observation> tracked = new HashMap<>();
     private final List<UUID> trackedOrder = new ArrayList<>();
-    private final List<Observation> unloads = new ArrayList<>();
+    private final List<Observation> unavailable = new ArrayList<>();
+    private final Deque<Harvest> harvests = new ArrayDeque<>();
     private final BasicDrainFaults basicFaults = new BasicDrainFaults();
     private final RecipeBoundaries recipeBoundaries = new RecipeBoundaries();
     private final List<Coverage> coverage = new ArrayList<>();
@@ -88,7 +95,7 @@ final class ForgeObserver {
     private int recipeCount;
     private boolean missingIdentity;
     private boolean eventOverflow;
-    private boolean faultUnavailable;
+    private boolean sourceUnavailable;
     private boolean templateUnavailable;
     private long lastHookWarning;
     private long observedDroppedFrames;
@@ -111,7 +118,8 @@ final class ForgeObserver {
         } else {
             WorldServer[] worlds = DimensionManager.getWorlds();
             long stop = System.nanoTime() + MAX_SCAN_NANOS;
-            scanUnloaded(identities, stop);
+            confirmHarvests(stop);
+            scanUnavailable(identities, stop);
             int worldCount = worlds.length;
             for (int i = 0; i < worldCount && System.nanoTime() < stop; i++) {
                 WorldServer world = worlds[Math.floorMod(worldOffset++, worldCount)];
@@ -121,18 +129,18 @@ final class ForgeObserver {
         if (tick % FLUSH_EVERY_TICKS != 0) {
             return;
         }
-        if (!events.isEmpty() || !directory.isEmpty() || missingIdentity || eventOverflow || faultUnavailable
+        if (!events.isEmpty() || !directory.isEmpty() || missingIdentity || eventOverflow || sourceUnavailable
             || templateUnavailable) {
             long gapFrom = tick - FLUSH_EVERY_TICKS + 1;
             List<Gap> gaps = new ArrayList<>(4);
             if (missingIdentity) gaps.add(new Gap(gapFrom, tick + 1, "identity_unavailable"));
             if (eventOverflow) gaps.add(new Gap(gapFrom, tick + 1, "overflow"));
-            if (faultUnavailable) gaps.add(new Gap(gapFrom, tick + 1, "source_unavailable"));
+            if (sourceUnavailable) gaps.add(new Gap(gapFrom, tick + 1, "source_unavailable"));
             if (templateUnavailable) gaps.add(new Gap(gapFrom, tick + 1, "template_unavailable"));
             if (!sender.offer(new Frame(frameFrom, tick + 1, time, coverage, events, gaps, new ArrayList<>(directory.values()),
                 new ArrayList<>(templates.values())))) {
                 basicFaults.rollback(events);
-                for (Observation unloaded : unloads) unloaded.unloadedReported = false;
+                for (Observation observation : unavailable) observation.unavailableReported = false;
                 for (UUID id : directory.keySet()) tracked.get(id).directoryTick = -1;
                 recipeBoundaries.interruptAll();
             } else if (!gaps.isEmpty()) {
@@ -141,14 +149,14 @@ final class ForgeObserver {
         }
         coverage.clear();
         directory.clear();
-        unloads.clear();
+        unavailable.clear();
         events.clear();
         templates.clear();
         faultCount = 0;
         recipeCount = 0;
         missingIdentity = false;
         eventOverflow = false;
-        faultUnavailable = false;
+        sourceUnavailable = false;
         templateUnavailable = false;
         frameFrom = tick + 1;
     }
@@ -160,7 +168,7 @@ final class ForgeObserver {
         try {
             recordBasicDrain(machine.getBaseMetaTileEntity(), success);
         } catch (RuntimeException ex) {
-            faultUnavailable = true;
+            sourceUnavailable = true;
             warnHookFailure("单方块供能事件采集失败，已记录覆盖缺口", ex);
         }
     }
@@ -238,7 +246,7 @@ final class ForgeObserver {
         Unload worldEpoch = worldEpochs.get(prior.identity.dimension);
         long lastLoaded = commitTick - prior.tick <= COVERAGE_MAX_TICKS
             && prior.chunkEpoch == chunkEpoch && prior.worldEpoch == worldEpoch
-            && !missingIdentity && !eventOverflow && !faultUnavailable && !templateUnavailable ? prior.tick : -1;
+            && !missingIdentity && !eventOverflow && !sourceUnavailable && !templateUnavailable ? prior.tick : -1;
         boolean boundary = recipeBoundaries.commit(id, template.templateId, parallels, commitTick, time, lastLoaded,
             chunkEpoch, worldEpoch);
         events.add(new Recipe(id, ++sequence, commitTick, time, template.templateId, parallels, boundary));
@@ -285,12 +293,96 @@ final class ForgeObserver {
         Observation prior = tracked.get(id);
         RestoredIdentities identities = sender.identities();
         String model = "gregtech." + tile.getMetaTileID();
-        return prior != null && !prior.conflict && identities != null && prior.matches(dimension, tile, model)
+        return prior != null && !prior.conflict && prior.removedTick < 0 && identities != null
+            && prior.matches(dimension, tile, model)
             && !identities.conflicts(id, dimension, tile.xCoord, tile.yCoord, tile.zCoord, model);
     }
 
     private static UUID existingId(BaseMetaTileEntity tile) {
         return tile instanceof ExistingMachineId ? ((ExistingMachineId) tile).gtnhplatform$existingMachineId() : null;
+    }
+
+    Runnable capturePlayerHarvest(World world, int x, int y, int z) {
+        if (!onGameThread() || !(world instanceof WorldServer) || y < 0 || y > 255) return null;
+        try {
+            WorldServer serverWorld = (WorldServer) world;
+            int dimension = world.provider.dimensionId;
+            Chunk chunk = loadedChunk(serverWorld, x >> 4, z >> 4);
+            if (chunk == null) return null;
+            net.minecraft.world.ChunkPosition position = new net.minecraft.world.ChunkPosition(x & 15, y, z & 15);
+            Object cached = chunk.chunkTileEntityMap.get(position);
+            if (!(cached instanceof BaseMetaTileEntity)) return null;
+            BaseMetaTileEntity tile = (BaseMetaTileEntity) cached;
+            UUID id = existingId(tile);
+            if (tile.isInvalid() || id == null || !trustedObservation(id, tile, dimension)) return null;
+            Observation prior = tracked.get(id);
+            if (prior.identity.x != x || prior.identity.y != y || prior.identity.z != z
+                || !sameLoad(prior, serverWorld, chunk)) return null;
+            return () -> successfulHarvest(prior, serverWorld, chunk, position, tile);
+        } catch (RuntimeException ex) {
+            sourceUnavailable = true;
+            warnHookFailure("拆机证据采集失败，已记录覆盖缺口", ex);
+            return null;
+        }
+    }
+
+    private void successfulHarvest(Observation prior, WorldServer world, Chunk chunk,
+        net.minecraft.world.ChunkPosition position, BaseMetaTileEntity tile) {
+        try {
+            if (harvests.size() == MAX_PENDING_HARVESTS) {
+                eventOverflow = true;
+            } else if (sameLoad(prior, world, chunk) && emptyPosition(chunk, position)) {
+                harvests.addLast(new Harvest(prior, world, chunk, position, tile, tick + 2,
+                    System.currentTimeMillis()));
+            }
+        } catch (RuntimeException ex) {
+            sourceUnavailable = true;
+            warnHookFailure("拆机证据采集失败，已记录覆盖缺口", ex);
+        }
+    }
+
+    private void confirmHarvests(long stop) {
+        while (!harvests.isEmpty() && harvests.peekFirst().confirmTick <= tick && System.nanoTime() < stop) {
+            Harvest harvest = harvests.removeFirst();
+            if (harvest.confirmTick != tick) {
+                eventOverflow = true;
+                continue;
+            }
+            try {
+                Observation prior = harvest.prior;
+                DirectoryEntry identity = prior.identity;
+                UUID id = identity.machineId;
+                boolean sameLoad = sameLoad(prior, harvest.world, harvest.chunk);
+                if (tracked.get(id) == prior && trustedObservation(id, harvest.tile, identity.dimension)
+                    && ObservationLifecycle.confirmedRemoval(sameLoad, harvest.tile.isInvalid(),
+                        sameLoad && emptyPosition(harvest.chunk, harvest.position), id.equals(existingId(harvest.tile)))) {
+                    prior.removedTick = tick - 1;
+                    prior.removedAt = harvest.observedAt;
+                    prior.unavailableReported = false;
+                    recipeBoundaries.interrupt(id);
+                }
+            } catch (RuntimeException ex) {
+                sourceUnavailable = true;
+                warnHookFailure("拆机证据确认失败，已记录覆盖缺口", ex);
+            }
+        }
+    }
+
+    private boolean sameLoad(Observation prior, WorldServer world, Chunk chunk) {
+        return DimensionManager.getWorld(prior.identity.dimension) == world
+            && chunkEpochs.get(prior.chunk) == prior.chunkEpoch && worldEpochs.get(prior.identity.dimension) == prior.worldEpoch
+            && loadedChunk(world, prior.chunk.x, prior.chunk.z) == chunk;
+    }
+
+    private static Chunk loadedChunk(WorldServer world, int x, int z) {
+        // World/getTileEntity 和普通区块访问可能加载区块或创建方块实体。
+        Chunk chunk = (Chunk) world.theChunkProviderServer.loadedChunkHashMap.getValueByKey(ChunkCoordIntPair.chunkXZ2Int(x, z));
+        return chunk != null && chunk.isChunkLoaded ? chunk : null;
+    }
+
+    private static boolean emptyPosition(Chunk chunk, net.minecraft.world.ChunkPosition position) {
+        return chunk.getBlock(position.chunkPosX, position.chunkPosY, position.chunkPosZ) == Blocks.air
+            && !chunk.chunkTileEntityMap.containsKey(position);
     }
 
     @SubscribeEvent
@@ -311,33 +403,37 @@ final class ForgeObserver {
         }
     }
 
-    private void scanUnloaded(RestoredIdentities identities, long stop) {
+    private void scanUnavailable(RestoredIdentities identities, long stop) {
         int budget = Math.min(UNLOAD_SCAN_PER_TICK, trackedOrder.size());
-        for (int count = 0; count < budget && unloads.size() < UNLOADS_PER_FRAME && System.nanoTime() < stop; count++) {
+        for (int count = 0; count < budget && unavailable.size() < UNAVAILABLE_PER_FRAME && System.nanoTime() < stop; count++) {
             Observation prior = tracked.get(trackedOrder.get(unloadOffset));
             unloadOffset = (unloadOffset + 1) % trackedOrder.size();
-            if (!prior.conflict) reportUnload(prior, identities);
+            if (!prior.conflict) reportUnavailable(prior, identities);
         }
     }
 
-    private boolean reportUnload(Observation prior, RestoredIdentities identities) {
-        if (prior.unloadedReported) return true;
+    private boolean reportUnavailable(Observation prior, RestoredIdentities identities) {
+        if (prior.unavailableReported) return true;
         DirectoryEntry identity = prior.identity;
-        Unload evidence = ObservationLifecycle.pendingUnload(prior.chunkEpoch, prior.worldEpoch,
+        boolean removed = prior.removedTick >= 0;
+        Unload unload = removed ? null : ObservationLifecycle.pendingUnload(prior.chunkEpoch, prior.worldEpoch,
             chunkEpochs.get(prior.chunk), worldEpochs.get(identity.dimension));
-        if (evidence == null) return true;
-        if (evidence.tick > tick || unloads.size() == UNLOADS_PER_FRAME || events.size() == MAX_EVENTS) return false;
+        if (!removed && unload == null) return true;
+        long evidenceTick = removed ? prior.removedTick : unload.tick;
+        long observedAt = removed ? prior.removedAt : unload.observedAt;
+        if (evidenceTick > tick || unavailable.size() == UNAVAILABLE_PER_FRAME || events.size() == MAX_EVENTS) return false;
         if (identities.conflicts(identity.machineId, identity.dimension, identity.x, identity.y, identity.z, identity.modelId)) {
             missingIdentity = true;
             return false;
         }
-        events.add(new Snapshot(identity.machineId, ++sequence, evidence.tick, evidence.observedAt, Availability.UNLOADED,
-            Activity.UNKNOWN, EnergyKind.UNKNOWN, null, null, 0, 0, null, null));
-        recipeBoundaries.unload(identity.machineId, evidence.tick);
-        frameFrom = Math.min(frameFrom, evidence.tick);
-        prior.unloadedReported = true;
-        unloads.add(prior);
-        if (queueDirectory(identity)) prior.directoryTick = tick;
+        if (!queueDirectory(identity)) return false;
+        events.add(ObservationLifecycle.unavailableSnapshot(identity.machineId, ++sequence, evidenceTick, observedAt,
+            removed ? Availability.REMOVED : Availability.UNLOADED));
+        if (!removed) recipeBoundaries.unload(identity.machineId, evidenceTick);
+        frameFrom = Math.min(frameFrom, evidenceTick);
+        prior.unavailableReported = true;
+        prior.directoryTick = tick;
+        unavailable.add(prior);
         return true;
     }
 
@@ -380,6 +476,10 @@ final class ForgeObserver {
             return;
         }
         Observation prior = tracked.get(id);
+        if (prior != null && prior.removedTick >= 0) {
+            missingIdentity = true;
+            return;
+        }
         if (prior == null && tracked.size() >= MAX_TRACKED) {
             missingIdentity = true;
             return;
@@ -393,7 +493,7 @@ final class ForgeObserver {
         }
         boolean conflict = identities.conflicts(id, dimension, tile.xCoord, tile.yCoord, tile.zCoord, model)
             || prior != null && !prior.matches(dimension, tile, model);
-        if (prior != null && !conflict && !reportUnload(prior, identities)) {
+        if (prior != null && !conflict && !reportUnavailable(prior, identities)) {
             return;
         }
         if (!conflict && events.size() == MAX_EVENTS) {
@@ -509,7 +609,9 @@ final class ForgeObserver {
         final Unload worldEpoch;
         final boolean conflict;
         long directoryTick;
-        boolean unloadedReported;
+        boolean unavailableReported;
+        long removedTick = -1;
+        long removedAt;
 
         Observation(DirectoryEntry identity, ChunkPosition chunk, long tick, Unload chunkEpoch, Unload worldEpoch,
             long directoryTick, boolean conflict) {
@@ -525,6 +627,27 @@ final class ForgeObserver {
         boolean matches(int dimension, BaseMetaTileEntity tile, String model) {
             return identity.dimension == dimension && identity.x == tile.xCoord && identity.y == tile.yCoord
                 && identity.z == tile.zCoord && identity.modelId.equals(model);
+        }
+    }
+
+    private static final class Harvest {
+        final Observation prior;
+        final WorldServer world;
+        final Chunk chunk;
+        final net.minecraft.world.ChunkPosition position;
+        final BaseMetaTileEntity tile;
+        final long confirmTick;
+        final long observedAt;
+
+        Harvest(Observation prior, WorldServer world, Chunk chunk, net.minecraft.world.ChunkPosition position,
+            BaseMetaTileEntity tile, long confirmTick, long observedAt) {
+            this.prior = prior;
+            this.world = world;
+            this.chunk = chunk;
+            this.position = position;
+            this.tile = tile;
+            this.confirmTick = confirmTick;
+            this.observedAt = observedAt;
         }
     }
 }

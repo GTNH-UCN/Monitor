@@ -1,5 +1,12 @@
 package dev.ruikoto.gtnhplatform.game;
 
+import java.util.UUID;
+
+import dev.ruikoto.gtnhplatform.game.GameProtocol.Activity;
+import dev.ruikoto.gtnhplatform.game.GameProtocol.Availability;
+import dev.ruikoto.gtnhplatform.game.GameProtocol.EnergyKind;
+import dev.ruikoto.gtnhplatform.game.GameProtocol.Snapshot;
+
 /** 已观察到的方块加载边界与目录刷新周期。 */
 public final class ObservationLifecycle {
 
@@ -29,5 +36,16 @@ public final class ObservationLifecycle {
     /** 首次、被队列拒绝或达到周期时随采样重发目录。 */
     public static boolean directoryDue(long lastQueued, long tick) {
         return lastQueued < 0 || tick - lastQueued >= DIRECTORY_REFRESH_TICKS;
+    }
+
+    /** 玩家采掘成功后，原加载区间内失效且已腾空的已知机器可以确认拆除。 */
+    public static boolean confirmedRemoval(boolean sameLoad, boolean invalidated, boolean empty, boolean sameId) {
+        return sameLoad && invalidated && empty && sameId;
+    }
+
+    /** 失去可用性的机器采用事件发生时刻，功率与控制状态均未知。 */
+    public static Snapshot unavailableSnapshot(UUID machine, long sequence, long tick, long time, Availability availability) {
+        return new Snapshot(machine, sequence, tick, time, availability, Activity.UNKNOWN,
+            EnergyKind.UNKNOWN, null, null, 0, 0, null, null);
     }
 }
