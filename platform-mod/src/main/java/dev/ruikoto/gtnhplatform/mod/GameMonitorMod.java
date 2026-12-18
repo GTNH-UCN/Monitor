@@ -15,6 +15,7 @@ import cpw.mods.fml.common.event.FMLServerStartedEvent;
 import cpw.mods.fml.common.event.FMLServerStartingEvent;
 import cpw.mods.fml.common.event.FMLServerStoppingEvent;
 import cpw.mods.fml.relauncher.Side;
+import dev.ruikoto.gtnhplatform.game.AeReadSender;
 import dev.ruikoto.gtnhplatform.game.BindingReporter;
 import dev.ruikoto.gtnhplatform.game.CaptureSender;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Source;
@@ -22,6 +23,7 @@ import dev.ruikoto.gtnhplatform.game.WireClient;
 import gregtech.api.metatileentity.implementations.MTEBasicMachine;
 import gregtech.api.metatileentity.implementations.MTEMultiBlockBase;
 import gregtech.api.util.GTRecipe;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.World;
 import net.minecraftforge.common.MinecraftForge;
 
@@ -34,6 +36,8 @@ public final class GameMonitorMod {
     private static volatile ForgeObserver activeObserver;
     private ForgeObserver observer;
     private CaptureSender sender;
+    private AeReadSender aeSender;
+    private ForgeAeSnapshot aeObserver;
     private BindingReporter bindingReporter;
     private PlatformBindingCommand bindingCommand;
 
@@ -70,6 +74,7 @@ public final class GameMonitorMod {
             FMLCommonHandler.instance().bus().register(observer);
             MinecraftForge.EVENT_BUS.register(observer);
             activeObserver = observer;
+            startAeRead(source, wire, capture);
         } catch (IOException | GeneralSecurityException | IllegalArgumentException ex) {
             LOG.error("无法启动游戏采集，请检查启动证明、采集地址和证书配置（{}）", ex.getClass().getSimpleName());
         }
@@ -78,6 +83,14 @@ public final class GameMonitorMod {
     @Mod.EventHandler
     public void stop(FMLServerStoppingEvent event) {
         activeObserver = null;
+        if (aeObserver != null) {
+            FMLCommonHandler.instance().bus().unregister(aeObserver);
+            aeObserver = null;
+        }
+        if (aeSender != null) {
+            aeSender.close();
+            aeSender = null;
+        }
         if (bindingCommand != null) {
             FMLCommonHandler.instance().bus().unregister(bindingCommand);
             bindingCommand.stop();
@@ -131,6 +144,27 @@ public final class GameMonitorMod {
         ForgeObserver current = activeObserver;
         if (current != null) {
             current.observeMultiRecipe(machine, recipe, parallels);
+        }
+    }
+
+    private void startAeRead(Source source, WireClient wire, CaptureSender capture) {
+        String config = System.getenv("GTNH_PLATFORM_AE_READ_CONFIG");
+        if (config == null || config.isEmpty()) return;
+        MinecraftServer server = MinecraftServer.getServer();
+        if (!MonitorLateMixins.supportedAe() || server == null || !server.isServerInOnlineMode()) {
+            LOG.warn("AE 库存读取需要已核验的 AE2 版本及在线模式，已停用");
+            return;
+        }
+        try {
+            aeSender = new AeReadSender(source, Paths.get(config), wire, capture::connected, LOG::warn);
+            aeObserver = new ForgeAeSnapshot(server, aeSender, LOG);
+            FMLCommonHandler.instance().bus().register(aeObserver);
+            LOG.info("AE 读适配器等候当前启动的本机许可，bootId={}", source.bootId);
+        } catch (RuntimeException | LinkageError failure) {
+            if (aeSender != null) aeSender.close();
+            aeSender = null;
+            aeObserver = null;
+            LOG.warn("当前 AE2 ABI 或读配置不适用，库存读取已停用 ({})", failure.getClass().getSimpleName());
         }
     }
 

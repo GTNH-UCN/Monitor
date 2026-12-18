@@ -14,7 +14,7 @@ import dev.ruikoto.gtnhplatform.game.GameProtocol.Source;
 /** 核对已给出的可信库存证据，不获取网络权限或读取游戏状态。 */
 public final class AeInventoryRead {
 
-    private static final long MAX_AGE_MILLIS = 60_000;
+    private static final long MAX_AGE_MILLIS = 15_000;
     private static final UUID EMPTY_UUID = new UUID(0, 0);
     private static final Pattern TAG_DIGEST = Pattern.compile("[0-9a-f]{64}");
     private final boolean enabled;
@@ -47,7 +47,7 @@ public final class AeInventoryRead {
             this.generation = generation;
         }
 
-        private boolean matches(Network other) {
+        boolean matches(Network other) {
             return registeredId.equals(other.registeredId) && accessPoint.equals(other.accessPoint)
                 && gridId.equals(other.gridId) && generation == other.generation
                 && source.serverId.equals(other.source.serverId) && source.worldId.equals(other.source.worldId)
@@ -82,8 +82,13 @@ public final class AeInventoryRead {
         public final Integer metadata;
         public final String nbtSha256;
         public final long quantity;
+        public final boolean craftable;
 
         public Entry(String registryId, Unit unit, Integer metadata, String nbtSha256, long quantity) {
+            this(registryId, unit, metadata, nbtSha256, quantity, false);
+        }
+
+        public Entry(String registryId, Unit unit, Integer metadata, String nbtSha256, long quantity, boolean craftable) {
             this.registryId = requireText(registryId);
             this.unit = Objects.requireNonNull(unit);
             if ((unit == Unit.ITEM) != (metadata != null) || quantity < 0
@@ -93,6 +98,7 @@ public final class AeInventoryRead {
             this.metadata = metadata;
             this.nbtSha256 = nbtSha256;
             this.quantity = quantity;
+            this.craftable = craftable;
         }
     }
 
@@ -121,7 +127,7 @@ public final class AeInventoryRead {
         if (!enabled || current == null || grant == null || snapshot == null || now < grant.issuedAt
             || now >= grant.expiresAt || !grant.player.equals(onlinePlayer) || !current.matches(grant.network)
             || !current.matches(snapshot.network) || !snapshot.complete || snapshot.observedAt > now
-            || now - snapshot.observedAt > MAX_AGE_MILLIS || observedGridId == null) {
+            || now - snapshot.observedAt >= MAX_AGE_MILLIS || observedGridId == null) {
             return Optional.empty();
         }
         return current.gridId.equals(observedGridId.get()) ? Optional.of(snapshot) : Optional.empty();

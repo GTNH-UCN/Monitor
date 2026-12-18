@@ -374,7 +374,8 @@ final class ForgeObserver {
             && loadedChunk(world, prior.chunk.x, prior.chunk.z) == chunk;
     }
 
-    private static Chunk loadedChunk(WorldServer world, int x, int z) {
+    /** 仅检查原有区块缓存，供同游戏线程的读取使用。 */
+    static Chunk loadedChunk(WorldServer world, int x, int z) {
         // World/getTileEntity 和普通区块访问可能加载区块或创建方块实体。
         Chunk chunk = (Chunk) world.theChunkProviderServer.loadedChunkHashMap.getValueByKey(ChunkCoordIntPair.chunkXZ2Int(x, z));
         return chunk != null && chunk.isChunkLoaded ? chunk : null;

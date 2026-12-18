@@ -26,6 +26,7 @@ public final class WireClient implements CaptureSender.Transport {
     public enum Route {
         HELLO("hello"), BATCHES("batches"), IDENTITIES("identities"),
         BINDING_REPORT("bindings/minecraft/report"), CONTROL_POLL("control/poll"), CONTROL_RESULT("control/result"),
+        AE_READ_SNAPSHOT("ae/read/snapshot"),
         LOCAL_AE_CLAIM("ae/claim", true), LOCAL_AE_RESULT("ae/result", true);
 
         final String path;

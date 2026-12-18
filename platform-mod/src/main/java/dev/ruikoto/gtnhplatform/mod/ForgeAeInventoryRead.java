@@ -10,7 +10,7 @@ import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Grant;
 import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Network;
 import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Snapshot;
 
-/** AE2 ABI 入口，仅接受调用方已观察的网格。正式 Mod 当前未安装此入口。 */
+/** AE2 ABI 入口，仅接受已启用的快照采集器观察到的现有网格。 */
 public final class ForgeAeInventoryRead {
 
     private final Thread gameThread = Thread.currentThread();

@@ -74,7 +74,7 @@ final class AeInventoryReadTest {
     @Test
     void requiresCompleteFreshAndActuallyObservedEvidence() {
         Snapshot incomplete = new Snapshot(CURRENT, TIME, false, Collections.emptyList());
-        Snapshot old = new Snapshot(CURRENT, TIME - 60_001, true, Collections.emptyList());
+        Snapshot old = new Snapshot(CURRENT, TIME - 15_000, true, Collections.emptyList());
         Snapshot future = new Snapshot(CURRENT, TIME + 1, true, Collections.emptyList());
         assertFalse(enabled.read(CURRENT, PLAYER, ALLOWED, null, TIME, UNEXPECTED_GRID_READ).isPresent());
         assertFalse(enabled.read(CURRENT, PLAYER, ALLOWED, incomplete, TIME, UNEXPECTED_GRID_READ).isPresent());
@@ -85,7 +85,7 @@ final class AeInventoryReadTest {
         assertFalse(enabled.read(CURRENT, PLAYER, ALLOWED, FRESH, TIME, () -> OTHER).isPresent());
 
         AtomicInteger reads = new AtomicInteger();
-        Snapshot freshLimit = new Snapshot(CURRENT, TIME - 60_000, true, Collections.emptyList());
+        Snapshot freshLimit = new Snapshot(CURRENT, TIME - 14_999, true, Collections.emptyList());
         assertSame(freshLimit, enabled.read(CURRENT, PLAYER, ALLOWED, freshLimit, TIME, () -> {
             reads.incrementAndGet();
             return GRID;
