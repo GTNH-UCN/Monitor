@@ -33,6 +33,8 @@ import dev.ruikoto.gtnhplatform.game.GameProtocol.Frame;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Gap;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Recipe;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Snapshot;
+import dev.ruikoto.gtnhplatform.game.ObservationLifecycle;
+import dev.ruikoto.gtnhplatform.game.ObservationLifecycle.Unload;
 import dev.ruikoto.gtnhplatform.game.RecipeTemplate;
 import dev.ruikoto.gtnhplatform.game.RestoredIdentities;
 import gregtech.api.interfaces.metatileentity.IMetaTileEntity;
@@ -57,21 +59,29 @@ final class ForgeObserver {
     private static final int FAULTS_PER_FRAME = 512;
     private static final int RECIPES_PER_FRAME = 512;
     private static final int TEMPLATES_PER_FRAME = 64;
+    private static final int UNLOAD_SCAN_PER_TICK = 128;
+    private static final int UNLOADS_PER_FRAME = 512;
+    private static final int MAX_EVENTS = 4096;
+    private static final int MAX_DIRECTORY = 2048;
+    private static final int MAX_COVERAGE = 2048;
     private final CaptureSender sender;
     private final Thread gameThread = Thread.currentThread();
     private final Map<Integer, Integer> worldOffsets = new HashMap<>();
-    private final Map<ChunkPosition, Long> chunkEpochs = new HashMap<>();
-    private final Map<Integer, Long> worldEpochs = new HashMap<>();
+    private final Map<ChunkPosition, Unload> chunkEpochs = new HashMap<>();
+    private final Map<Integer, Unload> worldEpochs = new HashMap<>();
     private final Map<UUID, Observation> tracked = new HashMap<>();
+    private final List<UUID> trackedOrder = new ArrayList<>();
+    private final List<Observation> unloads = new ArrayList<>();
     private final BasicDrainFaults basicFaults = new BasicDrainFaults();
     private final List<Coverage> coverage = new ArrayList<>();
-    private final List<DirectoryEntry> directory = new ArrayList<>();
+    private final Map<UUID, DirectoryEntry> directory = new LinkedHashMap<>();
     private final List<Event> events = new ArrayList<>();
     private final Map<String, RecipeTemplate> templates = new LinkedHashMap<>();
     private long tick;
     private long sequence;
     private long frameFrom;
     private int worldOffset;
+    private int unloadOffset;
     private int faultCount;
     private int recipeCount;
     private boolean missingIdentity;
@@ -97,6 +107,7 @@ final class ForgeObserver {
         } else {
             WorldServer[] worlds = DimensionManager.getWorlds();
             long stop = System.nanoTime() + MAX_SCAN_NANOS;
+            scanUnloaded(identities, stop);
             int worldCount = worlds.length;
             for (int i = 0; i < worldCount && System.nanoTime() < stop; i++) {
                 WorldServer world = worlds[Math.floorMod(worldOffset++, worldCount)];
@@ -114,13 +125,16 @@ final class ForgeObserver {
             if (eventOverflow) gaps.add(new Gap(gapFrom, tick + 1, "overflow"));
             if (faultUnavailable) gaps.add(new Gap(gapFrom, tick + 1, "source_unavailable"));
             if (templateUnavailable) gaps.add(new Gap(gapFrom, tick + 1, "template_unavailable"));
-            if (!sender.offer(new Frame(frameFrom, tick + 1, time, coverage, events, gaps, directory,
+            if (!sender.offer(new Frame(frameFrom, tick + 1, time, coverage, events, gaps, new ArrayList<>(directory.values()),
                 new ArrayList<>(templates.values())))) {
                 basicFaults.rollback(events);
+                for (Observation unloaded : unloads) unloaded.unloadedReported = false;
+                for (UUID id : directory.keySet()) tracked.get(id).directoryTick = -1;
             }
         }
         coverage.clear();
         directory.clear();
+        unloads.clear();
         events.clear();
         templates.clear();
         faultCount = 0;
@@ -191,7 +205,7 @@ final class ForgeObserver {
             missingIdentity = true;
             return;
         }
-        if (recipeCount == RECIPES_PER_FRAME) {
+        if (recipeCount == RECIPES_PER_FRAME || events.size() == MAX_EVENTS) {
             eventOverflow = true;
             return;
         }
@@ -226,7 +240,7 @@ final class ForgeObserver {
             missingIdentity = true;
             return;
         }
-        if (faultCount == FAULTS_PER_FRAME) {
+        if (faultCount == FAULTS_PER_FRAME || events.size() == MAX_EVENTS) {
             eventOverflow = true;
             return;
         }
@@ -251,20 +265,59 @@ final class ForgeObserver {
 
     @SubscribeEvent
     public void chunkUnloaded(ChunkEvent.Unload event) {
-        if (!event.world.isRemote) {
+        if (!event.world.isRemote && onGameThread()) {
             ChunkPosition key = new ChunkPosition(event.world.provider.dimensionId, event.getChunk().xPosition,
                 event.getChunk().zPosition);
-            chunkEpochs.computeIfPresent(key, (position, epoch) -> epoch + 1);
+            if (chunkEpochs.containsKey(key)) chunkEpochs.put(key, new Unload(tick + 1, System.currentTimeMillis()));
         }
     }
 
     @SubscribeEvent
     public void worldUnloaded(WorldEvent.Unload event) {
-        if (!event.world.isRemote) {
+        if (!event.world.isRemote && onGameThread()) {
             int dimension = event.world.provider.dimensionId;
-            worldEpochs.merge(dimension, 1L, Long::sum);
+            worldEpochs.put(dimension, new Unload(tick + 1, System.currentTimeMillis()));
             worldOffsets.remove(dimension);
         }
+    }
+
+    private void scanUnloaded(RestoredIdentities identities, long stop) {
+        int budget = Math.min(UNLOAD_SCAN_PER_TICK, trackedOrder.size());
+        for (int count = 0; count < budget && unloads.size() < UNLOADS_PER_FRAME && System.nanoTime() < stop; count++) {
+            Observation prior = tracked.get(trackedOrder.get(unloadOffset));
+            unloadOffset = (unloadOffset + 1) % trackedOrder.size();
+            if (!prior.conflict) reportUnload(prior, identities);
+        }
+    }
+
+    private boolean reportUnload(Observation prior, RestoredIdentities identities) {
+        if (prior.unloadedReported) return true;
+        DirectoryEntry identity = prior.identity;
+        Unload evidence = ObservationLifecycle.pendingUnload(prior.chunkEpoch, prior.worldEpoch,
+            chunkEpochs.get(prior.chunk), worldEpochs.get(identity.dimension));
+        if (evidence == null) return true;
+        if (evidence.tick > tick || unloads.size() == UNLOADS_PER_FRAME || events.size() == MAX_EVENTS) return false;
+        if (identities.conflicts(identity.machineId, identity.dimension, identity.x, identity.y, identity.z, identity.modelId)) {
+            missingIdentity = true;
+            return false;
+        }
+        events.add(new Snapshot(identity.machineId, ++sequence, evidence.tick, evidence.observedAt, Availability.UNLOADED,
+            Activity.UNKNOWN, EnergyKind.UNKNOWN, null, null, 0, 0, null, null));
+        frameFrom = Math.min(frameFrom, evidence.tick);
+        prior.unloadedReported = true;
+        unloads.add(prior);
+        if (queueDirectory(identity)) prior.directoryTick = tick;
+        return true;
+    }
+
+    private boolean queueDirectory(DirectoryEntry identity) {
+        if (directory.size() == MAX_DIRECTORY && !directory.containsKey(identity.machineId)) {
+            eventOverflow = true;
+            return false;
+        }
+        // 同一批内同 UUID 出现多条目录记录会被 Portal 判成身份冲突。
+        directory.put(identity.machineId, identity);
+        return true;
     }
 
     private void scan(WorldServer world, int budget, long time, long stop, RestoredIdentities identities) {
@@ -302,34 +355,49 @@ final class ForgeObserver {
         }
         String model = "gregtech." + tile.getMetaTileID();
         if (prior != null && prior.conflict) {
+            if (ObservationLifecycle.directoryDue(prior.directoryTick, tick) && queueDirectory(prior.identity)) {
+                prior.directoryTick = tick;
+            }
             return;
         }
         boolean conflict = identities.conflicts(id, dimension, tile.xCoord, tile.yCoord, tile.zCoord, model)
             || prior != null && !prior.matches(dimension, tile, model);
-        if (prior == null || conflict) {
+        if (prior != null && !conflict && !reportUnload(prior, identities)) {
+            return;
+        }
+        if (!conflict && events.size() == MAX_EVENTS) {
+            eventOverflow = true;
+            return;
+        }
+        DirectoryEntry identity = prior == null ? null : prior.identity;
+        long directoryTick = prior == null ? -1 : prior.directoryTick;
+        if (conflict || ObservationLifecycle.directoryDue(directoryTick, tick)) {
             String name = meta.getLocalName();
             if (name == null || name.isEmpty()) {
                 name = model;
             } else if (name.length() > 160) {
                 name = name.substring(0, name.offsetByCodePoints(0, Math.min(160, name.codePointCount(0, name.length()))));
             }
-            directory.add(new DirectoryEntry(id, dimension, tile.xCoord, tile.yCoord, tile.zCoord, model, name, conflict));
+            identity = new DirectoryEntry(id, dimension, tile.xCoord, tile.yCoord, tile.zCoord, model, name, conflict);
+            if (queueDirectory(identity)) directoryTick = tick;
         }
+        ChunkPosition chunk = new ChunkPosition(dimension, tile.xCoord >> 4, tile.zCoord >> 4);
+        Unload chunkEpoch = chunkEpochs.putIfAbsent(chunk, null);
+        Unload worldEpoch = worldEpochs.get(dimension);
+        if (prior == null) trackedOrder.add(id);
+        tracked.put(id, new Observation(identity, chunk, tick, chunkEpoch, worldEpoch, directoryTick, conflict));
         if (conflict) {
-            tracked.put(id, new Observation(dimension, tile.xCoord, tile.yCoord, tile.zCoord, model, tick, 0, 0, true));
             missingIdentity = true;
             return;
         }
-        ChunkPosition chunk = new ChunkPosition(dimension, tile.xCoord >> 4, tile.zCoord >> 4);
-        long chunkEpoch = chunkEpochs.computeIfAbsent(chunk, ignored -> 0L);
-        long worldEpoch = worldEpochs.getOrDefault(dimension, 0L);
         if (prior != null && prior.chunkEpoch == chunkEpoch && prior.worldEpoch == worldEpoch
             && tick > prior.tick && tick - prior.tick <= COVERAGE_MAX_TICKS) {
-            coverage.add(new Coverage(id, prior.tick, tick));
-            frameFrom = Math.min(frameFrom, prior.tick);
+            if (coverage.size() == MAX_COVERAGE) eventOverflow = true;
+            else {
+                coverage.add(new Coverage(id, prior.tick, tick));
+                frameFrom = Math.min(frameFrom, prior.tick);
+            }
         }
-        tracked.put(id, new Observation(dimension, tile.xCoord, tile.yCoord, tile.zCoord, model, tick, chunkEpoch,
-            worldEpoch, false));
         events.add(snapshot(tile, meta, id, time));
     }
 
@@ -396,32 +464,29 @@ final class ForgeObserver {
     }
 
     private static final class Observation {
-        final int dimension;
-        final int x;
-        final int y;
-        final int z;
-        final String model;
+        final DirectoryEntry identity;
+        final ChunkPosition chunk;
         final long tick;
-        final long chunkEpoch;
-        final long worldEpoch;
+        final Unload chunkEpoch;
+        final Unload worldEpoch;
         final boolean conflict;
+        long directoryTick;
+        boolean unloadedReported;
 
-        Observation(int dimension, int x, int y, int z, String model, long tick, long chunkEpoch, long worldEpoch,
-            boolean conflict) {
-            this.dimension = dimension;
-            this.x = x;
-            this.y = y;
-            this.z = z;
-            this.model = model;
+        Observation(DirectoryEntry identity, ChunkPosition chunk, long tick, Unload chunkEpoch, Unload worldEpoch,
+            long directoryTick, boolean conflict) {
+            this.identity = identity;
+            this.chunk = chunk;
             this.tick = tick;
             this.chunkEpoch = chunkEpoch;
             this.worldEpoch = worldEpoch;
+            this.directoryTick = directoryTick;
             this.conflict = conflict;
         }
 
         boolean matches(int dimension, BaseMetaTileEntity tile, String model) {
-            return this.dimension == dimension && x == tile.xCoord && y == tile.yCoord && z == tile.zCoord
-                && this.model.equals(model);
+            return identity.dimension == dimension && identity.x == tile.xCoord && identity.y == tile.yCoord
+                && identity.z == tile.zCoord && identity.modelId.equals(model);
         }
     }
 }
