@@ -74,15 +74,68 @@ public final class AeInventoryRead {
 
     public enum Unit { ITEM, MILLIBUCKET }
 
+    /** 样板详情相对于一次已观察的 AE 输出索引的完整程度。 */
+    public enum PatternDetailsStatus {
+        COMPLETE("complete"), PARTIAL("partial"), UNAVAILABLE("unavailable");
+
+        final String wire;
+
+        PatternDetailsStatus(String wire) {
+            this.wire = wire;
+        }
+    }
+
+    /** 样板预存数组中的非空槽，slot 保留原始下标。 */
+    public static final class PatternSlot {
+        public final int slot;
+        public final Entry material;
+
+        public PatternSlot(int slot, Entry material) {
+            if (slot < 0 || slot > 255 || material.quantity <= 0) throw new IllegalArgumentException("样板槽位或数量无效");
+            this.slot = slot;
+            this.material = material;
+        }
+    }
+
+    /** 从原样板数组分离的一份替代方案，包含任意副产物。 */
+    public static final class PatternOption {
+        public static final int MAX_SLOTS = 16;
+        public final boolean crafting;
+        public final boolean substitutions;
+        public final List<PatternSlot> inputs;
+        public final List<PatternSlot> outputs;
+
+        public PatternOption(boolean crafting, boolean substitutions, List<PatternSlot> inputs, List<PatternSlot> outputs) {
+            this.crafting = crafting;
+            this.substitutions = substitutions;
+            this.inputs = copySlots(inputs);
+            this.outputs = copySlots(outputs);
+            if (this.inputs.isEmpty() || this.outputs.isEmpty()) throw new IllegalArgumentException("样板必须有输入和输出");
+        }
+
+        private static List<PatternSlot> copySlots(List<PatternSlot> slots) {
+            if (slots.size() > MAX_SLOTS) throw new IllegalArgumentException("样板槽位超限");
+            int previous = -1;
+            for (PatternSlot slot : slots) {
+                if (slot.slot <= previous) throw new IllegalArgumentException("样板槽位顺序无效");
+                previous = slot.slot;
+            }
+            return Collections.unmodifiableList(new ArrayList<>(slots));
+        }
+    }
+
     /** 物品保留原始 meta。流体用 mB 计数且无 meta。NBT 摘要由可信快照提供者取得。 */
     public static final class Entry {
 
+        public static final int MAX_PATTERNS = 2;
         public final String registryId;
         public final Unit unit;
         public final Integer metadata;
         public final String nbtSha256;
         public final long quantity;
         public final boolean craftable;
+        public final PatternDetailsStatus patternDetailsStatus;
+        public final List<PatternOption> patterns;
 
         public Entry(String registryId, Unit unit, Integer metadata, String nbtSha256, long quantity) {
             this(registryId, unit, metadata, nbtSha256, quantity, false);
@@ -99,12 +152,34 @@ public final class AeInventoryRead {
             this.nbtSha256 = nbtSha256;
             this.quantity = quantity;
             this.craftable = craftable;
+            this.patternDetailsStatus = PatternDetailsStatus.UNAVAILABLE;
+            this.patterns = Collections.emptyList();
+        }
+
+        private Entry(Entry stock, PatternDetailsStatus status, List<PatternOption> patterns) {
+            if (!stock.craftable || status == PatternDetailsStatus.UNAVAILABLE || patterns.isEmpty() || patterns.size() > MAX_PATTERNS) {
+                throw new IllegalArgumentException("样板详情状态或数量无效");
+            }
+            this.registryId = stock.registryId;
+            this.unit = stock.unit;
+            this.metadata = stock.metadata;
+            this.nbtSha256 = stock.nbtSha256;
+            this.quantity = stock.quantity;
+            this.craftable = true;
+            this.patternDetailsStatus = Objects.requireNonNull(status);
+            this.patterns = Collections.unmodifiableList(new ArrayList<>(patterns));
+        }
+
+        /** 返回同一库存条目附上有界的样板观察，原条目仍可独立发送。 */
+        public Entry withPatterns(PatternDetailsStatus status, List<PatternOption> patterns) {
+            return new Entry(this, status, patterns);
         }
     }
 
     /** 由调用方从同一时点取得的分离数据，不持有游戏物料、网格或可变缓存引用。 */
     public static final class Snapshot {
 
+        public static final int MAX_PATTERNS = 32;
         public final Network network;
         public final long observedAt;
         public final boolean complete;
@@ -116,7 +191,12 @@ public final class AeInventoryRead {
             this.observedAt = observedAt;
             this.complete = complete;
             List<Entry> copy = new ArrayList<>(entries.size());
-            for (Entry entry : entries) copy.add(Objects.requireNonNull(entry));
+            int patterns = 0;
+            for (Entry entry : entries) {
+                patterns += entry.patterns.size();
+                if (patterns > MAX_PATTERNS) throw new IllegalArgumentException("快照样板数超限");
+                copy.add(entry);
+            }
             this.entries = Collections.unmodifiableList(copy);
         }
     }

@@ -23,6 +23,8 @@ import com.google.gson.JsonParseException;
 import com.google.gson.JsonPrimitive;
 
 import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Entry;
+import dev.ruikoto.gtnhplatform.game.AeInventoryRead.PatternOption;
+import dev.ruikoto.gtnhplatform.game.AeInventoryRead.PatternSlot;
 import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Snapshot;
 import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Unit;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Source;
@@ -119,11 +121,8 @@ public final class AeReadSender implements AutoCloseable {
         if (report.observedAt > now || now - report.observedAt >= AeReadEnrollment.FRESH_MILLIS) return;
         long next = ++sequence;
         boolean ready = report.snapshot != null && report.enrollment.expiresAt > now && !report.readers.isEmpty();
-        byte[] body = encode(report.enrollment, next, report.observedAt, ready ? report.readers : Collections.emptyList(),
+        byte[] body = encodeBounded(report.enrollment, next, report.observedAt, ready ? report.readers : Collections.emptyList(),
             ready ? report.snapshot : null);
-        if (body.length > AeReadEnrollment.MAX_BODY_BYTES) {
-            body = encode(report.enrollment, next, report.observedAt, Collections.emptyList(), null);
-        }
         try {
             if (transport.post(WireClient.Route.AE_READ_SNAPSHOT, body, false).status != 204) {
                 throw new IOException("AE 读投影未接纳");
@@ -135,7 +134,16 @@ public final class AeReadSender implements AutoCloseable {
         }
     }
 
-    static byte[] encode(AeReadEnrollment enrollment, long sequence, long observedAt, List<UUID> readers, Snapshot snapshot) {
+    static byte[] encodeBounded(AeReadEnrollment enrollment, long sequence, long observedAt, List<UUID> readers, Snapshot snapshot) {
+        byte[] body = encode(enrollment, sequence, observedAt, readers, snapshot, true);
+        if (body.length <= AeReadEnrollment.MAX_BODY_BYTES) return body;
+        byte[] inventory = encode(enrollment, sequence, observedAt, readers, snapshot, false);
+        return inventory.length <= AeReadEnrollment.MAX_BODY_BYTES ? inventory
+            : encode(enrollment, sequence, observedAt, Collections.emptyList(), null, false);
+    }
+
+    private static byte[] encode(AeReadEnrollment enrollment, long sequence, long observedAt, List<UUID> readers, Snapshot snapshot,
+        boolean includePatterns) {
         JsonObject body = new JsonObject();
         Source source = enrollment.network.source;
         body.addProperty("protocolVersion", 1);
@@ -156,21 +164,49 @@ public final class AeReadSender implements AutoCloseable {
         if (snapshot != null) {
             for (UUID reader : readers) owners.add(new JsonPrimitive(reader.toString()));
             for (Entry entry : snapshot.entries) {
-                JsonObject slot = new JsonObject();
-                slot.addProperty("registryId", entry.registryId);
-                if (entry.metadata == null) slot.add("metadata", JsonNull.INSTANCE);
-                else slot.addProperty("metadata", entry.metadata);
-                if (entry.nbtSha256 == null) slot.add("nbtHash", JsonNull.INSTANCE);
-                else slot.addProperty("nbtHash", entry.nbtSha256);
-                slot.addProperty("unit", entry.unit == Unit.ITEM ? "item" : "mB");
-                slot.addProperty("quantity", Long.toString(entry.quantity));
+                JsonObject slot = material(entry);
                 slot.addProperty("craftable", entry.craftable);
+                if (includePatterns && entry.craftable) {
+                    slot.addProperty("patternDetailsStatus", entry.patternDetailsStatus.wire);
+                    JsonArray options = new JsonArray();
+                    for (PatternOption option : entry.patterns) {
+                        JsonObject pattern = new JsonObject();
+                        pattern.addProperty("crafting", option.crafting);
+                        pattern.addProperty("substitutions", option.substitutions);
+                        pattern.add("inputs", patternSlots(option.inputs));
+                        pattern.add("outputs", patternSlots(option.outputs));
+                        options.add(pattern);
+                    }
+                    slot.add("patterns", options);
+                }
                 items.add(slot);
             }
         }
         body.add("readers", owners);
         body.add("items", items);
         return GameProtocol.encode(body);
+    }
+
+    private static JsonObject material(Entry entry) {
+        JsonObject value = new JsonObject();
+        value.addProperty("registryId", entry.registryId);
+        if (entry.metadata == null) value.add("metadata", JsonNull.INSTANCE);
+        else value.addProperty("metadata", entry.metadata);
+        if (entry.nbtSha256 == null) value.add("nbtHash", JsonNull.INSTANCE);
+        else value.addProperty("nbtHash", entry.nbtSha256);
+        value.addProperty("unit", entry.unit == Unit.ITEM ? "item" : "mB");
+        value.addProperty("quantity", Long.toString(entry.quantity));
+        return value;
+    }
+
+    private static JsonArray patternSlots(List<PatternSlot> slots) {
+        JsonArray result = new JsonArray();
+        for (PatternSlot slot : slots) {
+            JsonObject value = material(slot.material);
+            value.addProperty("slot", slot.slot);
+            result.add(value);
+        }
+        return result;
     }
 
     @Override

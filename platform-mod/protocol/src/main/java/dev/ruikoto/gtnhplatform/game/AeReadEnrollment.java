@@ -55,7 +55,7 @@ public final class AeReadEnrollment {
         network = new Network(source, id(text(row, "networkId")), access, id(text(row, "gridId")),
             decimal(text(row, "generation")));
         policyRevision = text(row, "policyRevision");
-        if (!policyRevision.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,95}")) throw new IllegalArgumentException("AE 读策略版本无效");
+        if (decimal(policyRevision) == 0) throw new IllegalArgumentException("AE 读策略版本须为正数");
         topologyRevision = decimal(text(row, "topologyRevision"));
         JsonElement expiration = row.get("expiresAt");
         if (expiration == null || !expiration.isJsonPrimitive() || !expiration.getAsJsonPrimitive().isNumber()) {

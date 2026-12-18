@@ -4,8 +4,10 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -22,14 +24,22 @@ import net.minecraftforge.common.util.FakePlayer;
 
 import org.apache.logging.log4j.Logger;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+
+import appeng.api.networking.crafting.ICraftingGrid;
+import appeng.api.networking.crafting.ICraftingPatternDetails;
 import appeng.api.networking.energy.IEnergyGrid;
 import appeng.api.networking.pathing.IPathingGrid;
 import appeng.api.networking.storage.IStorageGrid;
 import appeng.api.storage.IMEMonitor;
 import appeng.api.storage.data.IAEStack;
 import appeng.api.storage.data.IAETagCompound;
+import appeng.helpers.PatternHelper;
+import appeng.helpers.UltimatePatternHelper;
 import appeng.me.Grid;
 import appeng.me.GridNode;
+import appeng.me.cache.CraftingGridCache;
 import appeng.me.cache.EnergyGridCache;
 import appeng.me.cache.GridStorageCache;
 import appeng.me.cache.NetworkMonitor;
@@ -47,6 +57,9 @@ import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Entry;
 import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Grant;
+import dev.ruikoto.gtnhplatform.game.AeInventoryRead.PatternDetailsStatus;
+import dev.ruikoto.gtnhplatform.game.AeInventoryRead.PatternOption;
+import dev.ruikoto.gtnhplatform.game.AeInventoryRead.PatternSlot;
 import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Snapshot;
 import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Unit;
 import dev.ruikoto.gtnhplatform.game.AeReadEnrollment;
@@ -57,6 +70,8 @@ final class ForgeAeSnapshot {
 
     static final String SUPPORTED_AE = "rv3-beta-1104-GTNH";
     private static final long READ_BUDGET_NANOS = 2_000_000;
+    private static final long PATTERN_BUDGET_NANOS = 500_000;
+    private static final long PATTERN_FINALIZE_NANOS = 100_000;
     private static final int MAX_CACHE_SLOTS = 32_770;
     private static final int MAX_ONLINE_SCAN = 1024;
     private static final Pattern REGISTRY = Pattern.compile("[A-Za-z0-9._:/-]{1,177}");
@@ -165,14 +180,17 @@ final class ForgeAeSnapshot {
         if (itemSlots == null || fluidSlots == null || itemSlots.length + (long) fluidSlots.length > MAX_CACHE_SLOTS) return null;
 
         List<Entry> entries = new ArrayList<>();
-        Set<String> keys = new HashSet<>();
-        if (!copy(itemSlots, Unit.ITEM, entries, keys, deadline) || !copy(fluidSlots, Unit.MILLIBUCKET, entries, keys, deadline)
+        Map<String, Integer> indexes = new HashMap<>();
+        if (!copy(itemSlots, AEItemStack.class, entries, indexes, deadline) || !copy(fluidSlots, AEFluidStack.class, entries, indexes, deadline)
             || !cacheReady(items) || !cacheReady(fluids) || node.getGrid() != grid
             || revision.gtnhplatform$topologyRevision() != enrollment.topologyRevision || System.nanoTime() >= deadline) return null;
         Snapshot detached = new Snapshot(enrollment.network, now, true, entries);
         if (System.nanoTime() >= deadline) return null;
-        return gate.read(enrollment.network, actor, new Grant(enrollment.network, actor, now, enrollment.expiresAt),
+        Snapshot accepted = gate.read(enrollment.network, actor, new Grant(enrollment.network, actor, now, enrollment.expiresAt),
             detached, now, grid).orElse(null);
+        if (accepted == null) return null;
+        Snapshot withPatterns = includePatterns(grid, accepted, indexes, Math.min(deadline, System.nanoTime() + PATTERN_BUDGET_NANOS));
+        return node.getGrid() == grid && revision.gtnhplatform$topologyRevision() == enrollment.topologyRevision ? withPatterns : null;
     }
 
     private Object[] slots(IMEMonitor<?> monitor) throws ReflectiveOperationException {
@@ -191,36 +209,117 @@ final class ForgeAeSnapshot {
             && ((AeMonitorReadState) monitor).gtnhplatform$isReadable();
     }
 
-    private boolean copy(Object[] slots, Unit unit, List<Entry> entries, Set<String> keys, long deadline)
+    private boolean copy(Object[] slots, Class<?> stackType, List<Entry> entries, Map<String, Integer> indexes, long deadline)
         throws ReflectiveOperationException, IOException {
         for (Object slot : slots) {
             if (System.nanoTime() >= deadline) return false;
             if (slot == null) continue;
-            String registry;
-            Integer metadata;
-            IAEStack<?> stack;
-            if (unit == Unit.ITEM && slot.getClass() == AEItemStack.class) {
-                AEItemStack item = (AEItemStack) slot;
-                registry = Item.itemRegistry.getNameForObject(item.getItem());
-                metadata = item.getItemDamage();
-                stack = item;
-            } else if (unit == Unit.MILLIBUCKET && slot.getClass() == AEFluidStack.class) {
-                AEFluidStack fluid = (AEFluidStack) slot;
-                registry = fluid.getFluid().getName();
-                metadata = null;
-                stack = fluid;
-            } else return false;
-            long quantity = stack.getStackSize();
-            boolean craftable = stack.isCraftable();
-            if (quantity == 0 && !craftable) continue;
-            if (registry == null || !REGISTRY.matcher(registry).matches() || entries.size() >= AeReadEnrollment.MAX_ITEMS) return false;
-            IAETagCompound tag = stack.getTagCompound();
-            if (tag != null && tag.getClass() != AESharedNBT.class) return false;
-            String digest = tag == null ? null : nbt.of((AESharedNBT) tag, deadline);
-            if (!keys.add(unit + "|" + registry + "|" + metadata + "|" + digest)) return false;
-            entries.add(new Entry(registry, unit, metadata, digest, quantity, craftable));
+            if (slot.getClass() != stackType) return false;
+            IAEStack<?> stack = (IAEStack<?>) slot;
+            if (stack.getStackSize() == 0 && !stack.isCraftable()) continue;
+            if (entries.size() == AeReadEnrollment.MAX_ITEMS) return false;
+            Entry entry = material(stack, deadline);
+            if (indexes.put(key(entry), entries.size()) != null) return false;
+            entries.add(entry);
         }
         return true;
+    }
+
+    private Entry material(IAEStack<?> stack, long deadline) throws ReflectiveOperationException, IOException {
+        String registry;
+        Integer metadata;
+        Unit unit;
+        if (stack.getClass() == AEItemStack.class) {
+            AEItemStack item = (AEItemStack) stack;
+            registry = Item.itemRegistry.getNameForObject(item.getItem());
+            metadata = item.getItemDamage();
+            unit = Unit.ITEM;
+        } else if (stack.getClass() == AEFluidStack.class) {
+            registry = ((AEFluidStack) stack).getFluid().getName();
+            metadata = null;
+            unit = Unit.MILLIBUCKET;
+        } else throw new IOException("AE 物料实现不在已核验范围");
+        if (registry == null || !REGISTRY.matcher(registry).matches()) throw new IOException("AE 物料标识无效");
+        IAETagCompound tag = stack.getTagCompound();
+        if (tag != null && tag.getClass() != AESharedNBT.class) throw new IOException("AE NBT 实现不在已核验范围");
+        String digest = tag == null ? null : nbt.of((AESharedNBT) tag, deadline);
+        return new Entry(registry, unit, metadata, digest, stack.getStackSize(), stack.isCraftable());
+    }
+
+    private static String key(Entry entry) {
+        return entry.unit + "|" + entry.registryId + "|" + entry.metadata + "|" + entry.nbtSha256;
+    }
+
+    private Snapshot includePatterns(Grid grid, Snapshot inventory, Map<String, Integer> indexes, long deadline) {
+        long scanUntil = deadline - PATTERN_FINALIZE_NANOS;
+        if (System.nanoTime() >= scanUntil) return inventory;
+        try {
+            ICraftingGrid crafting = grid.getCache(ICraftingGrid.class);
+            if (crafting == null || crafting.getClass() != CraftingGridCache.class) return inventory;
+            CraftingGridCache cache = (CraftingGridCache) crafting;
+            ImmutableMap<IAEStack<?>, ImmutableList<ICraftingPatternDetails>> patterns = cache.getCraftingMultiPatterns();
+            if (patterns.size() > AeReadEnrollment.MAX_ITEMS) return inventory;
+            Map<Integer, Entry> observed = new HashMap<>();
+            int remaining = Snapshot.MAX_PATTERNS;
+            for (Map.Entry<IAEStack<?>, ImmutableList<ICraftingPatternDetails>> pair : patterns.entrySet()) {
+                if (remaining == 0 || System.nanoTime() >= scanUntil) break;
+                try {
+                    String output = key(material(pair.getKey(), scanUntil));
+                    Integer index = indexes.get(output);
+                    if (index == null || !inventory.entries.get(index).craftable) continue;
+                    Entry stock = inventory.entries.get(index);
+                    List<PatternOption> options = options(pair.getValue(), output, remaining, scanUntil);
+                    if (options.isEmpty()) continue;
+                    remaining -= options.size();
+                    PatternDetailsStatus status = options.size() == pair.getValue().size()
+                        ? PatternDetailsStatus.COMPLETE : PatternDetailsStatus.PARTIAL;
+                    observed.put(index, stock.withPatterns(status, options));
+                } catch (ReflectiveOperationException | IOException | RuntimeException ignored) {
+                    // 此输出没有可证明的样板详情，保留独立采样的库存条目。
+                    continue;
+                }
+            }
+            if (observed.isEmpty() || cache.getCraftingMultiPatterns() != patterns || System.nanoTime() >= deadline) return inventory;
+            List<Entry> entries = new ArrayList<>(inventory.entries);
+            observed.forEach(entries::set);
+            Snapshot enriched = new Snapshot(inventory.network, inventory.observedAt, inventory.complete, entries);
+            return System.nanoTime() < deadline ? enriched : inventory;
+        } catch (RuntimeException | LinkageError ignored) {
+            // 匹配的库存 ABI 仍然可用，样板 ABI 失败只影响详情。
+            return inventory;
+        }
+    }
+
+    private List<PatternOption> options(ImmutableList<ICraftingPatternDetails> cached, String output, int remaining, long deadline) {
+        int limit = Math.min(Math.min(cached.size(), Entry.MAX_PATTERNS), remaining);
+        List<PatternOption> captured = new ArrayList<>(limit);
+        for (int i = 0; i < limit && System.nanoTime() < deadline; i++) {
+            ICraftingPatternDetails pattern = cached.get(i);
+            if (pattern.getClass() != PatternHelper.class && pattern.getClass() != UltimatePatternHelper.class) continue;
+            try {
+                List<PatternSlot> inputs = patternSlots(pattern.getAEInputs(), deadline);
+                List<PatternSlot> outputs = patternSlots(pattern.getAEOutputs(), deadline);
+                if (System.nanoTime() < deadline && outputs.stream().anyMatch(slot -> key(slot.material).equals(output))) {
+                    captured.add(new PatternOption(pattern.isCraftable(), pattern.canSubstitute(), inputs, outputs));
+                }
+            } catch (ReflectiveOperationException | IOException | RuntimeException ignored) {
+                // 保留同一输出已核验的其他样板，状态以成功捕获条数判定。
+                continue;
+            }
+        }
+        return captured;
+    }
+
+    private List<PatternSlot> patternSlots(IAEStack<?>[] slots, long deadline) throws ReflectiveOperationException, IOException {
+        if (slots.length > 256) throw new IOException("样板槽位索引超限");
+        List<PatternSlot> result = new ArrayList<>();
+        for (int index = 0; index < slots.length; index++) {
+            if (System.nanoTime() >= deadline) throw new IOException("样板观察超出预算");
+            if (slots[index] == null) continue;
+            if (result.size() == PatternOption.MAX_SLOTS) throw new IOException("样板槽位数量超限");
+            result.add(new PatternSlot(index, material(slots[index], deadline)));
+        }
+        return result;
     }
 
     private static Field field(Class<?> owner, String name) {

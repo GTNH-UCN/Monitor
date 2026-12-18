@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -23,6 +24,9 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
 import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Entry;
+import dev.ruikoto.gtnhplatform.game.AeInventoryRead.PatternDetailsStatus;
+import dev.ruikoto.gtnhplatform.game.AeInventoryRead.PatternOption;
+import dev.ruikoto.gtnhplatform.game.AeInventoryRead.PatternSlot;
 import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Snapshot;
 import dev.ruikoto.gtnhplatform.game.AeInventoryRead.Unit;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Source;
@@ -47,7 +51,11 @@ final class AeReadSenderTest {
         config.addProperty("bootId", new UUID(0, 42).toString());
         assertThrows(IllegalArgumentException.class, () -> parse(config));
         config.addProperty("bootId", SOURCE.bootId.toString());
-        config.getAsJsonArray("enrollments").get(0).getAsJsonObject().addProperty("accessPoint", "-1:8:301:32");
+        JsonObject row = config.getAsJsonArray("enrollments").get(0).getAsJsonObject();
+        row.addProperty("policyRevision", "policy-1");
+        assertThrows(IllegalArgumentException.class, () -> parse(config));
+        row.addProperty("policyRevision", "1");
+        row.addProperty("accessPoint", "-1:8:301:32");
         assertThrows(IllegalArgumentException.class, () -> parse(config));
     }
 
@@ -58,7 +66,7 @@ final class AeReadSenderTest {
         Snapshot snapshot = new Snapshot(enrollment.network, now, true, Arrays.asList(
             new Entry("Example:Exact", Unit.ITEM, 0, null, Long.MAX_VALUE, true),
             new Entry("molten.solderingalloy", Unit.MILLIBUCKET, null, null, 123456, false)));
-        JsonObject ready = GameProtocol.parse(AeReadSender.encode(enrollment, 7, now, Collections.singletonList(PLAYER), snapshot));
+        JsonObject ready = GameProtocol.parse(AeReadSender.encodeBounded(enrollment, 7, now, Collections.singletonList(PLAYER), snapshot));
         assertEquals("ready", ready.get("status").getAsString());
         assertEquals("7", ready.get("sequence").getAsString());
         assertEquals("2", ready.get("generation").getAsString());
@@ -68,10 +76,76 @@ final class AeReadSenderTest {
         assertTrue(items.get(0).getAsJsonObject().get("craftable").getAsBoolean());
         assertTrue(items.get(1).getAsJsonObject().get("metadata").isJsonNull());
         assertEquals("mB", items.get(1).getAsJsonObject().get("unit").getAsString());
-        JsonObject unavailable = GameProtocol.parse(AeReadSender.encode(enrollment, 8, now, Collections.singletonList(PLAYER), null));
+        assertEquals("unavailable", items.get(0).getAsJsonObject().get("patternDetailsStatus").getAsString());
+        JsonObject unavailable = GameProtocol.parse(AeReadSender.encodeBounded(enrollment, 8, now, Collections.singletonList(PLAYER), null));
         assertEquals("unavailable", unavailable.get("status").getAsString());
         assertEquals(0, unavailable.getAsJsonArray("readers").size());
         assertEquals(0, unavailable.getAsJsonArray("items").size());
+    }
+
+    @Test
+    void sendsExactOptionalPatternsWithSparseSlotsAndSideOutputs() {
+        long now = System.currentTimeMillis();
+        AeReadEnrollment enrollment = parse(configuration(now + 60_000));
+        Entry product = new Entry("Example:Exact", Unit.ITEM, 3, null, 2048, true);
+        String digest = String.join("", Collections.nCopies(64, "a"));
+        Entry input = new Entry("molten.solderingalloy", Unit.MILLIBUCKET, null, digest, Long.MAX_VALUE);
+        Entry extra = new Entry("Example:Extra", Unit.ITEM, 9, digest, 3);
+        PatternOption option = new PatternOption(false, true, Collections.singletonList(new PatternSlot(7, input)), Arrays.asList(
+            new PatternSlot(0, new Entry(product.registryId, product.unit, product.metadata, null, 16)), new PatternSlot(12, extra)));
+        Snapshot snapshot = new Snapshot(enrollment.network, now, true, Collections.singletonList(
+            product.withPatterns(PatternDetailsStatus.PARTIAL, Collections.singletonList(option))));
+
+        JsonObject wire = GameProtocol.parse(AeReadSender.encodeBounded(enrollment, 1, now, Collections.singletonList(PLAYER), snapshot));
+        JsonObject stock = wire.getAsJsonArray("items").get(0).getAsJsonObject();
+        assertEquals("2048", stock.get("quantity").getAsString());
+        assertEquals("partial", stock.get("patternDetailsStatus").getAsString());
+        JsonObject pattern = stock.getAsJsonArray("patterns").get(0).getAsJsonObject();
+        assertFalse(pattern.get("crafting").getAsBoolean());
+        assertTrue(pattern.get("substitutions").getAsBoolean());
+        JsonObject slot = pattern.getAsJsonArray("inputs").get(0).getAsJsonObject();
+        assertEquals(7, slot.get("slot").getAsInt());
+        assertEquals("mB", slot.get("unit").getAsString());
+        assertTrue(slot.get("metadata").isJsonNull());
+        assertEquals(digest, slot.get("nbtHash").getAsString());
+        assertEquals(Long.toString(Long.MAX_VALUE), slot.get("quantity").getAsString());
+        JsonObject side = pattern.getAsJsonArray("outputs").get(1).getAsJsonObject();
+        assertEquals(12, side.get("slot").getAsInt());
+        assertEquals("Example:Extra", side.get("registryId").getAsString());
+        assertEquals(9, side.get("metadata").getAsInt());
+    }
+
+    @Test
+    void boundsPatternEvidenceAndKeepsWholeInventoryWhenExtrasExceedWireBudget() {
+        long now = System.currentTimeMillis();
+        AeReadEnrollment enrollment = parse(configuration(now + 60_000));
+        Entry output = new Entry("Example:Exact", Unit.ITEM, 0, null, 1, true);
+        List<PatternSlot> slots = Collections.singletonList(new PatternSlot(0, output));
+        PatternOption option = new PatternOption(true, false, slots, slots);
+        Entry detailed = output.withPatterns(PatternDetailsStatus.COMPLETE, Collections.singletonList(option));
+        assertThrows(IllegalArgumentException.class,
+            () -> output.withPatterns(PatternDetailsStatus.COMPLETE, Collections.nCopies(3, option)));
+        assertThrows(IllegalArgumentException.class,
+            () -> new Snapshot(enrollment.network, now, true, Collections.nCopies(Snapshot.MAX_PATTERNS + 1, detailed)));
+        assertThrows(IllegalArgumentException.class, () -> new PatternSlot(256, output));
+        assertThrows(IllegalArgumentException.class, () -> new PatternOption(false, false, Collections.emptyList(), slots));
+        assertThrows(IllegalArgumentException.class, () -> new PatternOption(false, false, slots,
+            Arrays.asList(new PatternSlot(1, output), new PatternSlot(1, output))));
+
+        String prefix = String.join("", Collections.nCopies(120, "x"));
+        List<Entry> stock = new ArrayList<>(AeReadEnrollment.MAX_ITEMS);
+        stock.add(detailed);
+        for (int i = 1; i < AeReadEnrollment.MAX_ITEMS; i++) stock.add(new Entry("Example:" + prefix + i, Unit.ITEM, i, null, 1, true));
+        byte[] bounded = AeReadSender.encodeBounded(enrollment, 1, now, Collections.singletonList(PLAYER),
+            new Snapshot(enrollment.network, now, true, stock));
+        assertTrue(bounded.length <= AeReadEnrollment.MAX_BODY_BYTES);
+        JsonObject message = GameProtocol.parse(bounded);
+        assertEquals("ready", message.get("status").getAsString());
+        JsonArray items = message.getAsJsonArray("items");
+        assertEquals(AeReadEnrollment.MAX_ITEMS, items.size());
+        assertFalse(items.get(0).getAsJsonObject().has("patterns"));
+        assertFalse(items.get(0).getAsJsonObject().has("patternDetailsStatus"));
+        assertTrue(items.get(0).getAsJsonObject().get("craftable").getAsBoolean());
     }
 
     @Test
@@ -141,7 +215,7 @@ final class AeReadSenderTest {
         row.addProperty("gridId", GRID.toString());
         row.addProperty("generation", "2");
         row.addProperty("accessPoint", "-1:8:64:32");
-        row.addProperty("policyRevision", "policy-1");
+        row.addProperty("policyRevision", "1");
         row.addProperty("topologyRevision", "9");
         row.addProperty("expiresAt", expiresAt);
         JsonArray readers = new JsonArray();
