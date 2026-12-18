@@ -151,10 +151,22 @@ final class ForgeObserver {
     void observeBasicRecipe(MTEBasicMachine machine, GTRecipe recipe) {
         if (!onGameThread()) return;
         try {
-            recordBasicRecipe(machine, recipe);
+            // Basic 的正常路径只匹配和写出首个流体槽。
+            recordRecipe(machine.getBaseMetaTileEntity(), recipe, 1, machine.mOutputItems.length, 1);
         } catch (RuntimeException ex) {
             templateUnavailable = true;
             warnHookFailure("单方块配方采集失败，已记录覆盖缺口", ex);
+        }
+    }
+
+    void observeMultiRecipe(MTEMultiBlockBase machine, GTRecipe recipe, int parallels) {
+        if (!onGameThread()) return;
+        try {
+            recordRecipe(machine.getBaseMetaTileEntity(), recipe, parallels, RecipeTemplate.MAX_SLOTS,
+                RecipeTemplate.MAX_SLOTS);
+        } catch (RuntimeException ex) {
+            templateUnavailable = true;
+            warnHookFailure("多方块配方采集失败，已记录覆盖缺口", ex);
         }
     }
 
@@ -166,8 +178,7 @@ final class ForgeObserver {
         }
     }
 
-    private void recordBasicRecipe(MTEBasicMachine machine, GTRecipe recipe) {
-        IGregTechTileEntity base = machine.getBaseMetaTileEntity();
+    private void recordRecipe(IGregTechTileEntity base, GTRecipe recipe, int parallels, int itemOutputSlots, int fluidSlots) {
         if (!(base instanceof BaseMetaTileEntity)) {
             missingIdentity = true;
             return;
@@ -184,7 +195,7 @@ final class ForgeObserver {
             eventOverflow = true;
             return;
         }
-        RecipeTemplate template = BasicRecipeTemplate.capture(recipe, machine.mOutputItems.length);
+        RecipeTemplate template = RecipeTemplateCapture.capture(recipe, itemOutputSlots, fluidSlots);
         if (template == null) {
             templateUnavailable = true;
             return;
@@ -195,7 +206,7 @@ final class ForgeObserver {
         }
         templates.putIfAbsent(template.templateId, template);
         // 每条记录对应已确认的单次提交，独立成段，避免跨断档推断连续加工。
-        events.add(new Recipe(id, ++sequence, tick + 1, System.currentTimeMillis(), template.templateId, 1, true));
+        events.add(new Recipe(id, ++sequence, tick + 1, System.currentTimeMillis(), template.templateId, parallels, true));
         recipeCount++;
     }
 

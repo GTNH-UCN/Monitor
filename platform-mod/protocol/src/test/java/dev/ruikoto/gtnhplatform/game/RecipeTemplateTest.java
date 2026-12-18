@@ -66,6 +66,23 @@ final class RecipeTemplateTest {
     }
 
     @Test
+    void multiblockCommitCarriesParallelSeparatelyFromDeclaredFluidSlots() {
+        RecipeTemplate template = new RecipeTemplate(Collections.singletonList(Slot.fluid("oil", 1000, 10000)),
+            Arrays.asList(Slot.fluid("light_fuel", 350, 10000), Slot.fluid("heavy_fuel", 650, 10000)));
+        Recipe commit = new Recipe(GameProtocolTest.B, 8, 21, GameProtocolTest.TIME, template.templateId, 6, true);
+        Frame frame = new Frame(21, 41, GameProtocolTest.TIME, Collections.emptyList(), Collections.singletonList(commit),
+            Collections.emptyList(), Collections.emptyList(), Collections.singletonList(template));
+        JsonObject payload = GameProtocol.parse(GameProtocol.batch(GameProtocolTest.SOURCE, 15, frame));
+        JsonObject recipe = payload.getAsJsonArray("events").get(0).getAsJsonObject();
+        JsonObject declared = payload.getAsJsonArray("templates").get(0).getAsJsonObject();
+        assertEquals(declared.get("templateId"), recipe.get("templateId"));
+        assertEquals(6, recipe.get("parallel").getAsInt());
+        assertEquals("1000", declared.getAsJsonArray("inputs").get(0).getAsJsonObject().get("amount").getAsString());
+        assertEquals("350", declared.getAsJsonArray("outputs").get(0).getAsJsonObject().get("amount").getAsString());
+        assertEquals("650", declared.getAsJsonArray("outputs").get(1).getAsJsonObject().get("amount").getAsString());
+    }
+
+    @Test
     void unknownIdentityOrUnrepresentableRecipeIsRejected() {
         assertThrows(IllegalArgumentException.class, () -> Slot.item("gregtech:ingot", 32767, 1, true, 10000));
         assertThrows(IllegalArgumentException.class, () -> Slot.item("", 1, 1, true, 10000));

@@ -20,6 +20,7 @@ import dev.ruikoto.gtnhplatform.game.CaptureSender;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Source;
 import dev.ruikoto.gtnhplatform.game.WireClient;
 import gregtech.api.metatileentity.implementations.MTEBasicMachine;
+import gregtech.api.metatileentity.implementations.MTEMultiBlockBase;
 import gregtech.api.util.GTRecipe;
 import net.minecraftforge.common.MinecraftForge;
 
@@ -115,6 +116,14 @@ public final class GameMonitorMod {
         ForgeObserver current = activeObserver;
         if (current != null) {
             current.observeBasicRecipe(machine, recipe);
+        }
+    }
+
+    /** 接收已提交的多方块配方和同次应用计算的并行数。 */
+    public static void observeMultiRecipe(MTEMultiBlockBase machine, GTRecipe recipe, int parallels) {
+        ForgeObserver current = activeObserver;
+        if (current != null) {
+            current.observeMultiRecipe(machine, recipe, parallels);
         }
     }
 

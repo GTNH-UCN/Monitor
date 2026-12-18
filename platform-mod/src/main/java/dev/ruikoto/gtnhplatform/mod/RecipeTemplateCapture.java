@@ -11,12 +11,12 @@ import dev.ruikoto.gtnhplatform.game.RecipeTemplate;
 import dev.ruikoto.gtnhplatform.game.RecipeTemplate.Slot;
 import gregtech.api.util.GTRecipe;
 
-/** 从当前已经提交的 GT 单方块配方复制协议能完整表达的模板。 */
-final class BasicRecipeTemplate {
+/** 从已经提交的 GT 配方复制协议能完整表达的模板。 */
+final class RecipeTemplateCapture {
 
-    private BasicRecipeTemplate() {}
+    private RecipeTemplateCapture() {}
 
-    static RecipeTemplate capture(GTRecipe recipe, int outputSlots) {
+    static RecipeTemplate capture(GTRecipe recipe, int itemOutputSlots, int fluidSlots) {
         if (recipe == null || recipe.getClass() != GTRecipe.class || recipe.mSpecialItems != null
             || recipe.mSpecialValue != 0 || recipe.isNBTSensitive || hasAlternatives(recipe.mAltFluidInputs)) {
             return null;
@@ -25,9 +25,9 @@ final class BasicRecipeTemplate {
         List<Slot> outputs = new ArrayList<>();
         try {
             items(recipe, recipe.mInputs, inputs, true, RecipeTemplate.MAX_SLOTS);
-            fluids(recipe, recipe.mFluidInputs, inputs, true);
-            items(recipe, recipe.mOutputs, outputs, false, outputSlots);
-            fluids(recipe, recipe.mFluidOutputs, outputs, false);
+            fluids(recipe, recipe.mFluidInputs, inputs, true, fluidSlots);
+            items(recipe, recipe.mOutputs, outputs, false, itemOutputSlots);
+            fluids(recipe, recipe.mFluidOutputs, outputs, false, fluidSlots);
             return new RecipeTemplate(inputs, outputs);
         } catch (IllegalArgumentException unsupportedSlot) {
             // 调用方按本 tick 记录模板缺口，保持未知槽位整条不入账。
@@ -61,14 +61,13 @@ final class BasicRecipeTemplate {
         }
     }
 
-    private static void fluids(GTRecipe recipe, FluidStack[] stacks, List<Slot> destination, boolean input) {
+    private static void fluids(GTRecipe recipe, FluidStack[] stacks, List<Slot> destination, boolean input, int maxSlots) {
         if (stacks == null) return;
         if (stacks.length > RecipeTemplate.MAX_SLOTS) throw new IllegalArgumentException("流体槽位过多");
         for (int index = 0; index < stacks.length; index++) {
             FluidStack stack = stacks[index];
             if (stack == null) continue;
-            // 该 Basic 路径只从首个流体槽匹配与写出。其他槽或标签须单独核实。
-            if (index != 0 || stack.tag != null || stack.getFluid() == null) {
+            if (index >= maxSlots || stack.tag != null || stack.getFluid() == null) {
                 throw new IllegalArgumentException("无法确认流体槽位");
             }
             int chance = input ? recipe.getFluidInputChance(index) : recipe.getFluidOutputChance(index);
