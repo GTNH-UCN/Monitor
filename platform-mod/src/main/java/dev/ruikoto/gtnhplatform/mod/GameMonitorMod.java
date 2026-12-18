@@ -12,8 +12,10 @@ import org.apache.logging.log4j.Logger;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Mod;
 import cpw.mods.fml.common.event.FMLServerStartedEvent;
+import cpw.mods.fml.common.event.FMLServerStartingEvent;
 import cpw.mods.fml.common.event.FMLServerStoppingEvent;
 import cpw.mods.fml.relauncher.Side;
+import dev.ruikoto.gtnhplatform.game.BindingReporter;
 import dev.ruikoto.gtnhplatform.game.CaptureSender;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Source;
 import dev.ruikoto.gtnhplatform.game.WireClient;
@@ -27,11 +29,21 @@ public final class GameMonitorMod {
     private static final Logger LOG = LogManager.getLogger("GTNH Platform Monitor");
     private ForgeObserver observer;
     private CaptureSender sender;
+    private BindingReporter bindingReporter;
+    private PlatformBindingCommand bindingCommand;
+
+    @Mod.EventHandler
+    public void commands(FMLServerStartingEvent event) {
+        if (observationEnabled() && "true".equals(System.getenv("GTNH_PLATFORM_VERIFIED_GAME_IDENTITY"))
+            && event.getServer().isServerInOnlineMode()) {
+            bindingCommand = new PlatformBindingCommand(event.getServer(), () -> bindingReporter);
+            event.registerServerCommand(bindingCommand);
+        }
+    }
 
     @Mod.EventHandler
     public void start(FMLServerStartedEvent event) {
-        if (FMLCommonHandler.instance().getSide() != Side.SERVER
-            || !"true".equals(System.getenv("GTNH_PLATFORM_OBSERVATION"))) {
+        if (!observationEnabled()) {
             return;
         }
         try {
@@ -42,8 +54,14 @@ public final class GameMonitorMod {
             WireClient wire = WireClient.forMod(URI.create(required("GTNH_PLATFORM_GAME_ORIGIN")),
                 Paths.get(required("GTNH_PLATFORM_TRUSTSTORE")), required("GTNH_PLATFORM_TRUST_PASSWORD").toCharArray(),
                 Paths.get(required("GTNH_PLATFORM_KEYSTORE")), required("GTNH_PLATFORM_KEY_PASSWORD").toCharArray());
-            sender = new CaptureSender(source, predecessor, required("GTNH_PLATFORM_START_PROOF"), wire, 120, 20, LOG::warn);
-            observer = new ForgeObserver(sender);
+            CaptureSender capture = new CaptureSender(source, predecessor, required("GTNH_PLATFORM_START_PROOF"),
+                wire, 120, 20, bindingCommand != null, LOG::warn);
+            sender = capture;
+            observer = new ForgeObserver(capture);
+            if (bindingCommand != null) {
+                bindingReporter = new BindingReporter(source, wire, capture::connected);
+                FMLCommonHandler.instance().bus().register(bindingCommand);
+            }
             FMLCommonHandler.instance().bus().register(observer);
             MinecraftForge.EVENT_BUS.register(observer);
         } catch (IOException | GeneralSecurityException | IllegalArgumentException ex) {
@@ -53,6 +71,15 @@ public final class GameMonitorMod {
 
     @Mod.EventHandler
     public void stop(FMLServerStoppingEvent event) {
+        if (bindingCommand != null) {
+            FMLCommonHandler.instance().bus().unregister(bindingCommand);
+            bindingCommand.stop();
+            bindingCommand = null;
+        }
+        if (bindingReporter != null) {
+            bindingReporter.close();
+            bindingReporter = null;
+        }
         if (observer != null) {
             FMLCommonHandler.instance().bus().unregister(observer);
             MinecraftForge.EVENT_BUS.unregister(observer);
@@ -62,6 +89,11 @@ public final class GameMonitorMod {
             sender.close();
             sender = null;
         }
+    }
+
+    private static boolean observationEnabled() {
+        return FMLCommonHandler.instance().getSide() == Side.SERVER
+            && "true".equals(System.getenv("GTNH_PLATFORM_OBSERVATION"));
     }
 
     private static String required(String environmentName) {

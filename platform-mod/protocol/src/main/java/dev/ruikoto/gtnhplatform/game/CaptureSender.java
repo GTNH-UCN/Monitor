@@ -31,6 +31,7 @@ public final class CaptureSender implements AutoCloseable {
     private final GameProtocol.Source source;
     private final UUID predecessor;
     private final String startProof;
+    private final boolean bindings;
     private final Transport transport;
     private final Consumer<String> diagnostic;
     private final ArrayBlockingQueue<Frame> live;
@@ -43,14 +44,16 @@ public final class CaptureSender implements AutoCloseable {
     private final AtomicLong lastTick = new AtomicLong();
     private volatile boolean active = true;
     private volatile boolean connected;
+    private volatile RestoredIdentities identities;
     private long nextSequence = 1;
     private int recentLive;
 
     public CaptureSender(GameProtocol.Source source, UUID predecessor, String startProof, Transport transport,
-        int liveLimit, int backfillLimit, Consumer<String> diagnostic) {
+        int liveLimit, int backfillLimit, boolean bindings, Consumer<String> diagnostic) {
         this.source = Objects.requireNonNull(source);
         this.predecessor = predecessor;
         this.startProof = startProof;
+        this.bindings = bindings;
         this.transport = Objects.requireNonNull(transport);
         this.diagnostic = Objects.requireNonNull(diagnostic);
         if (backfillLimit < 1) {
@@ -83,6 +86,11 @@ public final class CaptureSender implements AutoCloseable {
         return connected;
     }
 
+    /** 最近一次完整恢复快照。失联期间仅供观察核对，控制请求同时要求连接就绪。 */
+    public RestoredIdentities identities() {
+        return identities;
+    }
+
     public long droppedFrames() {
         return dropped.get();
     }
@@ -105,10 +113,17 @@ public final class CaptureSender implements AutoCloseable {
                     if (!connected) {
                         WireClient.Response response = transport.post(WireClient.Route.HELLO,
                             GameProtocol.hello(source, lastTick.get(), System.currentTimeMillis(), !registered, predecessor,
-                                startProof), false);
+                                startProof, bindings), false);
                         checkStatus(response.status);
-                        GameProtocol.requireHello(response.body, source.bootId);
+                        boolean identityReady = GameProtocol.requireHello(response.body, source.bootId);
                         registered = true;
+                        if (!identityReady) {
+                            throw new IOException("机器身份索引暂不可用");
+                        }
+                        identities = RestoredIdentities.fetch(transport, source);
+                        if (!active) {
+                            break;
+                        }
                         connected = true;
                     }
                     pending = selectPending();
@@ -191,7 +206,7 @@ public final class CaptureSender implements AutoCloseable {
             new Ticks(Math.min(old.from, from), Math.max(old.to, to)));
     }
 
-    private static void checkStatus(int status) throws IOException {
+    static void checkStatus(int status) throws IOException {
         if (status == 200) {
             return;
         }

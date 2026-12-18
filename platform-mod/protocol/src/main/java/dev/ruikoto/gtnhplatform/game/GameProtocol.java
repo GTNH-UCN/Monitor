@@ -222,11 +222,15 @@ public final class GameProtocol {
         }
     }
 
-    public static byte[] hello(Source source, long gameTick, long time, boolean first, UUID predecessor, String startProof) {
+    public static byte[] hello(Source source, long gameTick, long time, boolean first, UUID predecessor, String startProof,
+        boolean bindings) {
         JsonObject object = source.envelope(time);
         object.addProperty("gameTick", Long.toString(gameTick));
         JsonArray capabilities = new JsonArray();
         capabilities.add(JSON.toJsonTree("monitor.observe"));
+        if (bindings) {
+            capabilities.add(JSON.toJsonTree("minecraft.bind"));
+        }
         object.add("capabilities", capabilities);
         object.addProperty("purpose", first ? "start" : "observe");
         object.add("predecessorBootId", JSON.toJsonTree(first ? predecessor : null));
@@ -250,13 +254,35 @@ public final class GameProtocol {
         return encode(object);
     }
 
-    public static void requireHello(byte[] body, UUID bootId) {
+    public static boolean requireHello(byte[] body, UUID bootId) {
         JsonObject hello = parse(body);
         requireProtocol(hello, bootId);
         if (!"current".equals(stringProperty(hello, "status"))
             || !bootId.toString().equals(stringProperty(hello, "activeBootId"))) {
             throw new IllegalArgumentException("当前启动批次未获准采集");
         }
+        String identityState = stringProperty(hello, "identityState");
+        if (!"ready".equals(identityState) && !"unavailable".equals(identityState)) {
+            throw new IllegalArgumentException("身份恢复状态无效");
+        }
+        return "ready".equals(identityState);
+    }
+
+    static byte[] identityRequest(Source source, long time, int limit, String cursor) {
+        JsonObject request = source.envelope(time);
+        request.addProperty("limit", limit);
+        if (cursor != null) {
+            request.addProperty("cursor", cursor);
+        }
+        return encode(request);
+    }
+
+    static byte[] bindingReport(Source source, long time, UUID request, UUID player, String challengeCode) {
+        JsonObject report = source.envelope(time);
+        report.addProperty("requestId", request.toString());
+        report.addProperty("playerUuid", player.toString());
+        report.addProperty("challengeCode", challengeCode);
+        return encode(report);
     }
 
     public static void requireAck(byte[] body, UUID bootId, long sequence) {
@@ -290,7 +316,7 @@ public final class GameProtocol {
         return JSON.toJson(document).getBytes(StandardCharsets.UTF_8);
     }
 
-    private static void requireProtocol(JsonObject document, UUID bootId) {
+    static void requireProtocol(JsonObject document, UUID bootId) {
         JsonElement version = document.get("protocolVersion");
         if (version == null || !version.isJsonPrimitive() || !version.getAsJsonPrimitive().isNumber()
             || !"1".equals(version.getAsString()) || !bootId.toString().equals(stringProperty(document, "bootId"))) {
@@ -298,7 +324,7 @@ public final class GameProtocol {
         }
     }
 
-    private static String stringProperty(JsonObject document, String key) {
+    static String stringProperty(JsonObject document, String key) {
         JsonElement value = document.get(key);
         if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
             throw new IllegalArgumentException("协议字段类型错误");

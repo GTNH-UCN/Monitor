@@ -33,6 +33,7 @@ final class CaptureSenderTest {
     @Timeout(10)
     void lostReceiptReplaysSameBatchWhileGameContinuesAndReportsOverflow() throws Exception {
         byte[] hello = Files.readAllBytes(GameProtocolTest.FIXTURES.resolve("hello-ready-a.json"));
+        byte[] identities = Files.readAllBytes(GameProtocolTest.FIXTURES.resolve("identity-empty.json"));
         CountDownLatch firstBatch = new CountDownLatch(1);
         CountDownLatch unplugged = new CountDownLatch(1);
         CountDownLatch gapReceived = new CountDownLatch(1);
@@ -46,6 +47,9 @@ final class CaptureSenderTest {
                 int count = handshakes.incrementAndGet();
                 assertEquals(count == 1 ? "start" : "observe", GameProtocol.parse(body).get("purpose").getAsString());
                 return new WireClient.Response(200, hello);
+            }
+            if (route == WireClient.Route.IDENTITIES) {
+                return new WireClient.Response(200, identities);
             }
             assertTrue(gzip);
             requests.add(body.clone());
@@ -63,7 +67,7 @@ final class CaptureSenderTest {
             }
             return acknowledgement(batch);
         };
-        try (CaptureSender sender = new CaptureSender(SOURCE, null, null, transport, 2, 1, ignored -> {})) {
+        try (CaptureSender sender = new CaptureSender(SOURCE, null, null, transport, 2, 1, false, ignored -> {})) {
             assertTrue(sender.offer(frame(0)));
             assertTrue(firstBatch.await(3, TimeUnit.SECONDS));
             // 通信线程仍卡在未返回的响应，游戏线程可以立即写满有界队列。
@@ -86,20 +90,60 @@ final class CaptureSenderTest {
     @Timeout(5)
     void unexpectedBatchAckStopsWithoutTreatingItAsPersisted() throws Exception {
         byte[] hello = Files.readAllBytes(GameProtocolTest.FIXTURES.resolve("hello-ready-a.json"));
+        byte[] identities = Files.readAllBytes(GameProtocolTest.FIXTURES.resolve("identity-empty.json"));
         CountDownLatch stopped = new CountDownLatch(1);
         CaptureSender.Transport transport = (route, body, gzip) -> {
             if (route == WireClient.Route.HELLO) {
                 return new WireClient.Response(200, hello);
             }
+            if (route == WireClient.Route.IDENTITIES) {
+                return new WireClient.Response(200, identities);
+            }
             JsonObject batch = GameProtocol.parse(body);
             batch.addProperty("batchSeq", "99");
             return acknowledgement(batch);
         };
-        try (CaptureSender sender = new CaptureSender(SOURCE, null, null, transport, 2, 2, ignored -> stopped.countDown())) {
+        try (CaptureSender sender = new CaptureSender(SOURCE, null, null, transport, 2, 2, false, ignored -> stopped.countDown())) {
             assertTrue(sender.offer(frame(1)));
             assertTrue(stopped.await(3, TimeUnit.SECONDS));
             assertEquals(0, sender.acknowledgedBatches());
             assertEquals(1, sender.failedAttempts());
+        }
+    }
+
+    @Test
+    @Timeout(5)
+    void keepsBufferedFramesAndBlocksControlUntilCompleteIdentityRecovery() throws Exception {
+        byte[] hello = Files.readAllBytes(GameProtocolTest.FIXTURES.resolve("hello-ready-a.json"));
+        byte[] identities = Files.readAllBytes(GameProtocolTest.FIXTURES.resolve("identity-empty.json"));
+        AtomicInteger pages = new AtomicInteger();
+        CountDownLatch waitingForIdentity = new CountDownLatch(1);
+        CountDownLatch releaseIdentity = new CountDownLatch(1);
+        CountDownLatch batch = new CountDownLatch(1);
+        CaptureSender.Transport transport = (route, body, gzip) -> {
+            if (route == WireClient.Route.HELLO) {
+                return new WireClient.Response(200, hello);
+            }
+            if (route == WireClient.Route.IDENTITIES) {
+                if (pages.incrementAndGet() == 1) {
+                    return new WireClient.Response(503, new byte[0]);
+                }
+                waitingForIdentity.countDown();
+                await(releaseIdentity);
+                return new WireClient.Response(200, identities);
+            }
+            batch.countDown();
+            return acknowledgement(GameProtocol.parse(body));
+        };
+        try (CaptureSender sender = new CaptureSender(SOURCE, null, null, transport, 2, 1, true, ignored -> {})) {
+            assertTrue(waitingForIdentity.await(3, TimeUnit.SECONDS));
+            assertFalse(sender.connected());
+            assertTrue(sender.offer(frame(0)));
+            assertEquals(1, batch.getCount());
+            releaseIdentity.countDown();
+            assertTrue(batch.await(2, TimeUnit.SECONDS));
+            assertTrue(sender.connected());
+            assertEquals(2, pages.get());
         }
     }
 

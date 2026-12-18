@@ -26,6 +26,7 @@ import dev.ruikoto.gtnhplatform.game.GameProtocol.Event;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Frame;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Gap;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Snapshot;
+import dev.ruikoto.gtnhplatform.game.RestoredIdentities;
 import gregtech.api.interfaces.metatileentity.IMetaTileEntity;
 import gregtech.api.metatileentity.BaseMetaTileEntity;
 import gregtech.api.metatileentity.implementations.MTEBasicMachine;
@@ -67,12 +68,17 @@ final class ForgeObserver {
         }
         tick++;
         long time = System.currentTimeMillis();
-        WorldServer[] worlds = DimensionManager.getWorlds();
-        long stop = System.nanoTime() + MAX_SCAN_NANOS;
-        int worldCount = worlds.length;
-        for (int i = 0; i < worldCount && System.nanoTime() < stop; i++) {
-            WorldServer world = worlds[Math.floorMod(worldOffset++, worldCount)];
-            scan(world, Math.max(1, TILES_PER_TICK / worldCount), time, stop);
+        RestoredIdentities identities = sender.identities();
+        if (identities == null) {
+            missingIdentity = true;
+        } else {
+            WorldServer[] worlds = DimensionManager.getWorlds();
+            long stop = System.nanoTime() + MAX_SCAN_NANOS;
+            int worldCount = worlds.length;
+            for (int i = 0; i < worldCount && System.nanoTime() < stop; i++) {
+                WorldServer world = worlds[Math.floorMod(worldOffset++, worldCount)];
+                scan(world, Math.max(1, TILES_PER_TICK / worldCount), time, stop, identities);
+            }
         }
         if (tick % FLUSH_EVERY_TICKS != 0) {
             return;
@@ -108,7 +114,7 @@ final class ForgeObserver {
         }
     }
 
-    private void scan(WorldServer world, int budget, long time, long stop) {
+    private void scan(WorldServer world, int budget, long time, long stop, RestoredIdentities identities) {
         List<TileEntity> tiles = world.loadedTileEntityList;
         if (tiles.isEmpty()) {
             return;
@@ -120,13 +126,13 @@ final class ForgeObserver {
             index = (index + 1) % tiles.size();
             if (tile instanceof BaseMetaTileEntity && !tile.isInvalid()
                 && world.getChunkProvider().chunkExists(tile.xCoord >> 4, tile.zCoord >> 4)) {
-                observe((BaseMetaTileEntity) tile, dimension, time);
+                observe((BaseMetaTileEntity) tile, dimension, time, identities);
             }
         }
         worldOffsets.put(dimension, index);
     }
 
-    private void observe(BaseMetaTileEntity tile, int dimension, long time) {
+    private void observe(BaseMetaTileEntity tile, int dimension, long time, RestoredIdentities identities) {
         IMetaTileEntity meta = tile.getMetaTileEntity();
         if (meta == null) {
             return;
@@ -145,7 +151,8 @@ final class ForgeObserver {
         if (prior != null && prior.conflict) {
             return;
         }
-        boolean conflict = prior != null && (prior.x != tile.xCoord || prior.y != tile.yCoord
+        boolean conflict = identities.conflicts(id, dimension, tile.xCoord, tile.yCoord, tile.zCoord, model)
+            || prior != null && (prior.x != tile.xCoord || prior.y != tile.yCoord
             || prior.z != tile.zCoord || prior.dimension != dimension || !prior.model.equals(model));
         if (prior == null || conflict) {
             String name = meta.getLocalName();
@@ -157,8 +164,8 @@ final class ForgeObserver {
             directory.add(new DirectoryEntry(id, dimension, tile.xCoord, tile.yCoord, tile.zCoord, model, name, conflict));
         }
         if (conflict) {
-            tracked.put(id, new Observation(prior.dimension, prior.x, prior.y, prior.z, prior.model, prior.tick,
-                prior.chunkEpoch, prior.worldEpoch, true));
+            tracked.put(id, new Observation(dimension, tile.xCoord, tile.yCoord, tile.zCoord, model, tick, 0, 0, true));
+            missingIdentity = true;
             return;
         }
         ChunkPosition chunk = new ChunkPosition(dimension, tile.xCoord >> 4, tile.zCoord >> 4);

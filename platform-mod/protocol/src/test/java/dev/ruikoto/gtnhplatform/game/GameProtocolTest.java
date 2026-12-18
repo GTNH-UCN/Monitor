@@ -35,7 +35,7 @@ final class GameProtocolTest {
 
     @Test
     void javaHelloMatchesSharedFixture() throws Exception {
-        byte[] encoded = GameProtocol.hello(SOURCE, 0, TIME, true, null, null);
+        byte[] encoded = GameProtocol.hello(SOURCE, 0, TIME, true, null, null, false);
         assertEquals(GameProtocolTest.fixture("hello-a.json"), GameProtocol.parse(encoded));
         GameProtocol.requireHello(Files.readAllBytes(FIXTURES.resolve("hello-ready-a.json")), BOOT);
     }
