@@ -19,6 +19,7 @@ import dev.ruikoto.gtnhplatform.game.BindingReporter;
 import dev.ruikoto.gtnhplatform.game.CaptureSender;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Source;
 import dev.ruikoto.gtnhplatform.game.WireClient;
+import gregtech.api.metatileentity.implementations.MTEBasicMachine;
 import net.minecraftforge.common.MinecraftForge;
 
 @Mod(modid = GameMonitorMod.ID, name = "GTNH Platform Monitor", version = "0.1.0", acceptableRemoteVersions = "*",
@@ -27,6 +28,7 @@ public final class GameMonitorMod {
 
     public static final String ID = "gtnhplatformmonitor";
     private static final Logger LOG = LogManager.getLogger("GTNH Platform Monitor");
+    private static volatile ForgeObserver activeObserver;
     private ForgeObserver observer;
     private CaptureSender sender;
     private BindingReporter bindingReporter;
@@ -64,6 +66,7 @@ public final class GameMonitorMod {
             }
             FMLCommonHandler.instance().bus().register(observer);
             MinecraftForge.EVENT_BUS.register(observer);
+            activeObserver = observer;
         } catch (IOException | GeneralSecurityException | IllegalArgumentException ex) {
             LOG.error("无法启动游戏采集，请检查启动证明、采集地址和证书配置（{}）", ex.getClass().getSimpleName());
         }
@@ -71,6 +74,7 @@ public final class GameMonitorMod {
 
     @Mod.EventHandler
     public void stop(FMLServerStoppingEvent event) {
+        activeObserver = null;
         if (bindingCommand != null) {
             FMLCommonHandler.instance().bus().unregister(bindingCommand);
             bindingCommand.stop();
@@ -88,6 +92,14 @@ public final class GameMonitorMod {
         if (sender != null) {
             sender.close();
             sender = null;
+        }
+    }
+
+    /** 接收 GT 原有加工扣能调用的结果。采集关闭时该回调不读取机器。 */
+    public static void observeBasicDrain(MTEBasicMachine machine, boolean success) {
+        ForgeObserver current = activeObserver;
+        if (current != null) {
+            current.observeBasicDrain(machine, success);
         }
     }
 

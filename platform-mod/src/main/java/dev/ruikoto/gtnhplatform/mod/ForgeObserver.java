@@ -1,14 +1,17 @@
 package dev.ruikoto.gtnhplatform.mod;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
 import net.minecraft.tileentity.TileEntity;
+import net.minecraft.world.World;
 import net.minecraft.world.WorldServer;
 import net.minecraftforge.common.DimensionManager;
 import net.minecraftforge.event.world.ChunkEvent;
@@ -16,6 +19,7 @@ import net.minecraftforge.event.world.WorldEvent;
 
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
+import dev.ruikoto.gtnhplatform.game.BasicDrainFaults;
 import dev.ruikoto.gtnhplatform.game.CaptureSender;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Activity;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Availability;
@@ -23,11 +27,13 @@ import dev.ruikoto.gtnhplatform.game.GameProtocol.Coverage;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.DirectoryEntry;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.EnergyKind;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Event;
+import dev.ruikoto.gtnhplatform.game.GameProtocol.Fault;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Frame;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Gap;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Snapshot;
 import dev.ruikoto.gtnhplatform.game.RestoredIdentities;
 import gregtech.api.interfaces.metatileentity.IMetaTileEntity;
+import gregtech.api.interfaces.tileentity.IGregTechTileEntity;
 import gregtech.api.metatileentity.BaseMetaTileEntity;
 import gregtech.api.metatileentity.implementations.MTEBasicMachine;
 import gregtech.api.metatileentity.implementations.MTEBasicMachineBronze;
@@ -35,19 +41,23 @@ import gregtech.api.metatileentity.implementations.MTEExtendedPowerMultiBlockBas
 import gregtech.api.metatileentity.implementations.MTEMultiBlockBase;
 import gregtech.api.metatileentity.implementations.MTETieredMachineBlock;
 
-/** 分批遍历已加载方块实体。只读取现有标识和已知机器的公开运行状态。 */
+/** 读取已加载机器的状态和 GT 原有供能事件，在游戏线程维护采集顺序。 */
 final class ForgeObserver {
 
+    private static final Logger LOG = LogManager.getLogger("GTNH Platform Monitor");
     private static final int TILES_PER_TICK = 48;
     private static final long MAX_SCAN_NANOS = 1_500_000;
     private static final int MAX_TRACKED = 12000;
     private static final int FLUSH_EVERY_TICKS = 20;
     private static final int COVERAGE_MAX_TICKS = 40;
+    private static final int FAULTS_PER_FRAME = 512;
     private final CaptureSender sender;
+    private final Thread gameThread = Thread.currentThread();
     private final Map<Integer, Integer> worldOffsets = new HashMap<>();
     private final Map<ChunkPosition, Long> chunkEpochs = new HashMap<>();
     private final Map<Integer, Long> worldEpochs = new HashMap<>();
     private final Map<UUID, Observation> tracked = new HashMap<>();
+    private final BasicDrainFaults basicFaults = new BasicDrainFaults();
     private final List<Coverage> coverage = new ArrayList<>();
     private final List<DirectoryEntry> directory = new ArrayList<>();
     private final List<Event> events = new ArrayList<>();
@@ -55,7 +65,11 @@ final class ForgeObserver {
     private long sequence;
     private long frameFrom;
     private int worldOffset;
+    private int faultCount;
     private boolean missingIdentity;
+    private boolean faultOverflow;
+    private boolean faultUnavailable;
+    private long lastHookWarning;
 
     ForgeObserver(CaptureSender sender) {
         this.sender = Objects.requireNonNull(sender);
@@ -83,17 +97,72 @@ final class ForgeObserver {
         if (tick % FLUSH_EVERY_TICKS != 0) {
             return;
         }
-        if (!events.isEmpty() || !directory.isEmpty() || missingIdentity) {
-            List<Gap> gaps = missingIdentity
-                ? Collections.singletonList(new Gap(tick - FLUSH_EVERY_TICKS + 1, tick + 1, "identity_unavailable"))
-                : Collections.emptyList();
-            sender.offer(new Frame(frameFrom, tick + 1, time, coverage, events, gaps, directory));
+        if (!events.isEmpty() || !directory.isEmpty() || missingIdentity || faultOverflow || faultUnavailable) {
+            long gapFrom = tick - FLUSH_EVERY_TICKS + 1;
+            List<Gap> gaps = new ArrayList<>(3);
+            if (missingIdentity) gaps.add(new Gap(gapFrom, tick + 1, "identity_unavailable"));
+            if (faultOverflow) gaps.add(new Gap(gapFrom, tick + 1, "overflow"));
+            if (faultUnavailable) gaps.add(new Gap(gapFrom, tick + 1, "source_unavailable"));
+            if (!sender.offer(new Frame(frameFrom, tick + 1, time, coverage, events, gaps, directory))) {
+                basicFaults.rollback(events);
+            }
         }
         coverage.clear();
         directory.clear();
         events.clear();
+        faultCount = 0;
         missingIdentity = false;
+        faultOverflow = false;
+        faultUnavailable = false;
         frameFrom = tick + 1;
+    }
+
+    void observeBasicDrain(MTEBasicMachine machine, boolean success) {
+        if (Thread.currentThread() != gameThread) {
+            return;
+        }
+        try {
+            recordBasicDrain(machine.getBaseMetaTileEntity(), success);
+        } catch (RuntimeException ex) {
+            faultUnavailable = true;
+            long now = System.currentTimeMillis();
+            if (now - lastHookWarning >= 30_000 || now < lastHookWarning) {
+                lastHookWarning = now;
+                LOG.warn("单方块供能事件采集失败，已记录覆盖缺口", ex);
+            }
+        }
+    }
+
+    private void recordBasicDrain(IGregTechTileEntity base, boolean success) {
+        if (!(base instanceof BaseMetaTileEntity)) return;
+        BaseMetaTileEntity tile = (BaseMetaTileEntity) base;
+        World world = tile.getWorldObj();
+        if (world == null || world.isRemote || tile.isInvalid()) return;
+        UUID id = tile instanceof ExistingMachineId ? ((ExistingMachineId) tile).gtnhplatform$existingMachineId() : null;
+        if (id == null) {
+            missingIdentity |= !success;
+            return;
+        }
+        String fault = basicFaults.transition(id, tile.isSteampowered(), success);
+        if (fault == null) return;
+        Observation prior = tracked.get(id);
+        RestoredIdentities identities = sender.identities();
+        int dimension = world.provider.dimensionId;
+        String model = "gregtech." + tile.getMetaTileID();
+        if (prior == null || prior.conflict || identities == null || !prior.matches(dimension, tile, model)
+            || identities.conflicts(id, dimension, tile.xCoord, tile.yCoord, tile.zCoord, model)) {
+            missingIdentity = true;
+            return;
+        }
+        if (faultCount == FAULTS_PER_FRAME) {
+            faultOverflow = true;
+            return;
+        }
+        // GT 加工回调先于 END；使用接下来进入采集批次的 tick。
+        events.add(new Fault(id, ++sequence, tick + 1, System.currentTimeMillis(), fault, success,
+            success ? "drainEnergyForProcess_succeeded" : "drainEnergyForProcess"));
+        basicFaults.apply(id, fault, success);
+        faultCount++;
     }
 
     @SubscribeEvent
@@ -152,8 +221,7 @@ final class ForgeObserver {
             return;
         }
         boolean conflict = identities.conflicts(id, dimension, tile.xCoord, tile.yCoord, tile.zCoord, model)
-            || prior != null && (prior.x != tile.xCoord || prior.y != tile.yCoord
-            || prior.z != tile.zCoord || prior.dimension != dimension || !prior.model.equals(model));
+            || prior != null && !prior.matches(dimension, tile, model);
         if (prior == null || conflict) {
             String name = meta.getLocalName();
             if (name == null || name.isEmpty()) {
@@ -265,6 +333,11 @@ final class ForgeObserver {
             this.chunkEpoch = chunkEpoch;
             this.worldEpoch = worldEpoch;
             this.conflict = conflict;
+        }
+
+        boolean matches(int dimension, BaseMetaTileEntity tile, String model) {
+            return this.dimension == dimension && x == tile.xCoord && y == tile.yCoord && z == tile.zCoord
+                && this.model.equals(model);
         }
     }
 }
