@@ -2,8 +2,10 @@ package dev.ruikoto.gtnhplatform.game;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -24,6 +26,7 @@ public final class CaptureSender implements AutoCloseable {
     }
 
     private static final int LIVE_BURST = 4;
+    private static final int MAX_EXACT_GAPS = 64;
     private static final long RETRY_BASE_MS = 200;
     private static final long RETRY_MAX_MS = 4000;
     private final Thread gameThread = Thread.currentThread();
@@ -37,7 +40,7 @@ public final class CaptureSender implements AutoCloseable {
     private final ArrayBlockingQueue<Frame> live;
     private final Deque<Pending> backfill = new ArrayDeque<>();
     private final int backfillLimit;
-    private final AtomicReference<Ticks> overflow = new AtomicReference<>();
+    private final AtomicReference<Losses> overflow = new AtomicReference<>(Losses.EMPTY);
     private final AtomicLong dropped = new AtomicLong();
     private final AtomicLong acknowledged = new AtomicLong();
     private final AtomicLong failed = new AtomicLong();
@@ -145,7 +148,7 @@ public final class CaptureSender implements AutoCloseable {
                     if (pending != null) {
                         if (backfill.size() == backfillLimit) {
                             Pending oldest = backfill.removeLast();
-                            recordDrop(oldest.fromTick, oldest.toTick);
+                            recordAbandoned(oldest);
                         }
                         backfill.addFirst(pending);
                         pending = null;
@@ -190,20 +193,40 @@ public final class CaptureSender implements AutoCloseable {
     }
 
     private Pending selectGap() {
-        Ticks missing = overflow.getAndSet(null);
-        if (missing == null) {
-            return null;
+        Losses missing = overflow.getAndSet(Losses.EMPTY);
+        if (missing == Losses.EMPTY) return null;
+        List<Gap> gaps = new ArrayList<>();
+        long from = Long.MAX_VALUE;
+        long to = 0;
+        for (Ticks interval : missing.exact) {
+            gaps.add(new Gap(interval.from, interval.to, "overflow"));
+            from = Math.min(from, interval.from);
+            to = Math.max(to, interval.to);
         }
-        Frame gap = new Frame(missing.from, missing.to, System.currentTimeMillis(), Collections.emptyList(),
-            Collections.emptyList(), Collections.singletonList(new Gap(missing.from, missing.to, "overflow")),
+        if (missing.uncertain != null) {
+            Ticks interval = missing.uncertain;
+            gaps.add(new Gap(interval.from, interval.to, "overflow_uncertain"));
+            from = Math.min(from, interval.from);
+            to = Math.max(to, interval.to);
+        }
+        Frame gap = new Frame(from, to, System.currentTimeMillis(), Collections.emptyList(), Collections.emptyList(), gaps,
             Collections.emptyList());
-        return new Pending(nextSequence++, source, gap);
+        return new Pending(nextSequence++, source, gap, missing);
     }
 
     private void recordDrop(long from, long to) {
         dropped.incrementAndGet();
-        overflow.getAndUpdate(old -> old == null ? new Ticks(from, to) :
-            new Ticks(Math.min(old.from, from), Math.max(old.to, to)));
+        overflow.getAndUpdate(old -> old.withExact(new Ticks(from, to)));
+    }
+
+    private void recordAbandoned(Pending pending) {
+        if (pending.losses == null) {
+            dropped.incrementAndGet();
+            // 旧批次可能已经落库，未取得的确认只说明该窗口的交付结果未知。
+            overflow.getAndUpdate(old -> old.withUncertain(new Ticks(pending.fromTick, pending.toTick)));
+        } else {
+            overflow.getAndUpdate(old -> old.merge(pending.losses));
+        }
     }
 
     static void checkStatus(int status) throws IOException {
@@ -231,6 +254,45 @@ public final class CaptureSender implements AutoCloseable {
             this.from = from;
             this.to = to;
         }
+
+        Ticks spanning(Ticks other) {
+            return new Ticks(Math.min(from, other.from), Math.max(to, other.to));
+        }
+    }
+
+    /** 精确区间只合并相交或相邻的帧，区间数量超限时保留已记录的精确证据。 */
+    private static final class Losses {
+        static final Losses EMPTY = new Losses(Collections.emptyList(), null);
+        final List<Ticks> exact;
+        final Ticks uncertain;
+
+        Losses(List<Ticks> exact, Ticks uncertain) {
+            this.exact = exact;
+            this.uncertain = uncertain;
+        }
+
+        Losses withExact(Ticks interval) {
+            int start = 0;
+            while (start < exact.size() && exact.get(start).to < interval.from) start++;
+            int end = start;
+            while (end < exact.size() && exact.get(end).from <= interval.to) interval = interval.spanning(exact.get(end++));
+            if (start == end && exact.size() == MAX_EXACT_GAPS) return withUncertain(interval);
+            List<Ticks> merged = new ArrayList<>(exact.size() + 1);
+            merged.addAll(exact.subList(0, start));
+            merged.add(interval);
+            merged.addAll(exact.subList(end, exact.size()));
+            return new Losses(merged, uncertain);
+        }
+
+        Losses withUncertain(Ticks interval) {
+            return new Losses(exact, uncertain == null ? interval : uncertain.spanning(interval));
+        }
+
+        Losses merge(Losses other) {
+            Losses merged = this;
+            for (Ticks interval : other.exact) merged = merged.withExact(interval);
+            return other.uncertain == null ? merged : merged.withUncertain(other.uncertain);
+        }
     }
 
     private static final class Pending {
@@ -238,12 +300,18 @@ public final class CaptureSender implements AutoCloseable {
         final long fromTick;
         final long toTick;
         final byte[] body;
+        final Losses losses;
 
         Pending(long sequence, GameProtocol.Source source, Frame frame) {
+            this(sequence, source, frame, null);
+        }
+
+        Pending(long sequence, GameProtocol.Source source, Frame frame, Losses losses) {
             this.sequence = sequence;
             this.fromTick = frame.fromTick;
             this.toTick = frame.toTick;
             this.body = GameProtocol.batch(source, sequence, frame);
+            this.losses = losses;
         }
     }
 }
