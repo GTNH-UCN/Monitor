@@ -35,6 +35,7 @@ import dev.ruikoto.gtnhplatform.game.GameProtocol.Recipe;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Snapshot;
 import dev.ruikoto.gtnhplatform.game.ObservationLifecycle;
 import dev.ruikoto.gtnhplatform.game.ObservationLifecycle.Unload;
+import dev.ruikoto.gtnhplatform.game.RecipeBoundaries;
 import dev.ruikoto.gtnhplatform.game.RecipeTemplate;
 import dev.ruikoto.gtnhplatform.game.RestoredIdentities;
 import gregtech.api.interfaces.metatileentity.IMetaTileEntity;
@@ -73,6 +74,7 @@ final class ForgeObserver {
     private final List<UUID> trackedOrder = new ArrayList<>();
     private final List<Observation> unloads = new ArrayList<>();
     private final BasicDrainFaults basicFaults = new BasicDrainFaults();
+    private final RecipeBoundaries recipeBoundaries = new RecipeBoundaries();
     private final List<Coverage> coverage = new ArrayList<>();
     private final Map<UUID, DirectoryEntry> directory = new LinkedHashMap<>();
     private final List<Event> events = new ArrayList<>();
@@ -89,6 +91,7 @@ final class ForgeObserver {
     private boolean faultUnavailable;
     private boolean templateUnavailable;
     private long lastHookWarning;
+    private long observedDroppedFrames;
 
     ForgeObserver(CaptureSender sender) {
         this.sender = Objects.requireNonNull(sender);
@@ -100,6 +103,7 @@ final class ForgeObserver {
             return;
         }
         tick++;
+        checkDroppedFrames();
         long time = System.currentTimeMillis();
         RestoredIdentities identities = sender.identities();
         if (identities == null) {
@@ -130,6 +134,9 @@ final class ForgeObserver {
                 basicFaults.rollback(events);
                 for (Observation unloaded : unloads) unloaded.unloadedReported = false;
                 for (UUID id : directory.keySet()) tracked.get(id).directoryTick = -1;
+                recipeBoundaries.interruptAll();
+            } else if (!gaps.isEmpty()) {
+                recipeBoundaries.interruptAll();
             }
         }
         coverage.clear();
@@ -202,26 +209,48 @@ final class ForgeObserver {
         if (world == null || world.isRemote || tile.isInvalid()) return;
         UUID id = existingId(tile);
         if (id == null || !trustedObservation(id, tile, world.provider.dimensionId)) {
+            if (id != null) recipeBoundaries.interrupt(id);
             missingIdentity = true;
             return;
         }
         if (recipeCount == RECIPES_PER_FRAME || events.size() == MAX_EVENTS) {
+            recipeBoundaries.interrupt(id);
             eventOverflow = true;
             return;
         }
         RecipeTemplate template = RecipeTemplateCapture.capture(recipe, itemOutputSlots, fluidSlots);
         if (template == null) {
+            recipeBoundaries.interrupt(id);
             templateUnavailable = true;
             return;
         }
         if (templates.size() == TEMPLATES_PER_FRAME && !templates.containsKey(template.templateId)) {
+            recipeBoundaries.interrupt(id);
             eventOverflow = true;
             return;
         }
         templates.putIfAbsent(template.templateId, template);
-        // 每条记录对应已确认的单次提交，独立成段，避免跨断档推断连续加工。
-        events.add(new Recipe(id, ++sequence, tick + 1, System.currentTimeMillis(), template.templateId, parallels, true));
+        checkDroppedFrames();
+        Observation prior = tracked.get(id);
+        long commitTick = tick + 1;
+        long time = System.currentTimeMillis();
+        Unload chunkEpoch = chunkEpochs.get(prior.chunk);
+        Unload worldEpoch = worldEpochs.get(prior.identity.dimension);
+        long lastLoaded = commitTick - prior.tick <= COVERAGE_MAX_TICKS
+            && prior.chunkEpoch == chunkEpoch && prior.worldEpoch == worldEpoch
+            && !missingIdentity && !eventOverflow && !faultUnavailable && !templateUnavailable ? prior.tick : -1;
+        boolean boundary = recipeBoundaries.commit(id, template.templateId, parallels, commitTick, time, lastLoaded,
+            chunkEpoch, worldEpoch);
+        events.add(new Recipe(id, ++sequence, commitTick, time, template.templateId, parallels, boundary));
         recipeCount++;
+    }
+
+    private void checkDroppedFrames() {
+        long dropped = sender.droppedFrames();
+        if (dropped != observedDroppedFrames) {
+            observedDroppedFrames = dropped;
+            recipeBoundaries.interruptAll();
+        }
     }
 
     private void recordBasicDrain(IGregTechTileEntity base, boolean success) {
@@ -234,6 +263,7 @@ final class ForgeObserver {
             missingIdentity |= !success;
             return;
         }
+        if (!success) recipeBoundaries.interrupt(id);
         String fault = basicFaults.transition(id, tile.isSteampowered(), success);
         if (fault == null) return;
         if (!trustedObservation(id, tile, world.provider.dimensionId)) {
@@ -303,6 +333,7 @@ final class ForgeObserver {
         }
         events.add(new Snapshot(identity.machineId, ++sequence, evidence.tick, evidence.observedAt, Availability.UNLOADED,
             Activity.UNKNOWN, EnergyKind.UNKNOWN, null, null, 0, 0, null, null));
+        recipeBoundaries.unload(identity.machineId, evidence.tick);
         frameFrom = Math.min(frameFrom, evidence.tick);
         prior.unloadedReported = true;
         unloads.add(prior);
@@ -387,18 +418,25 @@ final class ForgeObserver {
         if (prior == null) trackedOrder.add(id);
         tracked.put(id, new Observation(identity, chunk, tick, chunkEpoch, worldEpoch, directoryTick, conflict));
         if (conflict) {
+            recipeBoundaries.interrupt(id);
             missingIdentity = true;
             return;
         }
+        long coveredFrom = -1;
         if (prior != null && prior.chunkEpoch == chunkEpoch && prior.worldEpoch == worldEpoch
             && tick > prior.tick && tick - prior.tick <= COVERAGE_MAX_TICKS) {
             if (coverage.size() == MAX_COVERAGE) eventOverflow = true;
             else {
                 coverage.add(new Coverage(id, prior.tick, tick));
                 frameFrom = Math.min(frameFrom, prior.tick);
+                coveredFrom = prior.tick;
             }
         }
-        events.add(snapshot(tile, meta, id, time));
+        Snapshot snapshot = snapshot(tile, meta, id, time);
+        boolean startingBasic = meta instanceof MTEBasicMachine && snapshot.activity == Activity.IDLE
+            && snapshot.progress == 0 && snapshot.maxProgress > 0;
+        recipeBoundaries.sample(id, tick, coveredFrom, snapshot.activity, startingBasic);
+        events.add(snapshot);
     }
 
     private Snapshot snapshot(BaseMetaTileEntity tile, IMetaTileEntity meta, UUID id, long time) {
