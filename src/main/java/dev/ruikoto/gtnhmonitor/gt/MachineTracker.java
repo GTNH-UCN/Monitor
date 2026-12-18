@@ -17,6 +17,7 @@ import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -113,6 +114,7 @@ public final class MachineTracker implements AutoCloseable {
     private MachineSnapshot[] scanMissing;
     private int missingRemaining;
     private long tick;
+    private final LongConsumer observeTick;
     private long sequence;
     private int intervalTicks = 20;
     private int machinesPerTick = 100;
@@ -128,7 +130,8 @@ public final class MachineTracker implements AutoCloseable {
     public MachineTracker(WorldServer overworld, Consumer<MachineSnapshot> snapshots,
         BiConsumer<MachineSnapshot, FaultObservation> faults, Function<UUID, Set<Kind>> storedFaults,
         BooleanSupplier faultsRestored, Predicate<RecipeCommit> commits, Supplier<MachineIdentityIndex> restoredIdentities,
-        Consumer<MachineSnapshot> archiveMissing, BiConsumer<Long, Boolean> startupGap) {
+        Consumer<MachineSnapshot> archiveMissing, BiConsumer<Long, Boolean> startupGap, LongConsumer observeTick) {
+        this.observeTick = observeTick;
         this.startupGap = startupGap;
         startup = new StartupEvents<>(startupGap);
         lastStats = new SampleStats(this);
@@ -189,7 +192,7 @@ public final class MachineTracker implements AutoCloseable {
     public void serverTick(TickEvent.ServerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         long start = System.nanoTime();
-        tick++;
+        observeTick.accept(++tick);
         if (identities == null) identities = restoredIdentities.get();
         if (tick % RESCAN_TICKS == 0 && rescans.isEmpty()) beginRescan();
         long end = start + budgetNanos;

@@ -143,7 +143,7 @@ export function progressPercent(machine: Machine) {
   return total && total > 0 && machine.progress != null
     ? Math.min(100, Math.max(0, Math.round(machine.progress * 100 / total))) : null
 }
-export function resourceIcon(resource: Resource | Machine, pack: IconPack = 'vanilla') {
+export function resourceIcon(resource: Resource | Pick<Machine, 'display' | 'icons' | 'icon' | 'iconUrl'>, pack: IconPack = 'vanilla') {
   const display = 'display' in resource ? resource.display : undefined
   const icons = display?.icons ?? resource.icons
   return [icons?.[pack], icons?.vanilla, display?.iconUrl, resource.iconUrl, resource.icon]

@@ -27,6 +27,14 @@ ROOT = Path(__file__).resolve().parents[2]
 CLIENTS = 20
 MACHINE_COUNT = 1000
 MAX_MIB = 128
+ENERGY_ROUTES = {
+    # 小时数、夹具应命中的分类数、筛选条件
+    "1h": (1, 8, {"groupBy": "voltage"}),
+    "24h": (24, 25, {"groupBy": "type"}),
+    "30d": (720, 25, {"groupBy": "type"}),
+    "tier": (1, 20, {"groupBy": "type", "voltageTier": 4}),
+    "machine": (1, 4, {"groupBy": "voltage", "machineTypeKey": "basicmachine.assembler"}),
+}
 
 
 class Collector:
@@ -88,8 +96,8 @@ class WebClient:
                 self.cache.pop(next(iter(self.cache)))
         return response.status, payload
 
-    def get(self, route, collector):
-        name = route.split("?", 1)[0]
+    def get(self, route, collector, label=None):
+        name = label or route.split("?", 1)[0]
         details = name.startswith("/machines/") and not name.endswith("/history")
         if name.startswith("/machines/"):
             name = "/machines/:id" if details else "/machines/:id/history"
@@ -189,6 +197,41 @@ def register_session(fixture, port, index):
     return cookie
 
 
+def energy_query(client, collector, preset, end):
+    hours, categories, params = ENERGY_ROUTES[preset]
+    query = urlencode({"from": end - hours * 3_600_000, "to": end, **params})
+    name = "/statistics/energy/" + preset
+    page = client.get("/statistics/energy?" + query, collector, name)
+    if page is None:
+        return
+    total = int(page["totalEu"])
+    buckets = [int(row.get("eu") or 0) for row in page["buckets"]]
+    ticks = [row["ticks"] for row in page["buckets"]]
+    stacked = [sum(int(value or 0) for value in column)
+               for column in zip(*(row["eu"] for row in page["series"]))]
+    if (total <= 0 or total != sum(buckets) or total != sum(int(row["totalEu"]) for row in page["ranking"])
+            or buckets != stacked or len(page["series"]) > 9 or len(page["ranking"]) != categories):
+        raise ValueError(f"{preset} 统计为空、分类数量错误或堆积合计不符")
+    if (not sum(ticks) or not math.isclose(page["averageEut"], total / sum(ticks))
+            or not math.isclose(page["peakEut"], max(eu / n for eu, n in zip(buckets, ticks) if n))):
+        raise ValueError(f"{preset} 区间平均功率或分桶峰值功率不符")
+
+
+def probe_energy(port, cookies):
+    # 分别使用两个新会话连接读取同一范围，排除 304 响应缩短重复请求的传输时间。
+    end = int(time.time() / 10) * 10_000
+    probes = {}
+    for label, cookie in zip(("first_ms", "repeat_ms"), cookies):
+        collector = Collector(0)
+        with closing(WebClient(port, cookie, compressed=True)) as client:
+            for preset in ENERGY_ROUTES:
+                energy_query(client, collector, preset, end)
+        if collector.errors:
+            raise RuntimeError(f"用电查询预检失败 {collector.errors}")
+        probes[label] = {key: round(values[0], 2) for key, values in collector.latencies.items()}
+    return probes
+
+
 def simulate_browser(port, index, cookie, collector, end, profile):
     legacy = profile == "legacy"
     client = WebClient(port, cookie, not legacy)
@@ -197,6 +240,7 @@ def simulate_browser(port, index, cookie, collector, end, profile):
     time.sleep(index / (CLIENTS / 2))  # 避免在每一轮人为制造完全同步的请求尖峰。
     machine_id = UUID(int=index + 1)
     icon_cache = set()
+    energy_index = index
     try:
         while time.monotonic() < end:
             now = time.monotonic()
@@ -206,7 +250,7 @@ def simulate_browser(port, index, cookie, collector, end, profile):
                 if not legacy or index < 15:
                     client.get("/hidden", collector)
                 metadata_at = now + 30
-            if profile == "fleet":
+            if profile in ("fleet", "energy"):
                 route = "/fleet" + ("?catalog=" + catalog if catalog else "")
                 page = client.get(route, collector)
                 if page:
@@ -217,6 +261,10 @@ def simulate_browser(port, index, cookie, collector, end, profile):
                     catalog = page["catalogVersion"]
             else:
                 client.get("/overview", collector)
+            if profile == "energy":
+                preset = tuple(ENERGY_ROUTES)[energy_index % len(ENERGY_ROUTES)]
+                energy_query(client, collector, preset, int(time.time() / 10) * 10_000)
+                energy_index += 1
             if profile == "browser" or legacy and index < 15:
                 after = ""
                 fetched = 0
@@ -290,7 +338,7 @@ def mib(byte_count):
     return round(byte_count / (1024 * 1024), 2)
 
 
-def sqlite_measurement(data_dir, start_epoch_ms, end_epoch_ms):
+def sqlite_measurement(data_dir, start_epoch_ms, end_epoch_ms, energy):
     report = {
         "completed_backups": len(list((data_dir / "backups").glob("gtnhmonitor-*.db"))),
         "sqlite_main_and_wal_mib": mib(sum(
@@ -310,8 +358,21 @@ def sqlite_measurement(data_dir, start_epoch_ms, end_epoch_ms):
             "SELECT count(*) FROM data_gaps WHERE reason='observation_queue' AND from_at<? AND to_at>?",
             (end_epoch_ms, start_epoch_ms),
         ).fetchone()[0]
+        if energy:
+            report["energy_rows_by_step_ms"] = dict(db.execute(
+                "SELECT bucket_ms, count(*) FROM energy_buckets GROUP BY bucket_ms"
+            ))
+            report["live_energy_rows"] = db.execute(
+                "SELECT count(*) FROM energy_buckets WHERE bucket_ms=10000 AND started_at>=? AND eu_lo>0",
+                (start_epoch_ms // 10_000 * 10_000,),
+            ).fetchone()[0]
         if not db.execute("SELECT sqlite_compileoption_used('ENABLE_DBSTAT_VTAB')").fetchone()[0]:
             return report
+        if energy:
+            report["energy_tables_and_indexes_mib"] = mib(db.execute(
+                "SELECT COALESCE(SUM(d.pgsize),0) FROM dbstat d JOIN sqlite_schema s ON s.name=d.name"
+                " WHERE s.tbl_name IN ('energy_buckets','energy_coverage','energy_ticks')"
+            ).fetchone()[0])
         bytes_used = db.execute(
             "SELECT COALESCE(SUM(d.pgsize),0) FROM dbstat d JOIN sqlite_schema s ON s.name=d.name"
             " WHERE s.tbl_name='metric_buckets'"
@@ -351,9 +412,12 @@ def run(args):
             idle_first = metrics(fixture.ask("BASELINE", "METRICS "))
             time.sleep(2)
             idle_last = metrics(fixture.ask("SAMPLE", "METRICS "))
-            fixture.ask("SEED", "SEEDED", timeout=180)
+            energy = args.profile == "energy"
+            fixture.ask("SEED ENERGY" if energy else "SEED", "SEEDED", timeout=180)
             sessions = 0 if args.profile == "offline" else CLIENTS
             cookies = [register_session(fixture, port, index) for index in range(sessions)]
+            if energy:
+                probes = probe_energy(port, cookies)
             fixture.ask("BURST" if args.burst else "START", "STARTED")
             first = None
             final = None
@@ -413,7 +477,7 @@ def run(args):
                 "measured_observations": final["observations"] - first["observations"],
                 "dropped_machines": retained["dropped_machines"], "dropped_faults": retained["dropped_faults"],
             }
-            report.update(sqlite_measurement(scratch / "game-monitor-data", start_epoch_ms, end_epoch_ms))
+            report.update(sqlite_measurement(scratch / "game-monitor-data", start_epoch_ms, end_epoch_ms, energy))
             expected = retained["observations"] * 7 // 8
             if args.burst:
                 frames = min(12, retained["observations"] // MACHINE_COUNT)
@@ -428,6 +492,13 @@ def run(args):
                 and report["recipe_runs"] == retained["runs"] == expected
                 and (not sessions or not args.display_pack or collector.icons > 0)
             )
+            if energy:
+                report["energy_probes"] = probes
+                report["passed"] = report["passed"] and report["live_energy_rows"] > 0 and all(
+                    requests.get("/statistics/energy/" + preset, {}).get("p95_ms", math.inf)
+                    <= (500 if preset == "30d" else 200)
+                    for preset in ENERGY_ROUTES
+                )
             return report
         finally:
             fixture.close()
@@ -442,7 +513,7 @@ def main():
     parser.add_argument("--java", type=Path, required=True, help="本地 Java 26 java")
     parser.add_argument("--log4j-api", type=Path, required=True)
     parser.add_argument("--log4j-core", type=Path, required=True)
-    parser.add_argument("--profile", choices=("legacy", "browser", "fleet", "offline"), default="legacy")
+    parser.add_argument("--profile", choices=("legacy", "browser", "fleet", "offline", "energy"), default="legacy")
     parser.add_argument("--http-nodelay", action="store_true", help="仅在压测 JVM 关闭 JDK HTTP 服务的 Nagle 算法，定位响应头后的传输耗时")
     parser.add_argument("--burst", action="store_true", help="前 12 秒每秒额外提交两轮配方")
     parser.add_argument("--seconds", type=int, default=45)

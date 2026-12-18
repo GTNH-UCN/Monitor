@@ -26,6 +26,7 @@ import org.sqlite.JDBC;
 import org.sqlite.ProgressHandler;
 import org.sqlite.SQLiteConfig;
 
+import dev.ruikoto.gtnhmonitor.model.EnergySource;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation;
 import dev.ruikoto.gtnhmonitor.model.FaultObservation.Kind;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
@@ -131,6 +132,11 @@ public final class MonitorDatabase implements AutoCloseable {
 
     public long runId() {
         return runId;
+    }
+
+    /** 首批快照前在存储线程绑定本次运行的机型分类与游戏时钟。 */
+    public void setEnergySource(EnergySource source) {
+        snapshots.energySource = source;
     }
 
     /** 在存储线程执行需要复用写连接的操作。回调不可关闭连接或遗留活动事务。 */

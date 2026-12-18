@@ -177,7 +177,7 @@ class MachineIdentitiesTest {
             history.record(removed, 12, 100, true);
             history.record(current, 13, 100, true);
             StorageSchema.migrate(db);
-            assertEquals(10, count(sql, "PRAGMA user_version"));
+            assertEquals(StorageSchema.VERSION, count(sql, "PRAGMA user_version"));
             Map<UUID, UUID> aliases = MachineIdentities.aliases(db, world);
             assertEquals(321, aliases.size());
             for (int x = 0; x < 321; x++) {

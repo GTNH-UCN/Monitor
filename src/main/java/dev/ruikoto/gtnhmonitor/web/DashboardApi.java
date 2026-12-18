@@ -37,12 +37,12 @@ final class DashboardApi {
     private static final String API = "/api/v1";
     private static final String SESSION_COOKIE = "gtmon_session";
     private static final int BODY_LIMIT = 64 * 1024;
-    private static final Pattern ETAG_PATH = Pattern.compile("/fleet|/overview|/statistics|/faults(?:/[^/]+)?|/machines(?:/[^/]+(?:/history)?)?|"
+    private static final Pattern ETAG_PATH = Pattern.compile("/fleet|/overview|/statistics(?:/energy)?|/faults(?:/[^/]+)?|/machines(?:/[^/]+(?:/history)?)?|"
             + "/groups|/silences|/hidden|/me/favorites|/admin/health|/admin/coverage");
-    private static final Pattern GUEST_PATH = Pattern.compile("/fleet|/overview|/recipes|/statistics|/faults(?:/[^/]+)?|"
+    private static final Pattern GUEST_PATH = Pattern.compile("/fleet|/overview|/recipes|/statistics(?:/energy)?|/faults(?:/[^/]+)?|"
             + "/machines(?:/[^/]+(?:/history)?)?|/resources/[0-9a-f]{64}|/groups|/silences|/hidden");
     private static final Pattern SUPPORTED_PATH = Pattern.compile("/auth/(?:me|logout)|/me/password|/me/minecraft/challenges(?:/complete)?|"
-            + "/admin/sessions(?:/[^/]+)?|/audit|/admin/audit|/fleet|/overview|/recipes|/statistics|/faults(?:/[^/]+(?:/ack)?)?|"
+            + "/admin/sessions(?:/[^/]+)?|/audit|/admin/audit|/fleet|/overview|/recipes|/statistics(?:/energy)?|/faults(?:/[^/]+(?:/ack)?)?|"
             + "/machines(?:/[^/]+(?:/history|/labels|/teleport)?)?|/resources/[^/]+|"
             + "/groups(?:/[^/]+)?|/silences(?:/[^/]+)?|/hidden|/me/hidden(?:/[^/]+)?|"
             + "/admin/hidden/models|/alert-rules(?:/[^/]+)?|/me/favorites(?:/[^/]+)?|/me/location|"

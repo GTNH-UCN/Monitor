@@ -81,6 +81,11 @@ public interface DashboardBackend {
             return new Response(200, body);
         }
 
+        /** 预编码只含公共数据的响应，可跨会话复用正文、校验值及压缩结果。 */
+        public static Response shared(Object body) throws IOException {
+            return ok(new SharedJson(body));
+        }
+
         public static Response png(byte[] bytes) {
             return new Response(200, bytes, "image/png");
         }

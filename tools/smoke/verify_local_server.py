@@ -1031,6 +1031,20 @@ def run(fixture: Path, java: Path, jar: Path, heap: str, timeout: int, only_runt
             check(status == 200 and [row["id"] for row in json.loads(body)["items"]] == [runs[0]["id"]],
                   "展开加工段未能还原原始提交")
             print("已供电 LV 研磨机实际启动末地石加工，访客可查看合并和逐次配方历史", flush=True)
+
+            def metered_recipe():
+                status, _, body = response(web_port, "GET",
+                    "/api/v1/statistics/energy?groupBy=type&voltageTier=1&machineTypeKey=basicmachine.macerator")
+                check(status == 200, f"访客用电统计请求失败，HTTP {status}")
+                report = json.loads(body)
+                return report if int(report["totalEu"]) > 0 else None
+
+            energy = first.wait_for("LV 研磨机在已结束的 10 秒桶中产生耗电", metered_recipe, seconds=35)
+            check(energy["bucketMs"] == 10_000 and energy["averageEut"] > 0
+                  and energy["ranking"][0]["key"] == "basicmachine.macerator"
+                  and sum(int(value or 0) for value in energy["series"][0]["eu"]) == int(energy["totalEu"]),
+                  "真实研磨机用电统计分类或积分不符")
+            print(f"LV 研磨机分时耗电与合计一致，已观测 {energy['totalEu']} EU", flush=True)
             if "steam" in scenarios:
                 verify_steam(first, database)
             if "multiblock" in scenarios:

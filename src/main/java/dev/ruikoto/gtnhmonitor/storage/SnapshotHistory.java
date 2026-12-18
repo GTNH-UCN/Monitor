@@ -12,6 +12,7 @@ import java.util.Set;
 
 import com.google.gson.Gson;
 
+import dev.ruikoto.gtnhmonitor.model.EnergySource;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Activity;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Availability;
@@ -31,14 +32,17 @@ final class SnapshotHistory {
         + "'energyKind',?18,'energyPerTick',?19,'voltageTier',?22,'removedAt',?25,'gameTick',?26,"
         + "'progress',?27,'maxProgress',?28,'parallel',?29,'runSequence',?30,'pendingOutputs',json_array())";
     private final Connection connection;
+    EnergySource energySource;
 
     SnapshotHistory(Connection connection) {
         this.connection = connection;
     }
 
     void record(List<MachineSnapshot> snapshots, long runId, long maxGap, boolean tracking) throws SQLException {
+        EnergyHistory energy = tracking && energySource != null ? new EnergyHistory(energySource, runId) : null;
         final String latest = "SELECT m.observed_at,m.run_id,m.sequence,m.availability,m.activity,m.enabled,m.formed,"
             + "m.energy_kind,m.energy_per_tick,m.recipe_id,m.tracking,m.group_id,m.group_name,"
+            + "m.world_id,m.meta_id,m.energy_tick,coalesce(m.voltage_tier,-1) AS tier,"
             + "l.group_id AS current_group_id,g.name AS current_group_name"
             + " FROM machines m LEFT JOIN machine_labels l USING(machine_id)"
             + " LEFT JOIN public_groups g ON g.id=l.group_id WHERE m.machine_id=?";
@@ -46,14 +50,15 @@ final class SnapshotHistory {
             PreparedStatement save = connection.prepareStatement(
                 "INSERT INTO machines(machine_id,world_id,dimension,x,y,z,meta_id,name,machine_class,first_seen,"
                     + "observed_at,run_id,sequence,availability,activity,enabled,formed,energy_kind,energy_per_tick,"
-                    + "recipe_id,tracking,snapshot_json,group_id,group_name,removed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,"
-                    + "?,?,?,?,?,?,?,?,?," + STATE_JSON + ",?23,?24,?25)"
+                    + "recipe_id,tracking,snapshot_json,group_id,group_name,removed_at,energy_tick,voltage_tier)"
+                    + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?," + STATE_JSON + ",?23,?24,?25,?31,?22)"
                     + " ON CONFLICT(machine_id) DO UPDATE SET world_id=excluded.world_id,"
                     + "dimension=excluded.dimension,x=excluded.x,y=excluded.y,z=excluded.z,meta_id=excluded.meta_id,"
                     + "name=excluded.name,machine_class=excluded.machine_class,observed_at=excluded.observed_at,"
                     + "run_id=excluded.run_id,sequence=excluded.sequence,availability=excluded.availability,"
                     + "activity=excluded.activity,enabled=excluded.enabled,formed=excluded.formed,"
                     + "energy_kind=excluded.energy_kind,energy_per_tick=excluded.energy_per_tick,"
+                    + "energy_tick=excluded.energy_tick,voltage_tier=excluded.voltage_tier,"
                     + "recipe_id=excluded.recipe_id,tracking=excluded.tracking,snapshot_json=excluded.snapshot_json,"
                     + "group_id=excluded.group_id,group_name=excluded.group_name,"
                     + "removed_at=CASE WHEN excluded.availability='REMOVED'"
@@ -89,6 +94,7 @@ final class SnapshotHistory {
                     && snapshot.sequence <= previous.sequence))) continue;
 
                 long now = previous == null ? snapshot.observedAt : Math.max(snapshot.observedAt, previous.at);
+                boolean continuous = false;
                 if (previous != null && tracking && previous.tracking && now > previous.at) {
                     if (runId != previous.runId) {
                         writeGap(gap, machineId, previous.at, now, "server_restart");
@@ -97,9 +103,11 @@ final class SnapshotHistory {
                     } else if (now - previous.at > maxGap) {
                         writeGap(gap, machineId, previous.at, now, "sampling_gap");
                     } else if (!hasGap(gaps, machineId, previous.at, now)) {
+                        continuous = true;
                         account(metric, daily, machineId, previous, now);
                     }
                 }
+                if (energy != null && previous != null) energy.observe(previous, snapshot, continuous);
 
                 String recipeId = snapshot.recipe == null || !tracking ? null : snapshot.recipe.recipeId;
                 Long groupId = previous == null ? null : previous.currentGroupId;
@@ -111,9 +119,13 @@ final class SnapshotHistory {
                     recipe.setString(2, GSON.toJson(snapshot.recipe));
                     recipe.executeUpdate();
                 }
+                // 时钟回拨时 observed_at 被钳制，不能把新的 tick 配给旧时间作为下轮积分起点。
+                if (energy != null && now == snapshot.observedAt) save.setLong(31, snapshot.gameTick);
+                else save.setNull(31, Types.BIGINT);
                 saveSnapshot(save, snapshot, machineId, now, runId, recipeId, tracking, groupId, groupName);
                 if (changed) stateEvent(event, snapshot, machineId, now, runId, recipeId, groupId, groupName);
             }
+            if (energy != null) energy.flush(connection);
         }
     }
 
@@ -255,17 +267,20 @@ final class SnapshotHistory {
         return rows.wasNull() ? null : value;
     }
 
-    private static final class Previous {
+    static final class Previous {
 
-        private final long at;
+        final long at;
+        final String worldId;
+        final int metaId, tier;
+        final Long energyTick;
         private final long runId;
         private final long sequence;
-        private final String availability;
-        private final String activity;
+        final String availability;
+        final String activity;
         private final Boolean enabled;
         private final Boolean formed;
-        private final String energyKind;
-        private final Long energyPerTick;
+        final String energyKind;
+        final Long energyPerTick;
         private final String recipeId;
         private final boolean tracking;
         private final Long groupId;
@@ -275,6 +290,10 @@ final class SnapshotHistory {
 
         private Previous(ResultSet rows) throws SQLException {
             at = rows.getLong("observed_at");
+            worldId = rows.getString("world_id");
+            metaId = rows.getInt("meta_id");
+            tier = rows.getInt("tier");
+            energyTick = getLong(rows, "energy_tick");
             runId = rows.getLong("run_id");
             sequence = rows.getLong("sequence");
             availability = rows.getString("availability");

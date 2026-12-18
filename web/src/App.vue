@@ -25,6 +25,7 @@ const AuditPage = defineAsyncComponent(() => import('./AuditPage.vue'))
 const AuthDialog = defineAsyncComponent(() => import('./AuthDialog.vue'))
 const BatchBar = defineAsyncComponent(() => import('./BatchBar.vue'))
 const Energy = defineAsyncComponent(() => import('./Energy.vue'))
+const EnergyHistory = defineAsyncComponent(() => import('./EnergyHistory.vue'))
 const FaultWorkspace = defineAsyncComponent(() => import('./components/FaultWorkspace.vue'))
 const MachineDetail = defineAsyncComponent(() => import('./MachineDetail.vue'))
 const RecipeHistory = defineAsyncComponent(() => import('./RecipeHistory.vue'))
@@ -33,6 +34,7 @@ const SilencePage = defineAsyncComponent(() => import('./SilencePage.vue'))
 const TrendChart = defineAsyncComponent(() => import('./TrendChart.vue'))
 
 type Tab = 'machines' | 'faults' | 'rules' | 'history' | 'flow' | 'settings' | 'audit'
+type HistoryView = 'stats' | 'recipes' | 'energy'
 type Theme = 'dark' | 'light' | 'custom'
 type Rank = { machineId: string; machinePresent?: boolean; name?: string; observedMs?: number; runningMs?: number; faultCount?: number }
 type Statistics = { from: number; to: number; days?: { startedAt: number; faultCount?: number }[]; machineRanks?: Rank[] }
@@ -89,7 +91,8 @@ const checked = ref(new Set<string>())
 const applying = ref(false)
 let anchorId = ''
 const ruleView = ref<'alerts' | 'silences'>('alerts')
-const recipeView = ref(false)
+const historyView = ref<HistoryView>('stats')
+const energyHistory = ref<InstanceType<typeof EnergyHistory>>()
 const recipeHistory = ref<InstanceType<typeof RecipeHistory>>()
 const recipeMachine = ref('')
 const density = ref<'grid' | 'list'>(newLayout || previousLayout === 'list' ? 'list' : 'grid')
@@ -949,8 +952,9 @@ async function refresh(forceMeta = true) {
   const page = tab.value
   const startingUser = user.value
   const time = buildRange()
-  const statsPage = page === 'history' && !recipeView.value
-  const monitorPage = page !== 'settings' && page !== 'audit' && page !== 'rules'
+  const statsPage = page === 'history' && historyView.value === 'stats'
+  const energyPage = page === 'history' && historyView.value === 'energy'
+  const monitorPage = page !== 'settings' && page !== 'audit' && page !== 'rules' && !energyPage
   const startingBound = isAccountBound(startingUser)
   const nowMs = Date.now()
   const fetchMeta = forceMeta || !lastMetaRefreshAt || (nowMs - lastMetaRefreshAt >= META_POLL_MS)
@@ -959,10 +963,10 @@ async function refresh(forceMeta = true) {
   let metaOk = true
   let identityConfirmed = false
   // 非监控页只用机器目录。旧服务端分别读列表与概览，单项失败时仍可使用另一项。
-  const needsMachines = monitorPage || page !== 'audit' && (fetchMeta || !machines.value.length)
+  const needsMachines = monitorPage || page !== 'audit' && !energyPage && (fetchMeta || !machines.value.length)
   const snapshot = needsMachines ? fetchFleet(signal) : Promise.resolve(null)
   const monitoring = Promise.allSettled([
-    monitorPage ? snapshot.then(result => result?.overview ?? read<Overview>('/overview')) : Promise.resolve(null),
+    monitorPage || energyPage && fetchMeta ? snapshot.then(result => result?.overview ?? read<Overview>('/overview')) : Promise.resolve(null),
     needsMachines ? snapshot.then(result => result?.machines ?? listMachines(signal)) : Promise.resolve(null),
     fetchMeta ? read<Group[] | Page<Group>>('/groups') : Promise.resolve(null),
     page === 'faults' ? listFaults(false, false, epoch, time, recordCycleFailure) : Promise.resolve(),
@@ -1072,6 +1076,7 @@ async function manualRefresh() {
     await refresh(true)
     if (!accessExpired.value) {
       await recipeHistory.value?.reload()
+      await energyHistory.value?.reload()
       audit.value?.reload()
       await settings.value?.reload()
     }
@@ -1235,8 +1240,7 @@ async function applyBatch(patch: BatchPatch) {
 }
 function showRecipes(id = '') {
   recipeMachine.value = id
-  recipeView.value = true
-  if (tab.value !== 'history') go('history', true)
+  if (tab.value !== 'history' || historyView.value !== 'recipes') go('history', 'recipes')
 }
 function choose(id: string, navigating = false) {
   cancelDetail()
@@ -1281,7 +1285,7 @@ function openFaultFromMachine(fault: Fault) {
   faultDetail.value = null
   faultDetailError.value = ''
   lastMonitorTab = targetTab
-  recipeView.value = false
+  historyView.value = 'stats'
   tab.value = targetTab
   mobileDetail.value = true
   cancelDetail()
@@ -1445,9 +1449,9 @@ function chooseFault(id: string) {
   void loadFault(id)
 }
 
-function go(next: Tab, recipes = false) {
+function go(next: Tab, view: HistoryView = 'stats') {
   if (tab.value !== next) flashHint('')
-  if (next === 'history') recipeView.value = recipes
+  if (next === 'history') historyView.value = view
   if (next === 'rules' && tab.value !== 'rules') ruleView.value = accountBound.value ? 'alerts' : 'silences'
   if (next === 'machines' || next === 'faults' || next === 'history' || next === 'flow') lastMonitorTab = next
   tab.value = next
@@ -1531,7 +1535,10 @@ function onKeydown(event: KeyboardEvent) {
     if (tab.value === 'machines' && machineSearchInput.value) {
       event.preventDefault()
       machineSearchInput.value.focus()
-    } else if (tab.value === 'flow' || tab.value === 'history' && recipeView.value) {
+    } else if (tab.value === 'history' && historyView.value === 'energy') {
+      event.preventDefault()
+      energyHistory.value?.focusSearch()
+    } else if (tab.value === 'flow' || tab.value === 'history' && historyView.value === 'recipes') {
       event.preventDefault()
       document.querySelector<HTMLInputElement>('.energy input, .recipe-history .query input[type=search]')?.focus()
     } else if ((tab.value === 'faults' || tab.value === 'history') && faultSearchInput.value) {
@@ -1660,7 +1667,7 @@ onBeforeUnmount(() => {
     />
 
     <main class="main-view">
-      <section v-if="tab === 'machines' || tab === 'faults' || tab === 'history'" class="kpi-strip" aria-label="机器总览">
+      <section v-if="tab === 'machines' || tab === 'faults' || tab === 'history' && historyView !== 'energy'" class="kpi-strip" aria-label="机器总览">
         <button
           type="button"
           class="kpi-tile clickable"
@@ -2013,15 +2020,18 @@ onBeforeUnmount(() => {
         </section>
       </template>
 
-      <Energy v-else-if="tab === 'flow'" :board="flowBoard" :now="now"/>
+      <Energy v-else-if="tab === 'flow'" :board="flowBoard" :now="now" @history="go('history', 'energy')"/>
 
       <!-- 故障 & 历史与统计 -->
       <section v-else-if="tab === 'faults' || tab === 'history'" class="history-view">
         <div v-if="tab === 'history'" class="section-tabs segmented">
-          <button :aria-pressed="!recipeView" @click="go('history')">运行统计与故障</button>
-          <button :aria-pressed="recipeView" @click="showRecipes()">配方历史</button>
+          <button :aria-pressed="historyView === 'stats'" @click="go('history')">运行统计与故障</button>
+          <button :aria-pressed="historyView === 'recipes'" @click="showRecipes()">配方历史</button>
+          <button :aria-pressed="historyView === 'energy'" @click="go('history', 'energy')">用电统计</button>
         </div>
-        <RecipeHistory ref="recipeHistory" v-if="tab === 'history' && recipeView" :machines="machines" :machine-id="recipeMachine" :icon-pack="iconPack" @open="openMachine"/>
+        <EnergyHistory ref="energyHistory" v-if="tab === 'history' && historyView === 'energy'" :icon-pack="iconPack"
+          :light="theme === 'light' || theme === 'custom' && lightSurface(palette.panel)" :access-expired="accessExpired" />
+        <RecipeHistory ref="recipeHistory" v-else-if="tab === 'history' && historyView === 'recipes'" :machines="machines" :machine-id="recipeMachine" :icon-pack="iconPack" @open="openMachine"/>
         <template v-else>
           <div v-if="tab === 'history'" class="toolbar-panel">
             <TimeRangeBar

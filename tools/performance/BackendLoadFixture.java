@@ -11,9 +11,13 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -35,6 +39,12 @@ public final class BackendLoadFixture {
     private static final int HISTORY_MINUTES = 60;
     private static final int RECIPES = 100;
     private static final UUID WORLD = new UUID(1, 1);
+    private static final String[] FAMILIES = {
+        "alloysmelter", "assembler", "bender", "canner", "compressor", "cutter", "e_furnace", "extractor",
+        "extruder", "lathe", "macerator", "microwave", "printer", "recycler", "scanner", "wiremill",
+        "centrifuge", "electrolyzer", "thermalcentrifuge", "orewasher", "boxinator", "unboxinator",
+        "chemicalreactor", "fluidcanner", "rockbreaker"
+    };
     private final List<RecipeSnapshot> recipes = new ArrayList<>(RECIPES);
     private final OperatingSystemMXBean os = (OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean();
     private final MonitorRuntime runtime;
@@ -46,6 +56,8 @@ public final class BackendLoadFixture {
     private volatile long runs;
     private int burst;
     private long frame = HISTORY_MINUTES + 1;
+    private boolean energy;
+    private long tick;
 
     private BackendLoadFixture(MonitorRuntime runtime, Path database, boolean displayPack) {
         this.runtime = runtime;
@@ -91,13 +103,21 @@ public final class BackendLoadFixture {
                 output("SESSION " + runtime.auth().register(args[1], UUID.randomUUID().toString()));
                 break;
             case "SEED":
+                energy = "SEED ENERGY".equals(line);
                 seed(port);
                 output("SEEDED");
                 break;
             case "BURST":
             case "START":
                 burst = "BURST".equals(line) ? 12 : 0;
-                sampling.scheduleAtFixedRate(this::frame, 0, 1, TimeUnit.SECONDS);
+                if (energy) {
+                    sampling.scheduleAtFixedRate(() -> {
+                        runtime.observeTick(++tick);
+                        if (tick % 20 == 1) frame();
+                    }, 0, 50, TimeUnit.MILLISECONDS);
+                } else {
+                    sampling.scheduleAtFixedRate(this::frame, 0, 1, TimeUnit.SECONDS);
+                }
                 output("STARTED");
                 break;
             case "SAMPLE":
@@ -138,6 +158,7 @@ public final class BackendLoadFixture {
                 long at = start + TimeUnit.MINUTES.toMillis(minute);
                 db.recordSnapshots(snapshots(at, minute + 1), 60_000);
             }
+            if (energy) seedEnergy(db);
         }
         runtime.setWorldId(WORLD);
         runtime.start();
@@ -156,6 +177,63 @@ public final class BackendLoadFixture {
                 machine.observedAt, FaultObservation.Change.STARTED, FaultObservation.Kind.ELECTRIC_POWER_LOSS,
                 "local_benchmark"));
         }
+    }
+
+    // 每类 4 个电压等级，每型号 10 台。历史和实时采样共用注册表分类。
+    private static int tier(int model) {
+        return 1 + model / 4 % 5 + model % 4;
+    }
+
+    private static long consumption(int model) {
+        return 30L << (2 * (tier(model) - 1));
+    }
+
+    private void seedEnergy(MonitorDatabase db) throws Exception {
+        List<Map<String, Object>> coverage = new ArrayList<>();
+        for (int i = 0; i < FAMILIES.length * 4; i++) {
+            Map<String, Object> entry = new HashMap<>();
+            entry.put("metaId", 400 + i);
+            entry.put("localNameKey", "gt.blockmachines.basicmachine." + FAMILIES[i / 4] + ".tier.0" + tier(i) + ".name");
+            entry.put("adapter", "basic");
+            coverage.add(entry);
+        }
+        runtime.setCoverage(coverage);
+        // 直接构造分层历史用于查询压测。实时阶段由正式采样写入路径继续产生十秒桶。
+        long now = System.currentTimeMillis();
+        long[] steps = {900_000L, 60_000L, 10_000L};
+        long[] starts = {now - 30 * 86_400_000L, now - 86_400_000L, now - 3_600_000L, now};
+        for (int i = 0; i < starts.length; i++) starts[i] -= starts[i] % steps[Math.max(0, i - 1)];
+        db.execute(connection -> MonitorDatabase.transact(connection, () -> {
+            try (PreparedStatement sql = connection.prepareStatement(
+                "WITH RECURSIVE buckets(at) AS (SELECT ?1 UNION ALL SELECT at+?2 FROM buckets WHERE at+?2<?3)"
+                    + " INSERT INTO energy_coverage(bucket_ms,started_at,world_id,ticks,partial)"
+                    + " SELECT ?2,at,?4,(?2/1000)*(16+(at/?2)%5),0 FROM buckets")) {
+                for (int i = 0; i < steps.length; i++) {
+                    sql.setLong(1, starts[i]);
+                    sql.setLong(2, steps[i]);
+                    sql.setLong(3, starts[i + 1]);
+                    sql.setString(4, WORLD.toString());
+                    sql.executeUpdate();
+                }
+            }
+            try (Statement sql = connection.createStatement()) {
+                sql.execute("CREATE TEMP TABLE models(tier INTEGER,family TEXT,meta INTEGER,eut INTEGER)");
+                try (PreparedStatement add = connection.prepareStatement("INSERT INTO models VALUES(?,?,?,?)")) {
+                    for (int i = 0; i < coverage.size(); i++) {
+                        add.setInt(1, tier(i));
+                        add.setString(2, runtime.machineType(400 + i).key);
+                        add.setInt(3, 400 + i);
+                        add.setLong(4, consumption(i));
+                        add.addBatch();
+                    }
+                    add.executeBatch();
+                }
+                sql.executeUpdate("INSERT INTO energy_buckets(bucket_ms,started_at,world_id,voltage_tier,type_key,"
+                    + "meta_id,eu_hi,eu_lo) SELECT bucket_ms,started_at,world_id,tier,family,meta,0,"
+                    + "ticks*eut*(6+(meta+started_at/bucket_ms)%5) FROM energy_coverage CROSS JOIN models");
+            }
+            return null;
+        }));
     }
 
     private void frame() {
@@ -186,13 +264,15 @@ public final class BackendLoadFixture {
 
     private MachineSnapshot snapshot(int index, long at, long sequence) {
         boolean running = burst > 0 || (index + sequence) % 8 != 0;
+        int model = index % (energy ? FAMILIES.length * 4 : 25);
         return new MachineSnapshot(new UUID(0, index + 1L), WORLD, index % 3, index, 64, index % 117,
-            400 + index % 25, "模拟生产机 " + index, "gregtech.api.metatileentity.MeasurementFixture",
+            400 + model, "模拟生产机 " + index, "gregtech.api.metatileentity.MeasurementFixture",
             MachineSnapshot.Availability.LOADED,
             running ? MachineSnapshot.Activity.RUNNING : MachineSnapshot.Activity.IDLE, true, true,
-            MachineSnapshot.EnergyKind.EU, at, sequence * MACHINES + index, sequence * 20,
-            running ? (int) ((sequence * 20) % 200) : 0, running ? 200 : 0, running ? 128L : null,
-            1, sequence * MACHINES + index, running ? recipes.get(index % RECIPES) : null);
+            MachineSnapshot.EnergyKind.EU, energy ? tier(model) : null, at, sequence * MACHINES + index,
+            energy ? tick : sequence * 20, running ? (int) ((sequence * 20) % 200) : 0, running ? 200 : 0,
+            running ? (energy ? consumption(model) : 128L) : null, 1, sequence * MACHINES + index,
+            running ? recipes.get(index % RECIPES) : null, Collections.emptyList(), null);
     }
 
     private void measure() {

@@ -13,6 +13,8 @@ const { values } = parseArgs({ options: {
   machines: { type: 'string', default: '1000,5000' },
   runs: { type: 'string', default: '3' },
   legacy: { type: 'boolean', default: false },
+  energy: { type: 'boolean', default: false },
+  screenshots: { type: 'string' },
   output: { type: 'string' },
 } })
 const dist = path.resolve(values.dist)
@@ -26,6 +28,35 @@ if (!Number.isInteger(runs) || runs < 1 || runs > 20) throw Error('--runs 必须
 
 const names = ['精密电路组装机 II', '工业研磨机', '大型化学反应釜', '多方块压缩机']
 const uuid = i => '9937b050-8ed2-404e-8081-' + String(i).padStart(12, '0')
+function energyFixture(query, total) {
+  const from = Number(query.get('from')), to = Number(query.get('to'))
+  const bucketMs = to - from > 3600000 ? 60000 : 10000
+  const count = Math.ceil((to - from) / bucketMs)
+  const tiers = ['IV', 'LuV', 'EV', 'HV', 'ZPM', 'MV', 'LV', 'UV']
+  const buckets = Array.from({length:count}, (_, j) => ({
+    startedAt:from + j * bucketMs, ticks:bucketMs / 50, partial:false, eu:'0',
+  }))
+  const series = tiers.map((name, i) => {
+    const eu = buckets.map((b, j) => {
+      const t = j * 360 / count
+      const base = 0.65 + 0.16 * Math.sin(t / 18 + i) + 0.05 * Math.cos(t / 3 + i)
+      const load = [50, 105, 189, 275, 309].reduce((v, c, k) =>
+        v + (1 + 0.6 * Math.cos(i + k)) * Math.exp(-(((t - c) / (10 + k)) ** 2)), base)
+      const power = Math.round(total * 37 * (.69 ** i) * (load + .06 * Math.sin(t * 2.7 + i)))
+      b.eu = String(Number(b.eu) + power * b.ticks)
+      return String(power * b.ticks)
+    })
+    return { name, key:String([5,6,4,3,7,2,1,8][i]), eu }
+  })
+  const ranking = series.map(({name,key,eu}) => ({
+    name,key,totalEu:String(eu.reduce((sum,v) => sum + Number(v), 0)),
+  }))
+  const totalEu = buckets.reduce((sum,b) => sum + Number(b.eu), 0)
+  const peak = buckets.reduce((a,b) => Number(a.eu) > Number(b.eu) ? a : b)
+  return { from,to,availableFrom:from,availableTo:to,bucketMs,buckets,series,ranking,
+    totalEu:String(totalEu),averageEut:totalEu/(count * peak.ticks),peakEut:Number(peak.eu)/peak.ticks,peakAt:peak.startedAt }
+}
+
 function fixture(total) {
   const catalog = Array.from({ length: total }, (_, i) => ({
     machineId: uuid(i + 1), worldId: uuid(0), dimension: 0, x: i % 100, y: 64, z: Math.floor(i / 100),
@@ -68,6 +99,8 @@ function fixture(total) {
     if (endpoint === '/auth/me') return { accountId: uuid(0), playerId: uuid(0), username: 'Test',
       role: 'viewer', qqBound: true, csrfToken: 'fixture' }
     if (endpoint === '/overview') return overview
+    if (endpoint === '/statistics') return { days:[], machineRanks:[] }
+    if (endpoint === '/statistics/energy') return energyFixture(query, total)
     if (endpoint === '/faults') return { items: [], total: 0 }
     if (endpoint === '/hidden') return { globalModels: [], personal: [] }
     if (endpoint === '/groups' || endpoint === '/me/favorites') return []
@@ -115,6 +148,29 @@ function instrument(total) {
   }
   window.bench = {
     elapsed, longTasks,
+    energy: async drag => {
+      const plot = document.querySelector('.energy-chart .plot')
+      const box = plot.getBoundingClientRect()
+      const pointer = (type, i) => plot.dispatchEvent(new PointerEvent(type, {
+        pointerType:'mouse', pointerId:1, isPrimary:true, bubbles:true, clientX:box.x+box.width*(.12+i*.006), clientY:box.y+box.height*.8,
+      }))
+      const buttons = document.querySelectorAll('.energy-history [aria-label="统计指标"] button')
+      for (let i = 0; !drag && i < 12; i++) {
+        const button = buttons[1 - i % 2]
+        await measure('metric', () => button.click(), () => button.getAttribute('aria-pressed') === 'true')
+      }
+      const key = drag ? 'drag' : 'highlight'
+      const times = []
+      for (let i = 0; i <= 100; i++) {
+        times.push(await frame())
+        pointer('pointermove', i)
+      }
+      elapsed[key] = times.slice(1).map((t, i) => t - times[i])
+      if (drag) {
+        if (!plot.querySelector('.selection')) throw Error('没有绘制框选范围')
+        pointer('pointercancel', 100)
+      } else if (!plot.querySelector('.tip')) throw Error('没有显示悬停提示')
+    },
     initial: () => measure('initial', () => {}, () => poll && count() === total && progress()),
     refresh: () => {
       const old = progress()
@@ -208,7 +264,41 @@ async function run(browser, total) {
     }))
     await cdp.send('HeapProfiler.collectGarbage')
     const heapMiB = (await cdp.send('Runtime.getHeapUsage')).usedSize / 1048576
-    for (phase of ['search', 'scroll', 'inspect']) await page.evaluate(key => bench[key](), phase)
+    if (values.energy) {
+      phase = 'trend'
+      const press = name => page.getByRole('button', { name, exact:true }).click()
+      await press('历史与统计')
+      await press('用电统计')
+      await page.locator('.energy-chart canvas').first().waitFor()
+      if (values.screenshots) {
+        const take = async name => {
+          await page.waitForTimeout(200)
+          await page.screenshot({ path:path.join(values.screenshots, name + '.png'), fullPage:true })
+        }
+        await take('desktop')
+        await press('用电量')
+        await page.getByTitle('切换浅色主题').click()
+        await take('bars')
+        await page.setViewportSize({width:390,height:844})
+        await take('mobile')
+        await page.setViewportSize({width:1440,height:900})
+        await page.getByTitle('切换深色主题').click()
+        await press('平均功率')
+      }
+      await press('近 24 小时')
+      await page.getByText('每 1 分钟一格').waitFor()
+      await page.waitForTimeout(250)
+      phase = 'interact'
+      await page.evaluate(() => bench.energy())
+      const box = await page.locator('.energy-chart .plot').boundingBox()
+      await page.mouse.move(box.x+box.width*.12, box.y+box.height*.8)
+      await page.mouse.down()
+      await page.evaluate(() => bench.energy(true))
+      await page.mouse.up()
+      if (network.interact?.endpoints['/statistics/energy']) throw Error('本地图表交互触发了额外历史查询')
+    } else {
+      for (phase of ['search', 'scroll', 'inspect']) await page.evaluate(key => bench[key](), phase)
+    }
     await page.waitForTimeout(250)
     if (errors.length) throw Error(errors.join('\n'))
     const measured = await page.evaluate(() => ({ elapsed: bench.elapsed, longTasks: bench.longTasks }))
@@ -230,7 +320,7 @@ function aggregate(samples, key) {
 async function main() {
   const browser = await chromium.launch()
   try {
-    const report = { chromium: browser.version(), node: process.version, dist, legacy: values.legacy, runs, results: [] }
+    const report = { chromium: browser.version(), node: process.version, dist, legacy: values.legacy, energy:values.energy, runs, results: [] }
     for (const total of sizes) {
       const samples = []
       for (let i = 1; i <= runs; i++) {

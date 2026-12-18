@@ -35,7 +35,7 @@ public final class StorageMaintenance {
     /** 一轮清理冻结截止时间，每次写线程调度只推进一个小事务。 */
     private static final class Pass {
         final long now, historyCut, dailyCut, rollBefore, budget;
-        boolean machines = true, expire = true, rollup = true;
+        boolean machines = true, expire = true, rollup = true, energy = true;
         long snapshotRow, gapRow;
 
         Pass(long now, int historyDays, int dailyDays, long budget) {
@@ -106,10 +106,13 @@ public final class StorageMaintenance {
                     + " AND NOT EXISTS (SELECT 1 FROM machine_state_events e WHERE e.recipe_id=r.id)");
             if (pass.gapRow >= 0) pass.gapRow = purgeRange("data_gaps", pass.gapRow, "to_at<" + pass.historyCut);
             if (pass.rollup) pass.rollup = rollup(pass.rollBefore);
+            if (pass.energy) pass.energy = maintainEnergy(pass);
             return removed;
         });
         if (!purged.isEmpty()) onPurged.accept(Collections.unmodifiableList(purged));
-        if (pass.machines || pass.expire || pass.snapshotRow >= 0 || pass.gapRow >= 0 || pass.rollup) pending = pass;
+        if (pass.machines || pass.expire || pass.snapshotRow >= 0 || pass.gapRow >= 0 || pass.rollup || pass.energy) {
+            pending = pass;
+        }
     }
 
     private Result measure(long now, long budgetBytes) throws SQLException, IOException {
@@ -341,6 +344,46 @@ public final class StorageMaintenance {
             delete.setLong(1, cutoff);
             return delete.executeUpdate() == EXPIRE_BATCH;
         }
+    }
+
+    private boolean maintainEnergy(Pass pass) throws SQLException {
+        // 预留一个目标桶，防止刚打开的近一小时或近一天窗口缺少首桶。
+        return compactEnergy(EnergyHistory.STEP, SnapshotHistory.MINUTE, pass.now - 61 * SnapshotHistory.MINUTE, pass.historyCut)
+            || compactEnergy(SnapshotHistory.MINUTE, SnapshotHistory.QUARTER,
+                pass.now - SnapshotHistory.DAY - SnapshotHistory.QUARTER, pass.historyCut)
+            || compactEnergy(SnapshotHistory.QUARTER, SnapshotHistory.QUARTER, pass.historyCut, pass.historyCut);
+    }
+
+    /** 每次只处理一个完整目标桶，分类累计、全站分母和源桶移除在同一事务中完成。 */
+    private boolean compactEnergy(long size, long target, long before, long cutoff) throws SQLException {
+        if (before < target) return false;
+        long end;
+        try (PreparedStatement query = connection.prepareStatement("SELECT started_at FROM energy_coverage"
+            + " WHERE bucket_ms=? AND started_at<? ORDER BY started_at LIMIT 1")) {
+            query.setLong(1, size);
+            query.setLong(2, before - before % target);
+            try (ResultSet rows = query.executeQuery()) {
+                if (!rows.next()) return false;
+                long start = rows.getLong(1);
+                end = start - start % target + target;
+            }
+        }
+        String scope = " WHERE bucket_ms=" + size + " AND started_at<" + end;
+        try (Statement sql = connection.createStatement()) {
+            if (end > cutoff) {
+                String columns = target + "," + (end - target) + ",world_id,";
+                sql.executeUpdate("INSERT INTO energy_buckets SELECT " + columns + "voltage_tier,type_key,min(meta_id),"
+                    + "sum(eu_hi)+sum(eu_lo)/" + EnergyHistory.BASE + ",sum(eu_lo)%" + EnergyHistory.BASE
+                    + " FROM energy_buckets" + scope + " GROUP BY world_id,voltage_tier,type_key" + EnergyHistory.MERGE);
+                sql.executeUpdate("INSERT INTO energy_coverage SELECT " + columns + "sum(ticks),"
+                    + "max(partial) OR count(*)<" + target / size + " FROM energy_coverage" + scope
+                    + " GROUP BY world_id" + EnergyHistory.MERGE_COVERAGE);
+            }
+            sql.executeUpdate("DELETE FROM energy_buckets" + scope);
+            sql.executeUpdate("DELETE FROM energy_coverage" + scope);
+            if (size == EnergyHistory.STEP) sql.executeUpdate("DELETE FROM energy_ticks WHERE started_at<" + end);
+        }
+        return true;
     }
 
     private boolean rollup(long before) throws SQLException {

@@ -292,6 +292,7 @@ flowchart LR
 | recipe_blocks、recipe_stats、recipe_gaps | 加工段的压缩块、提交水位、独立容量统计与采集缺口 |
 | recipe_runs | v8 旧提交，在 v9 迁移核验完成前继续参与读取 |
 | metric_buckets、daily_rollups | 观察时间、运行时间、状态占比、可用的能源统计 |
+| energy_buckets、energy_coverage、energy_ticks | v11 全站分电压与机型的 EU 汇总、有效观测覆盖和最近一小时的 tick 去重区间 |
 | fault_incidents | 故障分类、原始原因、发生/恢复/结束、确认信息、来源 |
 | notification_batches、notification_deliveries | 路由快照、目标、消息状态、重试、平台消息 ID、错误与 trace ID |
 | notification_delivery_incidents | 每个投递包含的 incidentId、逐机去重键和恢复通知关联 |
@@ -419,6 +420,8 @@ flowchart LR
 - 查询已恢复、已移除和历史故障。
 - 支持时间范围、机器、分组、故障类型过滤及分页。
 - 运行率排行、故障频次排行、按日故障趋势。
+- 用电统计提供平均功率与分时电量的堆积图，支持电压、机器类型双向细分。最近一小时保留 10 秒数据，之后沿用分钟和 15 分钟分层。
+- 访客可用 `GET /api/v1/statistics/energy`。时间参数为毫秒时间戳 `from`（含）、`to`（不含），最长 30 天。按 `groupBy=voltage|type` 汇总，可同时限定 `voltageTier`（-1 代表未知）和 `machineTypeKey`。响应给出实际区间、覆盖、区间摘要、时间桶、前八类与其他的序列及全部分类排行，EU 整数用十进制字符串传输。
 - 默认近 1 小时，提供近 24 小时、7 天、30 天和自定义区间。
 - 明确展示保留范围、采样分辨率和数据缺口。
 
@@ -572,6 +575,7 @@ QQ 模块独立于网页服务启停。
 | POST /faults/{id}/ack | 管理员确认故障 |
 | POST、DELETE /silences | 管理员设置或取消静音 |
 | GET /statistics | 运行率、故障排行和每日汇总 |
+| GET /statistics/energy | 全站历史用电、分类构成、趋势及采集覆盖 |
 | GET /resources/{id} | 资源名称及图标地址 |
 | GET /me/qq | 本人绑定和接收状态 |
 | PATCH /me/qq/preferences | 本人调整 QQ 通知接收开关 |

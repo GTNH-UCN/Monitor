@@ -121,6 +121,7 @@ final class MonitorRuntime implements AutoCloseable {
     private volatile Map<UUID, PlayerLocation> onlineLocations = Collections.emptyMap();
     private volatile List<Map<String, Object>> coverage = Collections.emptyList();
     private volatile Map<Integer, MachineType> machineTypes = Collections.emptyMap();
+    private final EnergyMeter energyMeter = new EnergyMeter(this::machineType);
     private volatile Map<UUID, MonitorHistory.Labels> labels = Collections.emptyMap();
     private volatile List<MonitorHistory.AlertRule> alertRules = Collections.emptyList();
     private final CustomAlertEvaluator alertEvaluator = new CustomAlertEvaluator();
@@ -359,6 +360,10 @@ final class MonitorRuntime implements AutoCloseable {
             || !java.util.Objects.equals(first.enabled, second.enabled)
             || !java.util.Objects.equals(first.formed, second.formed)
             || first.energyKind != second.energyKind
+            || first.energyKind == MachineSnapshot.EnergyKind.EU
+                && first.activity == MachineSnapshot.Activity.RUNNING
+                && (!Objects.equals(first.voltageTier, second.voltageTier)
+                    || !Objects.equals(first.energyPerTick, second.energyPerTick))
             || !java.util.Objects.equals(first.recipe == null ? null : first.recipe.recipeId,
                 second.recipe == null ? null : second.recipe.recipeId);
     }
@@ -517,12 +522,14 @@ final class MonitorRuntime implements AutoCloseable {
         Map<Integer, MachineType> types = new HashMap<>();
         for (Map<String, Object> entry : value) {
             int id = (Integer) entry.get("metaId");
-            types.put(id, new MachineType(id, (String) entry.get("localNameKey"), (String) entry.get("adapter")));
+            types.put(id, new MachineType(id, (String) entry.get("localNameKey"), (String) entry.get("adapter"),
+                (String) entry.get("name")));
         }
         machineTypes = Collections.unmodifiableMap(types);
         coverage = value;
     }
     void setWorldId(UUID id) { worldId = id; }
+    void observeTick(long tick) { energyMeter.observe(tick, System.currentTimeMillis()); }
     UUID worldId() { return worldId; }
     void setSamplingStats(MachineTracker.SampleStats value) { samplingStats = value; }
 
@@ -781,6 +788,7 @@ final class MonitorRuntime implements AutoCloseable {
         MonitorDatabase opened = null;
         try {
             opened = MonitorDatabase.open(candidate.databasePath, now);
+            opened.setEnergySource(energyMeter);
             UUID activeWorld = worldId;
             MachineIdentityIndex prepared = opened.execute(connection -> {
                 QqStore.initialize(connection);

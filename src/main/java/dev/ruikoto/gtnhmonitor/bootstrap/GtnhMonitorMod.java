@@ -83,7 +83,7 @@ public final class GtnhMonitorMod {
         if (overworld != null) {
             machines = new MachineTracker(overworld, runtime::publish, runtime::fault, runtime::openNativeKinds,
                 runtime::faultsRestored, runtime::recipeCommitted, runtime::identityIndex, runtime::archiveMissing,
-                runtime::startupGap);
+                runtime::startupGap, runtime::observeTick);
             runtime.setWorldId(machines.worldId());
             runtime.setCoverage(MachineTracker.coverage());
         }

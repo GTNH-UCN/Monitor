@@ -5,6 +5,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -12,6 +13,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import com.google.gson.Gson;
@@ -30,6 +32,7 @@ import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.qq.QqService;
 import dev.ruikoto.gtnhmonitor.qq.QqStore;
 import dev.ruikoto.gtnhmonitor.storage.ActivityLog;
+import dev.ruikoto.gtnhmonitor.storage.EnergyQuery;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 import dev.ruikoto.gtnhmonitor.storage.RecipeQuery;
@@ -43,6 +46,7 @@ final class RuntimeDashboard implements DashboardBackend {
     private final MonitorRuntime runtime;
     private final String faultEpoch = UUID.randomUUID().toString();
     private final RecipeQuery.SearchIndex recipeSearch = new RecipeQuery.SearchIndex();
+    private final Map<List<?>, TrendRequest> trends = new LinkedHashMap<>();
     private Collection<JsonObject> published = Collections.emptyList();
     private long publishedAt;
     private long publishedGeneration = -1;
@@ -231,6 +235,14 @@ final class RuntimeDashboard implements DashboardBackend {
                     request.query.getOrDefault("view", "runs"), request.query.getOrDefault("segmentId", ""),
                     request.query.getOrDefault("recipeId", ""), runtime.config().recipeRetentionDays, recipeSearch)));
             }
+            if (request.path.equals("/statistics/energy")) {
+                if (!request.method.equals("GET")) return method("GET");
+                long now = System.currentTimeMillis();
+                long end = queryLong(request, "to", now - now % 10_000);
+                long start = queryLong(request, "from", Math.max(0, end - TimeUnit.HOURS.toMillis(1)));
+                if (runtime.worldId() == null) return error(503, "world_unavailable", "监控世界尚未就绪");
+                return trend(new EnergyQuery(runtime.worldId(), now, start, end, request.query));
+            }
             if (request.path.equals("/statistics")) {
                 if (!request.method.equals("GET")) return method("GET");
                 long[] range = range(request, System.currentTimeMillis(), TimeUnit.DAYS.toMillis(7));
@@ -269,6 +281,58 @@ final class RuntimeDashboard implements DashboardBackend {
             throw ex;
         } catch (Exception ex) {
             throw new IOException("处理监控 API 失败", ex);
+        }
+    }
+
+    private static final class TrendRequest {
+        final CompletableFuture<Response> response = new CompletableFuture<>();
+        final long created = System.nanoTime();
+    }
+
+    // 最多保留 16 份公共查询，短时间内相同请求只借用一次历史连接。等待和编码都在锁外。
+    private Response trend(EnergyQuery query) throws Exception {
+        List<?> key = query.key();
+        TrendRequest entry;
+        boolean owner;
+        synchronized (trends) {
+            long now = System.nanoTime();
+            trends.values().removeIf(item -> now - item.created >= TimeUnit.SECONDS.toNanos(10));
+            entry = trends.get(key);
+            owner = entry == null;
+            if (owner) {
+                if (trends.size() >= 16) trends.remove(trends.keySet().iterator().next());
+                entry = new TrendRequest();
+                trends.put(key, entry);
+            }
+        }
+        if (!owner) return MonitorRuntime.await(entry.response);
+        try {
+            EnergyQuery.Result energy = runtime.read(query::read);
+            for (int i = 0; i < energy.ranking.size(); i++) {
+                EnergyQuery.Category category = energy.ranking.get(i);
+                if (category.metaId == null) continue;
+                MachineType type = runtime.machineType(category.metaId);
+                String fallback = type != null && type.modelName != null ? type.modelName : category.key;
+                category.name = type != null && type.name != null && category.key.equals(type.key)
+                    ? type.name : displayName(category.metaId, fallback);
+                if (i < energy.series.size() && energy.series.get(i).key.equals(category.key)) {
+                    energy.series.get(i).name = category.name;
+                }
+            }
+            JsonObject body = JSON.toJsonTree(energy).getAsJsonObject();
+            DisplayAssets assets = runtime.assets();
+            if (assets != null) {
+                for (JsonElement category : body.getAsJsonArray("ranking")) {
+                    assets.decorate(category.getAsJsonObject());
+                }
+            }
+            Response response = Response.shared(body);
+            entry.response.complete(response);
+            return response;
+        } catch (Exception | Error ex) {
+            entry.response.completeExceptionally(ex);
+            synchronized (trends) { trends.remove(key, entry); }
+            throw ex;
         }
     }
 

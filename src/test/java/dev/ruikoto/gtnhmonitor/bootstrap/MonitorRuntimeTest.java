@@ -25,6 +25,8 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
@@ -430,6 +432,73 @@ class MonitorRuntimeTest {
             assertEquals(649, next.live().size());
             assertTrue(next.live().values().stream().allMatch(row -> row.availability == Availability.UNKNOWN));
         }
+    }
+
+    @Test
+    void guestEnergyHistoryUsesActualTicksAndSharedResponse() throws Exception {
+        Path server = Files.createDirectory(base.resolve("energy-api"));
+        Path config = server.resolve("gtnhmonitor.json");
+        int port = availableLoopbackPort();
+        Files.write(config, ("{\"web\":{\"port\":" + port + "}}").getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long start = System.currentTimeMillis() / 10_000 * 10_000 - 30_000;
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            Map<String, Object> type = new HashMap<>();
+            type.put("metaId", 301);
+            type.put("localNameKey", "gt.blockmachines.basicmachine.macerator.tier.01.name");
+            type.put("adapter", "basic");
+            runtime.setCoverage(Collections.singletonList(type));
+            MonitorRuntime.await(runtime.reload());
+            MachineSnapshot a = machine(world, 1, start);
+            MachineSnapshot b = machine(world, 2, start);
+            runtime.publish(a);
+            runtime.publish(b);
+            runStorageTick(runtime, start);
+            // 1 秒只推进 12 tick。两台各为 24 EU/t，区间应为 576 EU，分母仍是 12。
+            runtime.publish(withActivity(a, Activity.IDLE, start + 1000, 7, 13));
+            runtime.publish(withActivity(b, Activity.IDLE, start + 1000, 8, 13));
+            runStorageTick(runtime, start + 1000);
+            String path = "/api/v1/statistics/energy?from=" + start + "&to=" + (start + 20_000);
+            assertEquals(10_000, getJson(port, "/api/v1/statistics/energy").get("bucketMs").getAsInt());
+            JsonObject report = getJson(port, path + "&groupBy=type&voltageTier=-1");
+            assertEquals("576", report.get("totalEu").getAsString());
+            assertEquals(48, report.get("averageEut").getAsDouble());
+            assertEquals("研磨机", report.getAsJsonArray("series").get(0).getAsJsonObject().get("name").getAsString());
+            assertTrue(report.getAsJsonArray("series").get(0).getAsJsonObject().getAsJsonArray("eu").get(1).isJsonNull());
+            String drill = path + "&machineTypeKey=basicmachine.macerator";
+            HttpURLConnection first = request(port, drill);
+            HttpURLConnection repeat = request(port, drill);
+            HttpURLConnection invalid = request(port, path + "&groupBy=machineId");
+            try {
+                assertEquals(200, first.getResponseCode());
+                String tag = first.getHeaderField("ETag");
+                assertNotNull(tag);
+                repeat.setRequestProperty("If-None-Match", tag);
+                assertEquals(304, repeat.getResponseCode());
+                assertEquals(400, invalid.getResponseCode());
+            } finally {
+                invalid.disconnect();
+                repeat.disconnect();
+                first.disconnect();
+            }
+        }
+    }
+
+    @Test
+    void tickClockPreservesStallsAndDropsBoundariesOnWallClockReversal() {
+        MachineType type = new MachineType(1, null, "multiblock");
+        EnergyMeter meter = new EnergyMeter(id -> type);
+        meter.observe(9, 9_987);
+        meter.observe(10, 10_000);
+        meter.observe(11, 31_000);
+        assertEquals(9, meter.boundaryTick(10_000));
+        assertEquals(10, meter.boundaryTick(20_000));
+        assertEquals(10, meter.boundaryTick(30_000));
+        assertEquals("9223372036854775808", meter.consumption(1, Long.MIN_VALUE));
+        meter.observe(12, 5_000);
+        assertEquals(-1, meter.boundaryTick(10_000));
+        assertEquals(-1, meter.boundaryTick(30_000));
     }
 
     @Test

@@ -8,7 +8,7 @@ import java.sql.Statement;
 
 final class StorageSchema {
 
-    static final int VERSION = 10;
+    static final int VERSION = 11;
 
     private StorageSchema() {}
 
@@ -48,9 +48,35 @@ final class StorageSchema {
                     if (database != null && version > 0) RemovalEvidence.load(connection, database);
                     MachineIdentities.reconcile(connection, System.currentTimeMillis());
                 }
+                if (version < 11) versionEleven(sql);
                 sql.execute("PRAGMA user_version=" + VERSION);
             });
         }
+    }
+
+    private static void versionEleven(Statement sql) throws SQLException {
+        // 仅为新观测保存积分起点。旧版没有逐段电压和 tick，升级时不回填。
+        boolean hasTick;
+        try (ResultSet rows = sql.executeQuery("SELECT 1 FROM pragma_table_info('machines') WHERE name='energy_tick'")) {
+            hasTick = rows.next();
+        }
+        if (!hasTick) {
+            sql.execute("ALTER TABLE machines ADD COLUMN energy_tick INTEGER");
+            sql.execute("ALTER TABLE machines ADD COLUMN voltage_tier INTEGER");
+        }
+        // 全站历史独立于机器生命周期。按粒度、时间连续存放，查询及滚动压缩可直接使用主键范围。
+        sql.execute("CREATE TABLE IF NOT EXISTS energy_buckets(bucket_ms INTEGER NOT NULL,started_at INTEGER NOT NULL,"
+            + "world_id TEXT NOT NULL,voltage_tier INTEGER NOT NULL,type_key TEXT NOT NULL,meta_id INTEGER NOT NULL,"
+            + "eu_hi INTEGER NOT NULL,eu_lo INTEGER NOT NULL,"
+            + "PRIMARY KEY(bucket_ms,started_at,world_id,voltage_tier,type_key)) WITHOUT ROWID");
+        sql.execute("CREATE TABLE IF NOT EXISTS energy_coverage(bucket_ms INTEGER NOT NULL,started_at INTEGER NOT NULL,"
+            + "world_id TEXT NOT NULL,ticks INTEGER NOT NULL,partial INTEGER NOT NULL,"
+            + "PRIMARY KEY(bucket_ms,started_at,world_id)) WITHOUT ROWID");
+        sql.execute("CREATE INDEX IF NOT EXISTS energy_coverage_time ON energy_coverage(world_id,started_at)");
+        // 仅十秒桶需要跨批去重。每次启动的游戏 tick 从头计数。
+        sql.execute("CREATE TABLE IF NOT EXISTS energy_ticks(started_at INTEGER NOT NULL,world_id TEXT NOT NULL,"
+            + "run_id INTEGER NOT NULL,first_tick INTEGER NOT NULL,last_tick INTEGER NOT NULL,"
+            + "PRIMARY KEY(started_at,world_id,run_id,first_tick)) WITHOUT ROWID");
     }
 
     private static void versionTen(Statement sql) throws SQLException {

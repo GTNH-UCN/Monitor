@@ -14,10 +14,16 @@ final class MachineType {
     final String localNameKey;
     final String key;
     final String name;
+    final String modelName;
     private final String adapter;
 
     MachineType(int metaId, String localNameKey, String adapter) {
+        this(metaId, localNameKey, adapter, null);
+    }
+
+    MachineType(int metaId, String localNameKey, String adapter, String modelName) {
         this.localNameKey = localNameKey;
+        this.modelName = modelName;
         this.adapter = adapter;
         String family = family(localNameKey, adapter);
         name = label(family);
@@ -31,6 +37,10 @@ final class MachineType {
         long value = machine.energyPerTick;
         if (machine.energyKind == EnergyKind.STEAM) return value >= 0 ? Long.toString(value) : null;
         if (machine.energyKind != EnergyKind.EU) return null;
+        return electricConsumption(value);
+    }
+
+    String electricConsumption(long value) {
         if ("basic".equals(adapter)) return Long.toString(Math.max(0L, value));
         if (!"multiblock".equals(adapter)) return null;
         // 直接去符号保留 Long.MIN_VALUE 的完整幅值。

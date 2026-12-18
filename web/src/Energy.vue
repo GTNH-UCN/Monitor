@@ -7,6 +7,7 @@ import { flowGraph, flowRows, type FlowKey, type FlowMode } from './energy'
 import AssetIcon from './components/AssetIcon.vue'
 import Icon from './components/UiIcon.vue'
 
+defineEmits<{ history: [] }>()
 const props = defineProps<{
   board: {
     machines: Machine[]
@@ -85,6 +86,7 @@ const current = computed(() => sumOf(highlight.value))
   <section class="energy panel" :style="{'--flow-height':graph.height+'px'}">
     <header>
       <h1><Icon name="bolt" :size="19"/>能耗流向</h1>
+      <button class="small" @click="$emit('history')"><Icon name="chart"/>用电统计</button>
       <div class="segmented">
         <button v-for="(text,key) in {eu:'电力',steam:'蒸汽',count:'按台数'}" :key="key"
           :aria-pressed="mode===key" @click="mode=key">{{text}}</button>
