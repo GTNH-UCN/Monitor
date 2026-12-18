@@ -20,6 +20,7 @@ import dev.ruikoto.gtnhplatform.game.CaptureSender;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Source;
 import dev.ruikoto.gtnhplatform.game.WireClient;
 import gregtech.api.metatileentity.implementations.MTEBasicMachine;
+import gregtech.api.util.GTRecipe;
 import net.minecraftforge.common.MinecraftForge;
 
 @Mod(modid = GameMonitorMod.ID, name = "GTNH Platform Monitor", version = "0.1.0", acceptableRemoteVersions = "*",
@@ -100,6 +101,20 @@ public final class GameMonitorMod {
         ForgeObserver current = activeObserver;
         if (current != null) {
             current.observeBasicDrain(machine, success);
+        }
+    }
+
+    /** 配方局部变量只在启用采集的游戏线程上暂存。 */
+    public static boolean observingMachines() {
+        ForgeObserver current = activeObserver;
+        return current != null && current.onGameThread();
+    }
+
+    /** 接收 GT 单方块的成功提交与同一次调用捕获的配方，空配方记作缺口。 */
+    public static void observeBasicRecipe(MTEBasicMachine machine, GTRecipe recipe) {
+        ForgeObserver current = activeObserver;
+        if (current != null) {
+            current.observeBasicRecipe(machine, recipe);
         }
     }
 

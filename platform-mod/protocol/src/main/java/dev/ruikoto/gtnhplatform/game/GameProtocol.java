@@ -208,9 +208,16 @@ public final class GameProtocol {
         public final List<Event> events;
         public final List<Gap> gaps;
         public final List<DirectoryEntry> directory;
+        public final List<RecipeTemplate> templates;
 
         public Frame(long fromTick, long toTick, long sourceTime, List<Coverage> coverage, List<Event> events,
             List<Gap> gaps, List<DirectoryEntry> directory) {
+            this(fromTick, toTick, sourceTime, coverage, events, gaps, directory, Collections.emptyList());
+        }
+
+        /** 配方事件与其模板由观察线程一并交给发送队列。 */
+        public Frame(long fromTick, long toTick, long sourceTime, List<Coverage> coverage, List<Event> events,
+            List<Gap> gaps, List<DirectoryEntry> directory, List<RecipeTemplate> templates) {
             requireRange(fromTick, toTick);
             this.fromTick = fromTick;
             this.toTick = toTick;
@@ -219,6 +226,7 @@ public final class GameProtocol {
             this.events = copy(events, 4096);
             this.gaps = copy(gaps, 1024);
             this.directory = copy(directory, 2048);
+            this.templates = copy(templates, 512);
         }
     }
 
@@ -250,6 +258,11 @@ public final class GameProtocol {
         object.add("gaps", JSON.toJsonTree(frame.gaps));
         if (!frame.directory.isEmpty()) {
             object.add("directory", JSON.toJsonTree(frame.directory));
+        }
+        if (!frame.templates.isEmpty()) {
+            JsonArray templates = new JsonArray();
+            for (RecipeTemplate template : frame.templates) templates.add(template.toJson());
+            object.add("templates", templates);
         }
         return encode(object);
     }

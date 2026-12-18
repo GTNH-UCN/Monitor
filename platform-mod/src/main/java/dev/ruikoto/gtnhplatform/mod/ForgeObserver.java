@@ -2,6 +2,7 @@ package dev.ruikoto.gtnhplatform.mod;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -30,7 +31,9 @@ import dev.ruikoto.gtnhplatform.game.GameProtocol.Event;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Fault;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Frame;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Gap;
+import dev.ruikoto.gtnhplatform.game.GameProtocol.Recipe;
 import dev.ruikoto.gtnhplatform.game.GameProtocol.Snapshot;
+import dev.ruikoto.gtnhplatform.game.RecipeTemplate;
 import dev.ruikoto.gtnhplatform.game.RestoredIdentities;
 import gregtech.api.interfaces.metatileentity.IMetaTileEntity;
 import gregtech.api.interfaces.tileentity.IGregTechTileEntity;
@@ -40,6 +43,7 @@ import gregtech.api.metatileentity.implementations.MTEBasicMachineBronze;
 import gregtech.api.metatileentity.implementations.MTEExtendedPowerMultiBlockBase;
 import gregtech.api.metatileentity.implementations.MTEMultiBlockBase;
 import gregtech.api.metatileentity.implementations.MTETieredMachineBlock;
+import gregtech.api.util.GTRecipe;
 
 /** 读取已加载机器的状态和 GT 原有供能事件，在游戏线程维护采集顺序。 */
 final class ForgeObserver {
@@ -51,6 +55,8 @@ final class ForgeObserver {
     private static final int FLUSH_EVERY_TICKS = 20;
     private static final int COVERAGE_MAX_TICKS = 40;
     private static final int FAULTS_PER_FRAME = 512;
+    private static final int RECIPES_PER_FRAME = 512;
+    private static final int TEMPLATES_PER_FRAME = 64;
     private final CaptureSender sender;
     private final Thread gameThread = Thread.currentThread();
     private final Map<Integer, Integer> worldOffsets = new HashMap<>();
@@ -61,14 +67,17 @@ final class ForgeObserver {
     private final List<Coverage> coverage = new ArrayList<>();
     private final List<DirectoryEntry> directory = new ArrayList<>();
     private final List<Event> events = new ArrayList<>();
+    private final Map<String, RecipeTemplate> templates = new LinkedHashMap<>();
     private long tick;
     private long sequence;
     private long frameFrom;
     private int worldOffset;
     private int faultCount;
+    private int recipeCount;
     private boolean missingIdentity;
-    private boolean faultOverflow;
+    private boolean eventOverflow;
     private boolean faultUnavailable;
+    private boolean templateUnavailable;
     private long lastHookWarning;
 
     ForgeObserver(CaptureSender sender) {
@@ -97,40 +106,97 @@ final class ForgeObserver {
         if (tick % FLUSH_EVERY_TICKS != 0) {
             return;
         }
-        if (!events.isEmpty() || !directory.isEmpty() || missingIdentity || faultOverflow || faultUnavailable) {
+        if (!events.isEmpty() || !directory.isEmpty() || missingIdentity || eventOverflow || faultUnavailable
+            || templateUnavailable) {
             long gapFrom = tick - FLUSH_EVERY_TICKS + 1;
-            List<Gap> gaps = new ArrayList<>(3);
+            List<Gap> gaps = new ArrayList<>(4);
             if (missingIdentity) gaps.add(new Gap(gapFrom, tick + 1, "identity_unavailable"));
-            if (faultOverflow) gaps.add(new Gap(gapFrom, tick + 1, "overflow"));
+            if (eventOverflow) gaps.add(new Gap(gapFrom, tick + 1, "overflow"));
             if (faultUnavailable) gaps.add(new Gap(gapFrom, tick + 1, "source_unavailable"));
-            if (!sender.offer(new Frame(frameFrom, tick + 1, time, coverage, events, gaps, directory))) {
+            if (templateUnavailable) gaps.add(new Gap(gapFrom, tick + 1, "template_unavailable"));
+            if (!sender.offer(new Frame(frameFrom, tick + 1, time, coverage, events, gaps, directory,
+                new ArrayList<>(templates.values())))) {
                 basicFaults.rollback(events);
             }
         }
         coverage.clear();
         directory.clear();
         events.clear();
+        templates.clear();
         faultCount = 0;
+        recipeCount = 0;
         missingIdentity = false;
-        faultOverflow = false;
+        eventOverflow = false;
         faultUnavailable = false;
+        templateUnavailable = false;
         frameFrom = tick + 1;
     }
 
     void observeBasicDrain(MTEBasicMachine machine, boolean success) {
-        if (Thread.currentThread() != gameThread) {
+        if (!onGameThread()) {
             return;
         }
         try {
             recordBasicDrain(machine.getBaseMetaTileEntity(), success);
         } catch (RuntimeException ex) {
             faultUnavailable = true;
-            long now = System.currentTimeMillis();
-            if (now - lastHookWarning >= 30_000 || now < lastHookWarning) {
-                lastHookWarning = now;
-                LOG.warn("单方块供能事件采集失败，已记录覆盖缺口", ex);
-            }
+            warnHookFailure("单方块供能事件采集失败，已记录覆盖缺口", ex);
         }
+    }
+
+    boolean onGameThread() {
+        return Thread.currentThread() == gameThread;
+    }
+
+    void observeBasicRecipe(MTEBasicMachine machine, GTRecipe recipe) {
+        if (!onGameThread()) return;
+        try {
+            recordBasicRecipe(machine, recipe);
+        } catch (RuntimeException ex) {
+            templateUnavailable = true;
+            warnHookFailure("单方块配方采集失败，已记录覆盖缺口", ex);
+        }
+    }
+
+    private void warnHookFailure(String message, RuntimeException ex) {
+        long now = System.currentTimeMillis();
+        if (now - lastHookWarning >= 30_000 || now < lastHookWarning) {
+            lastHookWarning = now;
+            LOG.warn(message, ex);
+        }
+    }
+
+    private void recordBasicRecipe(MTEBasicMachine machine, GTRecipe recipe) {
+        IGregTechTileEntity base = machine.getBaseMetaTileEntity();
+        if (!(base instanceof BaseMetaTileEntity)) {
+            missingIdentity = true;
+            return;
+        }
+        BaseMetaTileEntity tile = (BaseMetaTileEntity) base;
+        World world = tile.getWorldObj();
+        if (world == null || world.isRemote || tile.isInvalid()) return;
+        UUID id = existingId(tile);
+        if (id == null || !trustedObservation(id, tile, world.provider.dimensionId)) {
+            missingIdentity = true;
+            return;
+        }
+        if (recipeCount == RECIPES_PER_FRAME) {
+            eventOverflow = true;
+            return;
+        }
+        RecipeTemplate template = BasicRecipeTemplate.capture(recipe, machine.mOutputItems.length);
+        if (template == null) {
+            templateUnavailable = true;
+            return;
+        }
+        if (templates.size() == TEMPLATES_PER_FRAME && !templates.containsKey(template.templateId)) {
+            eventOverflow = true;
+            return;
+        }
+        templates.putIfAbsent(template.templateId, template);
+        // 每条记录对应已确认的单次提交，独立成段，避免跨断档推断连续加工。
+        events.add(new Recipe(id, ++sequence, tick + 1, System.currentTimeMillis(), template.templateId, 1, true));
+        recipeCount++;
     }
 
     private void recordBasicDrain(IGregTechTileEntity base, boolean success) {
@@ -138,24 +204,19 @@ final class ForgeObserver {
         BaseMetaTileEntity tile = (BaseMetaTileEntity) base;
         World world = tile.getWorldObj();
         if (world == null || world.isRemote || tile.isInvalid()) return;
-        UUID id = tile instanceof ExistingMachineId ? ((ExistingMachineId) tile).gtnhplatform$existingMachineId() : null;
+        UUID id = existingId(tile);
         if (id == null) {
             missingIdentity |= !success;
             return;
         }
         String fault = basicFaults.transition(id, tile.isSteampowered(), success);
         if (fault == null) return;
-        Observation prior = tracked.get(id);
-        RestoredIdentities identities = sender.identities();
-        int dimension = world.provider.dimensionId;
-        String model = "gregtech." + tile.getMetaTileID();
-        if (prior == null || prior.conflict || identities == null || !prior.matches(dimension, tile, model)
-            || identities.conflicts(id, dimension, tile.xCoord, tile.yCoord, tile.zCoord, model)) {
+        if (!trustedObservation(id, tile, world.provider.dimensionId)) {
             missingIdentity = true;
             return;
         }
         if (faultCount == FAULTS_PER_FRAME) {
-            faultOverflow = true;
+            eventOverflow = true;
             return;
         }
         // GT 加工回调先于 END；使用接下来进入采集批次的 tick。
@@ -163,6 +224,18 @@ final class ForgeObserver {
             success ? "drainEnergyForProcess_succeeded" : "drainEnergyForProcess"));
         basicFaults.apply(id, fault, success);
         faultCount++;
+    }
+
+    private boolean trustedObservation(UUID id, BaseMetaTileEntity tile, int dimension) {
+        Observation prior = tracked.get(id);
+        RestoredIdentities identities = sender.identities();
+        String model = "gregtech." + tile.getMetaTileID();
+        return prior != null && !prior.conflict && identities != null && prior.matches(dimension, tile, model)
+            && !identities.conflicts(id, dimension, tile.xCoord, tile.yCoord, tile.zCoord, model);
+    }
+
+    private static UUID existingId(BaseMetaTileEntity tile) {
+        return tile instanceof ExistingMachineId ? ((ExistingMachineId) tile).gtnhplatform$existingMachineId() : null;
     }
 
     @SubscribeEvent
@@ -206,7 +279,7 @@ final class ForgeObserver {
         if (meta == null) {
             return;
         }
-        UUID id = tile instanceof ExistingMachineId ? ((ExistingMachineId) tile).gtnhplatform$existingMachineId() : null;
+        UUID id = existingId(tile);
         if (id == null) {
             missingIdentity = true;
             return;

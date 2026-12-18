@@ -22,6 +22,7 @@ public final class MonitorLateMixins implements ILateMixinLoader {
     @Override
     public List<String> getMixins(Set<String> loadedMods) {
         return FMLLaunchHandler.side().isServer() && loadedMods.contains("gregtech")
-            ? Arrays.asList("ExistingMachineIdMixin", "BasicMachineDrainMixin") : Collections.emptyList();
+            ? Arrays.asList("ExistingMachineIdMixin", "BasicMachineDrainMixin", "BasicMachineRecipeMixin")
+            : Collections.emptyList();
     }
 }
