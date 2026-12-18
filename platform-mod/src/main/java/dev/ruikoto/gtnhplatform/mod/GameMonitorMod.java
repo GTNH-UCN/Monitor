@@ -1,0 +1,74 @@
+package dev.ruikoto.gtnhplatform.mod;
+
+import java.io.IOException;
+import java.net.URI;
+import java.nio.file.Paths;
+import java.security.GeneralSecurityException;
+import java.util.UUID;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+import cpw.mods.fml.common.FMLCommonHandler;
+import cpw.mods.fml.common.Mod;
+import cpw.mods.fml.common.event.FMLServerStartedEvent;
+import cpw.mods.fml.common.event.FMLServerStoppingEvent;
+import cpw.mods.fml.relauncher.Side;
+import dev.ruikoto.gtnhplatform.game.CaptureSender;
+import dev.ruikoto.gtnhplatform.game.GameProtocol.Source;
+import dev.ruikoto.gtnhplatform.game.WireClient;
+import net.minecraftforge.common.MinecraftForge;
+
+@Mod(modid = GameMonitorMod.ID, name = "GTNH Platform Monitor", version = "0.1.0", acceptableRemoteVersions = "*",
+    acceptedMinecraftVersions = "[1.7.10]", dependencies = "required-after:gregtech@[5.09.54.277]")
+public final class GameMonitorMod {
+
+    public static final String ID = "gtnhplatformmonitor";
+    private static final Logger LOG = LogManager.getLogger("GTNH Platform Monitor");
+    private ForgeObserver observer;
+    private CaptureSender sender;
+
+    @Mod.EventHandler
+    public void start(FMLServerStartedEvent event) {
+        if (FMLCommonHandler.instance().getSide() != Side.SERVER
+            || !"true".equals(System.getenv("GTNH_PLATFORM_OBSERVATION"))) {
+            return;
+        }
+        try {
+            String previous = System.getenv("GTNH_PLATFORM_PREVIOUS_BOOT");
+            UUID predecessor = previous == null ? null : UUID.fromString(previous);
+            Source source = new Source(required("GTNH_PLATFORM_SERVER_ID"), UUID.fromString(required("GTNH_PLATFORM_WORLD_ID")),
+                UUID.randomUUID(), required("GTNH_PLATFORM_GAME_BUILD"));
+            WireClient wire = WireClient.forMod(URI.create(required("GTNH_PLATFORM_GAME_ORIGIN")),
+                Paths.get(required("GTNH_PLATFORM_TRUSTSTORE")), required("GTNH_PLATFORM_TRUST_PASSWORD").toCharArray(),
+                Paths.get(required("GTNH_PLATFORM_KEYSTORE")), required("GTNH_PLATFORM_KEY_PASSWORD").toCharArray());
+            sender = new CaptureSender(source, predecessor, required("GTNH_PLATFORM_START_PROOF"), wire, 120, 20, LOG::warn);
+            observer = new ForgeObserver(sender);
+            FMLCommonHandler.instance().bus().register(observer);
+            MinecraftForge.EVENT_BUS.register(observer);
+        } catch (IOException | GeneralSecurityException | IllegalArgumentException ex) {
+            LOG.error("无法启动游戏采集，请检查启动证明、采集地址和证书配置（{}）", ex.getClass().getSimpleName());
+        }
+    }
+
+    @Mod.EventHandler
+    public void stop(FMLServerStoppingEvent event) {
+        if (observer != null) {
+            FMLCommonHandler.instance().bus().unregister(observer);
+            MinecraftForge.EVENT_BUS.unregister(observer);
+            observer = null;
+        }
+        if (sender != null) {
+            sender.close();
+            sender = null;
+        }
+    }
+
+    private static String required(String environmentName) {
+        String value = System.getenv(environmentName);
+        if (value == null || value.isEmpty()) {
+            throw new IllegalArgumentException(environmentName);
+        }
+        return value;
+    }
+}

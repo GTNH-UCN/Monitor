@@ -1,0 +1,10 @@
+[
+  {
+    "modid": "gtnhplatformmonitor",
+    "name": "GTNH Platform Monitor",
+    "description": "GTNH Platform 的独立只读游戏采集模块。",
+    "version": "0.1.0",
+    "mcversion": "1.7.10",
+    "dependencies": ["gregtech"]
+  }
+]

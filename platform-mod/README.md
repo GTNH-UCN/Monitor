@@ -1,0 +1,29 @@
+# GTNH Platform Monitor
+
+独立 Forge 1.7.10 服务端 Mod，使用 modId `gtnhplatformmonitor`。Gradle 运行 JDK 25，制品使用 Java 8 字节码。Forge 10.13.4.1614 和 GT5-U 5.09.54.277 沿用目标整合包的依赖。
+
+## 本机验证
+
+在本目录使用旧仓已存在的 Gradle 9.7.1 wrapper。首次构建需准备 JDK 和 Gradle 工具链及受许可的游戏构建依赖。可在隔离的 Gradle 用户目录复制已有缓存，并使用 `--offline`。
+
+```bash
+../gradlew -p . test build
+../gradlew -p protocol test installDist
+```
+
+Mod 发行 JAR 为 `build/libs/gtnhplatformmonitor-0.1.0.jar`。独立协议和回放测试在 `protocol/build/reports/tests/test/index.html`。回放工具只接受显式回环地址，无需 Minecraft。将受控测试入口启动后，从本目录执行以下命令。夹具路径以相邻 Portal 仓为准。
+
+```bash
+protocol/build/install/gtnh-platform-game-protocol/bin/gtnh-platform-game-protocol \
+  http://127.0.0.1:18140 "$(realpath ../../gtnh-portal/contracts/v1/game/fixtures/replay.json)"
+```
+
+临时测试入口如要求凭据，可在测试进程环境中提供 `GTNH_GAME_TEST_BEARER` 或 `GTNH_GAME_TEST_START_PROOF`。HTTPS 回放采用独立 PKCS12 信任库和客户端密钥库，由 `GTNH_GAME_TEST_TRUSTSTORE`、`GTNH_GAME_TEST_KEYSTORE`、`GTNH_GAME_TEST_TRUST_PASSWORD`、`GTNH_GAME_TEST_KEY_PASSWORD` 指定。回放工具报告状态和批次压缩字节数，数据库断言由接收端的集成套件执行。
+
+## 游戏端范围
+
+启用采集需同时配置 `GTNH_PLATFORM_OBSERVATION=true`、`GTNH_PLATFORM_SERVER_ID`、`GTNH_PLATFORM_WORLD_ID`、`GTNH_PLATFORM_GAME_BUILD`、`GTNH_PLATFORM_GAME_ORIGIN`、`GTNH_PLATFORM_START_PROOF`，以及 `GTNH_PLATFORM_TRUSTSTORE`、`GTNH_PLATFORM_KEYSTORE`、`GTNH_PLATFORM_TRUST_PASSWORD` 和 `GTNH_PLATFORM_KEY_PASSWORD`。更换启动批次需要配置 `GTNH_PLATFORM_PREVIOUS_BOOT`。启动证明和密钥材料应由受保护的运行环境注入。
+
+采集仅遍历已加载的方块实体，按 tick 预算轮询。Mixin 读取已有的本服机器 NBT 标识。缺失标识时记录覆盖缺口，重复标识或换型生成冲突目录事件。区块或维度卸载会切断采样覆盖。游戏线程提交不可变观察，后台线程执行 HTTPS、gzip 与有界重传。缺口消息保守覆盖队列溢出范围。Gson 由目标 Minecraft 环境提供。
+
+当前制品覆盖已知 GT 单方块及多方块状态、机器目录和采样覆盖。真实游戏加载、插件组合和 JAR 对照、已有身份恢复分页、独立绑定命令、配方提交采集、故障生命周期和真实 AE 权限适配仍需验证或补齐。执行链路保持关闭。验证期间使用合成样本和本机回环。
