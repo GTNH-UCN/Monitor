@@ -7,6 +7,7 @@ import static dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Availability.REMOVED
 import static dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Availability.UNLOADED;
 import static dev.ruikoto.gtnhmonitor.storage.SnapshotHistory.DAY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -17,6 +18,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Map;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
@@ -26,6 +28,8 @@ import dev.ruikoto.gtnhmonitor.model.EnergySource;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Activity;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.EnergyKind;
+import dev.ruikoto.gtnhmonitor.model.RecipeCommit;
+import dev.ruikoto.gtnhmonitor.model.RecipeSnapshot;
 
 class EnergyHistoryTest {
 
@@ -36,7 +40,7 @@ class EnergyHistoryTest {
         @Override public String consumption(int metaId, long raw) {
             return (metaId == 2 ? BigInteger.valueOf(raw).negate() : BigInteger.valueOf(raw)).max(BigInteger.ZERO).toString();
         }
-        @Override public long boundaryTick(long at) { return at == 10_000 ? 122 : -1; }
+        @Override public long boundaryTick(long at) { return at == 10_000 ? 122 : at == 20_000 ? 322 : -1; }
     };
 
     private MonitorDatabase open() throws Exception {
@@ -98,6 +102,54 @@ class EnergyHistoryTest {
             assertEquals(30 + 8 * 20, scalar(db, "SELECT eu_lo FROM energy_buckets WHERE started_at=10000 AND voltage_tier=3"));
             assertEquals(7 * 10, scalar(db, "SELECT eu_lo FROM energy_buckets WHERE voltage_tier=4"));
             assertEquals(2, scalar(db, "SELECT count(*) FROM energy_coverage WHERE partial<>0"));
+        }
+    }
+
+    @Test
+    void confirmsLastTickSampledJustBeforeBoundaryWithoutAddingAnExtraTick() throws Exception {
+        try (MonitorDatabase db = open()) {
+            for (int i = 0; i <= 11; i++) {
+                db.recordSnapshot(sample(1, 2, 9950 + i * 1000, 122 + i * 20, 10));
+            }
+            assertEquals(200, scalar(db, "SELECT ticks FROM energy_coverage WHERE started_at=10000"));
+            assertEquals(0, scalar(db, "SELECT partial FROM energy_coverage WHERE started_at=10000"));
+            assertEquals(2000, scalar(db, "SELECT eu_lo FROM energy_buckets WHERE started_at=10000"));
+            assertEquals(0, scalar(db, "SELECT count(*) FROM energy_coverage WHERE started_at=0"));
+        }
+    }
+
+    @Test
+    void firstObservationAtTheLastTickDoesNotCompleteAnUnrelatedRange() throws Exception {
+        try (MonitorDatabase db = open()) {
+            db.recordSnapshots(Arrays.asList(sample(1, 2, 10_000, 122, 10), sample(1, 2, 15_000, 222, 10),
+                sample(2, 2, 19_950, 322, 10)), 5000);
+            db.recordSnapshot(sample(2, 2, 20_950, 342, 10));
+            assertEquals(100, scalar(db, "SELECT ticks FROM energy_coverage WHERE started_at=10000"));
+            assertTrue(scalar(db, "SELECT partial FROM energy_coverage WHERE started_at=10000") != 0);
+        }
+    }
+
+    @Test
+    void filteredAverageUsesStationTicksBeforeAndAfterRollup() throws Exception {
+        try (MonitorDatabase db = open()) {
+            MachineSnapshot hv = sample(2, 3, 60_000, 1000, 100);
+            db.recordSnapshots(Arrays.asList(hv, hv.withAvailability(REMOVED, 70_000, 70_000, 1200),
+                sample(1, 1, 60_000, 1000, 10), sample(1, 1, 120_000, 2200, 10)), 60_000);
+            Map<String, String> hvOnly = Collections.singletonMap("voltageTier", "3");
+            EnergyQuery.Result fine = db.read(new EnergyQuery(world, 150_000, 60_000, 130_000, hvOnly)::read);
+            assertEquals(1200, fine.observedTicks);
+            assertEquals("20000", fine.totalEu);
+            assertEquals(20000.0 / 1200, fine.averageEut);
+            assertTrue(fine.buckets[1].noMatch);
+            assertEquals(0, fine.buckets[1].ticks);
+            assertFalse(fine.buckets[6].noMatch);
+            assertEquals(0, fine.buckets[6].ticks);
+            maintain(db, 4_000_000);
+            EnergyQuery.Result minute = db.read(new EnergyQuery(world, 4_000_000, 60_000, 130_000, hvOnly)::read);
+            assertEquals(60_000, minute.bucketMs);
+            assertEquals(fine.observedTicks, minute.observedTicks);
+            assertEquals(fine.averageEut, minute.averageEut);
+            assertEquals(fine.totalEu, minute.totalEu);
         }
     }
 
@@ -194,6 +246,53 @@ class EnergyHistoryTest {
     }
 
     @Test
+    void versionElevenUpgradePreservesRecipesAndEnergyAndAllowsNewWritesAndCleanup() throws Exception {
+        RecipeSnapshot recipe = new RecipeSnapshot("iron", Collections.emptyList(), Collections.emptyList(), 20, 32);
+        MachineSnapshot original = sample(1, 3, 1000, 1, 32);
+        try (MonitorDatabase db = open()) {
+            // 还原 v11 表结构后再写入原始数据，重新打开时走正常升级入口。
+            db.execute(c -> {
+                try (Statement sql = c.createStatement()) {
+                    sql.execute("ALTER TABLE recipe_stats DROP COLUMN purge_version");
+                    sql.execute("ALTER TABLE recipe_stats DROP COLUMN purged_through");
+                    sql.execute("PRAGMA user_version=11");
+                }
+                return null;
+            });
+            db.recordSnapshots(Arrays.asList(original, sample(1, 3, 2000, 21, 32)), 5000);
+            RecipeHistory.record(db, Collections.singletonList(
+                new RecipeCommit(original.machineId, world, 1, 1, 1000, recipe, 2)), 2000, 512L << 20);
+        }
+        try (MonitorDatabase db = open()) {
+            assertEquals(StorageSchema.VERSION, scalar(db, "PRAGMA user_version"));
+            assertEquals(0, scalar(db, "SELECT purge_version FROM recipe_stats"));
+            assertEquals(-1, scalar(db, "SELECT purged_through FROM recipe_stats"));
+            assertEquals(1, db.recipeStats().blocks);
+            assertEquals(640, scalar(db, "SELECT eu_lo FROM energy_buckets WHERE voltage_tier=3"));
+            assertEquals(20, scalar(db, "SELECT ticks FROM energy_coverage"));
+            assertEquals(1, scalar(db, "SELECT count(*) FROM energy_ticks"));
+
+            MachineSnapshot added = sample(2, 4, 3000, 1, 64);
+            db.recordSnapshots(Arrays.asList(added, added.withAvailability(REMOVED, 4000, 4000, 21)), 5000);
+            RecipeHistory.record(db, Collections.singletonList(
+                new RecipeCommit(added.machineId, world, 1, 1, 3000, recipe, 1)), 4000, 512L << 20);
+            assertEquals(2, db.recipeStats().runs);
+            assertEquals(40, scalar(db, "SELECT ticks FROM energy_coverage"));
+            assertEquals(BigInteger.valueOf(1920), total(db));
+
+            maintain(db, DAY + 4001);
+            assertTrue(scalar(db, "SELECT purge_version FROM recipe_stats") > 0);
+            assertEquals(3000, scalar(db, "SELECT purged_through FROM recipe_stats"));
+            assertEquals(BigInteger.valueOf(1920), total(db));
+            var items = db.read(sql -> RecipeQuery.query(sql, world, null, DAY + 4001, 0, 5000, 10,
+                "", "", null, db.runId(), Collections.emptyMap(), "runs", "", "", 30)).getAsJsonArray("items");
+            assertEquals(1, items.size());
+            assertEquals(original.machineId.toString(), items.get(0).getAsJsonObject().get("machineId").getAsString());
+            assertEquals(1000, items.get(0).getAsJsonObject().get("startedAt").getAsLong());
+        }
+    }
+
+    @Test
     void versionTenUpgradeNeverRebuildsPastEnergyFromCurrentMetadata() throws Exception {
         try (MonitorDatabase db = open()) {
             db.recordSnapshots(Arrays.asList(sample(1, 2, 1000, 1, 10), sample(1, 3, 2000, 21, 32)), 5000);
@@ -210,7 +309,7 @@ class EnergyHistoryTest {
             });
         }
         try (MonitorDatabase db = open()) {
-            assertEquals(11, scalar(db, "PRAGMA user_version"));
+            assertEquals(StorageSchema.VERSION, scalar(db, "PRAGMA user_version"));
             assertEquals(1, scalar(db, "SELECT count(*) FROM metric_buckets"));
             db.recordSnapshot(sample(1, 4, 3000, 1, 128));
             assertEquals(0, scalar(db, "SELECT count(*) FROM energy_coverage"));

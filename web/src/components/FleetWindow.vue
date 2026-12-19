@@ -23,6 +23,7 @@ export interface FleetBoard {
   choose:(id:string)=>void
   favorite:(id:string)=>void
   check:(id:string,range:boolean)=>void
+  canSelect:(id:string)=>boolean
 }
 
 export interface ModelBucket {
@@ -56,6 +57,7 @@ interface VisibleGroup {
   bucket?: ModelBucket
   heading: boolean
   items: Machine[]
+  selectable?: string[]
 }
 interface VisibleTier {
   tier: Tier
@@ -175,6 +177,9 @@ const visible = computed(() => {
       let group = t.groups.at(-1)
       if (group?.key !== line.collection) {
         group = { key: line.collection, bucket: line.bucket, heading: !line.items, items: [] }
+        if (multi.value && group.heading && line.bucket) {
+          group.selectable = line.bucket.items.map(m => m.machineId).filter(props.board.canSelect)
+        }
         t.groups.push(group)
       }
       rows = group.items
@@ -337,9 +342,9 @@ defineExpose({ locate })
           <template v-for="group in groups" :key="group.key">
             <section v-if="group.bucket" class="model-group-card">
               <div v-if="group.heading" :data-measure="'model:' + group.bucket.key">
-                <button v-if="multi" class="small bucket-check"
-                  :aria-pressed="group.bucket.items.every(m => board.checked.has(m.machineId))"
-                  @click="$emit('toggleSet', group.bucket.items.map(m => m.machineId))">整组选取 · {{ group.bucket.items.length }}</button>
+                <button v-if="group.selectable" class="small bucket-check" :disabled="!group.selectable.length"
+                  :aria-pressed="group.selectable.length > 0 && group.selectable.every(id => board.checked.has(id))"
+                  @click="$emit('toggleSet', group.selectable)">整组选取 · {{ group.selectable.length }}</button>
                 <button type="button" class="model-group-header" :disabled="searchExpands"
                   :aria-expanded="openModel(group.bucket.key)" @click="$emit('toggleModel',group.bucket.key)">
                   <span class="model-group-left">

@@ -24,6 +24,36 @@ class RecipeQueueTest {
     @TempDir Path base;
 
     @Test
+    void failedRecipeConversionsPreserveTheEarliestGapWithoutBreakingStateHistory() throws Exception {
+        Path server = Files.createDirectory(base.resolve("recipe-conversion"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        long now = System.currentTimeMillis();
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(UUID.randomUUID());
+            MonitorRuntime.await(runtime.reload());
+            runtime.recipeGap(now - 500);
+            runtime.recipeGap(now - 1000);
+            MonitorRuntime.await(runtime.submit(() -> {
+                runtime.tickStorage(now);
+                return null;
+            }));
+            assertEquals(2, runtime.droppedRecipes());
+            assertEquals(0, runtime.droppedFaults());
+            runtime.read(sql -> {
+                try (var query = sql.createStatement(); var rows = query.executeQuery(
+                    "SELECT min(from_at),max(to_at),(SELECT count(*) FROM data_gaps) FROM recipe_gaps")) {
+                    assertTrue(rows.next());
+                    assertEquals(now - 1000, rows.getLong(1));
+                    assertEquals(now, rows.getLong(2));
+                    assertEquals(0, rows.getLong(3));
+                }
+                return null;
+            });
+        }
+    }
+
+    @Test
     void overflowMarksGapAndShutdownDrainsSubmittedRunsBeforeRestart() throws Exception {
         Path server = Files.createDirectory(base.resolve("server"));
         Path config = server.resolve("gtnhmonitor.json");

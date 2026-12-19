@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sqlite3
 from contextlib import closing
+from tempfile import NamedTemporaryFile
 
 
 def removal_evidence(current, previous):
@@ -56,10 +57,16 @@ def export_removals(current_file, previous_file, write=False):
         raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
         if len(raw) > 16 * 1024 ** 2:
             raise ValueError("证据文件超出容量限制")
-        with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
-            out.write(raw)
-            out.flush()
-            os.fsync(out.fileno())
+        # 先完整落盘，再用同目录硬链接独占发布。中断不能让半个文件阻塞下次升级。
+        out = NamedTemporaryFile(dir=dest.parent, prefix=dest.name + ".", delete=False)
+        try:
+            with out:
+                out.write(raw)
+                out.flush()
+                os.fsync(out.fileno())
+            os.link(out.name, dest)
+        finally:
+            os.unlink(out.name)
     return data[1]
 
 

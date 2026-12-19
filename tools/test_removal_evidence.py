@@ -3,6 +3,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from removal_evidence import export_removals
@@ -43,6 +44,23 @@ class RemovalEvidenceTest(unittest.TestCase):
         self.assertEqual(self.dest.stat().st_mode & 0o777, 0o600)
         with self.assertRaises(FileExistsError):
             export_removals(self.db, self.source, True)
+
+    def test_failed_sync_leaves_no_partial_evidence_and_can_retry(self):
+        with patch("removal_evidence.os.fsync", side_effect=OSError("磁盘已满")):
+            with self.assertRaisesRegex(OSError, "磁盘已满"):
+                export_removals(self.db, self.source, True)
+        self.assertEqual(list(self.db.parent.glob(self.dest.name + "*")), [])
+        self.assertEqual(export_removals(self.db, self.source, True), 1)
+
+    def test_concurrent_export_wins_without_being_replaced(self):
+        def publish_other_file(_):
+            self.dest.write_text("已发布", encoding="utf-8")
+
+        with patch("removal_evidence.os.fsync", side_effect=publish_other_file):
+            with self.assertRaises(FileExistsError):
+                export_removals(self.db, self.source, True)
+        self.assertEqual(self.dest.read_text(encoding="utf-8"), "已发布")
+        self.assertEqual(list(self.db.parent.glob(self.dest.name + ".*")), [])
 
     def test_same_id_never_overwrites_current_machine(self):
         with sqlite3.connect(self.db) as cx:

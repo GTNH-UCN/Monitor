@@ -344,8 +344,20 @@ const unloadedCount = computed(() => {
 })
 const browserDimensions = computed(() => [...new Set(catalog.value.map(machine => machine.dimension))].sort((a, b) => a - b))
 const browserModels = computed(() => {
-  const tiers = new Map(catalog.value.map(m => [machineModelKey(m), voltageGroupName(m)]))
-  return machineModelOptions(catalog.value).map(m => ({ ...m, label: m.label + ' · ' + tiers.get(m.key) }))
+  // 同一多方块型号可能接入不同等级的能源仓，型号筛选会同时选中这些等级。
+  const tiers = new Map<string, Set<string>>()
+  for (const machine of catalog.value) {
+    const key = machineModelKey(machine)
+    if (!key || lower(machine.availability) === 'removed') continue
+    const levels = tiers.get(key)
+    const level = voltageGroupName(machine)
+    if (levels) levels.add(level)
+    else tiers.set(key, new Set([level]))
+  }
+  return machineModelOptions(catalog.value).map(model => {
+    const levels = tiers.get(model.key)!
+    return { ...model, label: model.label + ' · ' + voltageGroupOrder.filter(tier => levels.has(tier)).join(' / ') }
+  })
 })
 const dimensionSelectOptions = computed<SelectOption[]>(() => [
   { value: '', label: '所有维度' },
@@ -1108,6 +1120,8 @@ function cancelDetail() {
 watch(mobileDetail, open => {
   if (open) return
   cancelDetail()
+  // 收起时停止轮询详情。重开同一台机器也应先显示目录中的最新分组与备注。
+  detail.value = null
   if (window.innerWidth <= 820 && tab.value === 'machines' && selectedId.value && !multi.value) {
     void fleet.value?.locate(selectedId.value)
   }
@@ -1188,7 +1202,7 @@ const board = computed(() => ({
   multi: multi.value, checked: checked.value, groups: groupMap.value,
   favorites: favorites.value, iconPack: iconPack.value, hidden: hiddenReason,
   distance: nearbyAnchor.value ? machineDistance : undefined,
-  voltage: voltageGroupName, choose, favorite, check,
+  voltage: voltageGroupName, choose, favorite, check, canSelect,
 }))
 
 function beginBatch() {
@@ -1208,7 +1222,6 @@ function canSelect(id: string) {
 }
 
 function toggleSet(ids: string[]) {
-  ids = ids.filter(canSelect)
   const remove = ids.every(id => checked.value.has(id))
   for (const id of ids) {
     if (remove) checked.value.delete(id)
@@ -1464,7 +1477,7 @@ function go(next: Tab, view: HistoryView = 'stats') {
   void refresh()
 }
 
-async function mutation(path: string, method: string, data?: unknown) {
+async function mutation(path: string, method: string, data?: unknown, onConflict?: () => void) {
   if (!ensureBoundAccount()) return false
   const token = user.value?.csrfToken
   if (!token) { loginOpen.value = true; return false }
@@ -1479,6 +1492,10 @@ async function mutation(path: string, method: string, data?: unknown) {
   } catch (ex) {
     if (user.value?.csrfToken === token) {
       if (unauthorized(ex)) signedOut()
+      else if (onConflict && ex instanceof ApiError && ex.status === 409) {
+        onConflict()
+        await refresh()
+      }
       else noteActionFailure(ex)
     }
     return false
@@ -2001,7 +2018,7 @@ onBeforeUnmount(() => {
               @login="loginOpen = true"
               @expired="loginAfterExpiry"
               @account="go('settings')"
-              :save-labels="labels => mutation('/machines/' + selectedId + '/labels', 'PATCH', labels)"
+              :save-labels="(labels, onConflict) => mutation('/machines/' + selectedId + '/labels', 'PATCH', labels, onConflict)"
               :create-quick-alert="createQuickAlert"
               @apply-range="applyRange"
               @update:editing-range="editingRange = $event"

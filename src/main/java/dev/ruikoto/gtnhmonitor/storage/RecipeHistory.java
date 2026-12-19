@@ -16,7 +16,7 @@ import dev.ruikoto.gtnhmonitor.model.RecipeCommit;
 public final class RecipeHistory {
 
     private static final Logger LOG = LogManager.getLogger("GTNH Monitor Recipes");
-    private static final int TRIM_LIMIT = 1536;
+    static final int TRIM_LIMIT = 1536;
     private static final long RETRY_INTERVAL = 60_000L;
     private final RecipeWriter.Tails tails = new RecipeWriter.Tails();
     private long retryMigrationAt;
@@ -34,6 +34,30 @@ public final class RecipeHistory {
         return stats;
     }
 
+    private static boolean policyChanged(Stats current, long budgetBytes, int days) {
+        if (budgetBytes < 1 || days < 1 || days > 365) throw new IllegalArgumentException("配方保留策略无效");
+        return current.budgetBytes != budgetBytes || current.retentionDays != days;
+    }
+
+    private static void setPolicy(Connection sql, long budgetBytes, int days) throws SQLException {
+        try (PreparedStatement config = sql.prepareStatement("UPDATE recipe_stats SET retention_days=?,budget_bytes=?")) {
+            config.setInt(1, days);
+            config.setLong(2, budgetBytes);
+            config.executeUpdate();
+        }
+    }
+
+    /** 维护前仅同步保留策略。低磁盘空间时允许回收，但不推进旧明细迁移。 */
+    public static void configure(MonitorDatabase db, long budgetBytes, int days) throws Exception {
+        if (!policyChanged(db.recipes.stats, budgetBytes, days)) return;
+        db.execute(sql -> {
+            if (!sql.getAutoCommit()) throw new IllegalStateException("配方策略更新需要独立提交");
+            setPolicy(sql, budgetBytes, days);
+            db.recipes.refresh(sql);
+            return null;
+        });
+    }
+
     public static void record(MonitorDatabase db, List<RecipeCommit> batch, long now, long budgetBytes)
         throws Exception {
         record(db, batch, now, budgetBytes, 30);
@@ -42,10 +66,9 @@ public final class RecipeHistory {
     /** 空批次也推进增量迁移与分批回收。预算单位是字节，独立于常规历史。 */
     public static void record(MonitorDatabase db, List<RecipeCommit> batch, long now, long budgetBytes, int days)
         throws Exception {
-        if (budgetBytes < 1 || days < 1 || days > 365) throw new IllegalArgumentException("配方保留策略无效");
         RecipeHistory history = db.recipes;
         Stats previous = history.stats;
-        boolean configure = previous.budgetBytes != budgetBytes || previous.retentionDays != days;
+        boolean configure = policyChanged(previous, budgetBytes, days);
         boolean retry = history.retryMigrationAt == 0 || now >= history.retryMigrationAt
             || history.retryMigrationAt - now > RETRY_INTERVAL;
         boolean migrate = previous.pendingMigration > 0 && retry;
@@ -57,14 +80,7 @@ public final class RecipeHistory {
             long cutoff = Math.max(0, now - SnapshotHistory.DAY * days);
             RecipeWriter writer = batch.isEmpty() ? null : new RecipeWriter(sql);
             int count = MonitorDatabase.transact(sql, () -> {
-                if (configure) {
-                    try (PreparedStatement config = sql.prepareStatement(
-                        "UPDATE recipe_stats SET retention_days=?,budget_bytes=?")) {
-                        config.setInt(1, days);
-                        config.setLong(2, budgetBytes);
-                        config.executeUpdate();
-                    }
-                }
+                if (configure) setPolicy(sql, budgetBytes, days);
                 int accepted = writer == null ? 0 : writer.save(db.runId(), batch, cutoff, history.tails);
                 trim(sql, cutoff, budgetBytes, history.retryMigrationAt != 0);
                 return accepted;

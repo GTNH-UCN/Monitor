@@ -63,9 +63,10 @@ class RecipeQueryTest {
             db.recordSnapshot(new MachineSnapshot(other, world, 0, 1, 2, 3, 4, "机器", "type",
                 MachineSnapshot.Availability.LOADED, MachineSnapshot.Activity.RUNNING, true, true,
                 MachineSnapshot.EnergyKind.EU, 10, 1, 1, 2, 20, 64L, 1, 1, template, Collections.emptyList()));
-            db.recordSnapshot(new MachineSnapshot(machine, world, 0, 1, 2, 3, 4, "机器", "type",
+            MachineSnapshot current = new MachineSnapshot(machine, world, 0, 1, 2, 3, 4, "机器", "type",
                 MachineSnapshot.Availability.LOADED, MachineSnapshot.Activity.RUNNING, true, true,
-                MachineSnapshot.EnergyKind.EU, 11, 2, 2, 2, 20, 64L, 2, 2, template, Collections.emptyList()));
+                MachineSnapshot.EnergyKind.EU, 11, 2, 2, 2, 20, 64L, 2, 2, template, Collections.emptyList());
+            db.recordSnapshot(current);
             db.recordGap(other, 1, 5, "sampling_gap");
             db.execute(c -> MachineIdentities.reconcile(c, 20));
             for (String view : new String[] {"segments", "runs"}) {
@@ -83,6 +84,22 @@ class RecipeQueryTest {
                     assertEquals(other.toString(), first(previous).get("originalMachineId").getAsString());
                 }
             }
+            // 与普通拆机混合清理时，关联身份只归档，保留前后两个 UUID 的配方和同一份模板。
+            UUID removed = UUID.randomUUID();
+            RecipeHistory.record(db, Collections.singletonList(commit(removed, 4, 21, 1)), 22, 1L << 30);
+            db.recordSnapshot(new MachineSnapshot(removed, world, 0, 2, 2, 3, 4, "机器", "type",
+                MachineSnapshot.Availability.REMOVED, MachineSnapshot.Activity.NOT_APPLICABLE, true, true,
+                MachineSnapshot.EnergyKind.EU, 22, 5, 5, 0, 0, null, null));
+            db.recordSnapshot(current.withAvailability(MachineSnapshot.Availability.REMOVED, 23, 6, 6));
+            long now = SnapshotHistory.DAY + 23;
+            db.maintenance(now, 30, 180, 1L << 30);
+            assertEquals(3, db.recipeStats().runs);
+            assertEquals(1, db.recipeStats().templates);
+            JsonArray archived = db.read(sql -> RecipeQuery.query(sql, world, other, now, 0, 24, 10,
+                "", "", null, db.runId(), live, "runs", "", "", 30)).getAsJsonArray("items");
+            assertEquals(2, archived.size());
+            assertEquals(machine.toString(), archived.get(0).getAsJsonObject().get("machineId").getAsString());
+            assertEquals(other.toString(), archived.get(1).getAsJsonObject().get("originalMachineId").getAsString());
         }
     }
 
@@ -216,6 +233,43 @@ class RecipeQueryTest {
             RecipeHistory.record(db, Collections.emptyList(), 111, 1);
             assertThrows(IllegalArgumentException.class, () -> read(db, past + 103, 0, 500, "runs", cursor, 1, ""));
             assertTrue(read(db, past + 103, 0, 500, "runs", "", 1, "").get("hasEvictions").getAsBoolean());
+        }
+    }
+
+    @Test
+    void physicalRemovalInvalidatesAnOverlappingCursorEvenWhenTheLatestMachineSurvives() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(directory.resolve("removal.db"), 0)) {
+            RecipeHistory.record(db, Arrays.asList(commit(other, 1, 10, 1), commit(machine, 2, 30, 1),
+                commit(machine, 3, 40, 1)), 50, 1L << 30);
+            db.recordSnapshot(new MachineSnapshot(other, world, 0, 2, 2, 3, 4, "机器", "type",
+                MachineSnapshot.Availability.REMOVED, MachineSnapshot.Activity.NOT_APPLICABLE, true, true,
+                MachineSnapshot.EnergyKind.EU, 20, 1, 1, 0, 0, null, null));
+            db.recordSnapshot(new MachineSnapshot(machine, world, 0, 1, 2, 3, 4, "机器", "type",
+                MachineSnapshot.Availability.LOADED, MachineSnapshot.Activity.RUNNING, true, true,
+                MachineSnapshot.EnergyKind.EU, 40, 3, 3, 1, 10, 16L, 1, 3, template));
+            long now = SnapshotHistory.DAY + 20;
+            String all = read(db, now, 0, 50, "runs", "", 2, "").get("nextCursor").getAsString();
+            String recent = read(db, now, 25, 50, "runs", "", 1, "").get("nextCursor").getAsString();
+            db.maintenance(now, 30, 180, 1L << 30);
+            assertThrows(IllegalArgumentException.class, () -> read(db, now, 0, 50, "runs", all, 2, ""));
+            assertEquals(30, first(read(db, now, 25, 50, "runs", recent, 1, "")).get("startedAt").getAsLong());
+        }
+    }
+
+    @Test
+    void expiredObservationInvalidatesCursorEvenBeforeTheRecipeRetentionCutoff() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(directory.resolve("observation.db"), 0)) {
+            db.recordSnapshot(new MachineSnapshot(other, world, 0, 2, 2, 3, 4, "机器", "type",
+                MachineSnapshot.Availability.LOADED, MachineSnapshot.Activity.RUNNING, true, true,
+                MachineSnapshot.EnergyKind.EU, 10, 1, 1, 1, 10, 16L, template));
+            db.recordSnapshot(new MachineSnapshot(machine, world, 0, 1, 2, 3, 4, "机器", "type",
+                MachineSnapshot.Availability.LOADED, MachineSnapshot.Activity.RUNNING, true, true,
+                MachineSnapshot.EnergyKind.EU, 30, 2, 2, 1, 10, 16L, template));
+            long now = 30 * SnapshotHistory.DAY + 20;
+            String cursor = read(db, now, 0, 50, "runs", "", 1, "").get("nextCursor").getAsString();
+            db.maintenance(now, 30, 180, 1L << 30);
+            assertThrows(IllegalArgumentException.class, () -> read(db, now, 0, 50, "runs", cursor, 1, ""));
+            assertEquals(1, read(db, now, 0, 50, "runs", "", 10, "").getAsJsonArray("items").size());
         }
     }
 

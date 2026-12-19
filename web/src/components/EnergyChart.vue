@@ -29,7 +29,7 @@ const formatted = (eu: string, ticks:number) => scaled(props.metric === 'power' 
 let chart: EChartsType | undefined
 let resize: ResizeObserver | undefined
 let theme: MutationObserver | undefined
-let frame = 0, delay = 0, startX = 0
+let frame = 0, startX = 0
 
 // 只移动独立的提示层，悬停时无须重绘 Canvas。
 function inspect(n: number | undefined, pointerY?: number) {
@@ -73,9 +73,8 @@ function zoom(start: number, end: number) {
   if (start === 0 && end === buckets.length - 1) return
   const until = Math.min(to, buckets[end].startedAt + bucketMs)
   const from = Math.max(buckets[start].startedAt, until - 30 * 86400_000)
-  clearTimeout(delay)
   inspect(undefined)
-  delay = window.setTimeout(() => emit('zoom', [from, until]), 150)
+  emit('zoom', [from, until])
 }
 function keyboard(event: KeyboardEvent) {
   const last = props.report.buckets.length - 1
@@ -201,6 +200,8 @@ onMounted(() => {
   chart = init(el)
   chart.on('datazoom', event => {
     const { start, end } = event as { start:number; end:number }
+    // 滑块只在松开时提交范围。新数据返回前，横轴与独立画布都沿用完整的旧区间。
+    chart?.dispatchAction({type:'dataZoom', start:0, end:100}, {silent:true})
     const max = props.report.buckets.length - 1
     zoom(Math.round(start * max / 100), Math.round(end * max / 100))
   })
@@ -218,7 +219,6 @@ onMounted(() => {
 })
 watch(() => [props.report, props.metric, props.percent, props.light], (next, previous) => {
   anchor.value = undefined
-  clearTimeout(delay)
   inspect(undefined)
   // 本地指标切换在本轮 DOM 更新后立即绘制，数据和主题的联动刷新合并到下一帧。
   if (next[0] === previous[0] && (next[1] !== previous[1] || next[2] !== previous[2])) draw(true)
@@ -226,7 +226,6 @@ watch(() => [props.report, props.metric, props.percent, props.light], (next, pre
 }, { flush:'post' })
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', schedule)
-  clearTimeout(delay)
   cancelAnimationFrame(frame)
   resize?.disconnect()
   theme?.disconnect()
@@ -261,6 +260,7 @@ onBeforeUnmount(() => {
             </div>
             <p v-if="bucket.partial" class="accent-text">本时间段数据不完整</p>
           </template>
+          <p v-else-if="bucket.noMatch">所选分类无读数</p>
           <p v-else>{{ report.availableFrom && bucket.startedAt < report.availableFrom ? '尚未采集' : '无有效读数' }}</p>
         </div>
       </template>

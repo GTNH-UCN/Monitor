@@ -345,7 +345,92 @@ test('保存机器标签失败后保留编辑内容，重试成功再关闭表�
   await expect(alias).toBeHidden()
   await expect(detail.getByRole('heading', { name: '维护台一号' })).toBeVisible()
   await expect(detail.getByText('优先接入蒸汽管线')).toBeVisible()
-  expect(savedLabels).toEqual({ alias: '维护台一号', groupId: null, notes: '优先接入蒸汽管线' })
+  expect(savedLabels).toEqual({ alias: '维护台一号', groupId: null, notes: '优先接入蒸汽管线',
+    expectedLabels: {alias:null, groupId:null, notes:null} })
+})
+
+test('批量修改后重开同一台使用最新备注，单机编辑冲突时保留草稿并核对变更', async ({ page }) => {
+  await mockMonitor(page)
+  const current = { ...machine, alias: '主线', groupId: '1', notes: '原备注' }
+  const patches: unknown[] = []
+  await page.route('**/api/v1/groups', route => route.fulfill({json:[{id:1, name:'旧组'}, {id:2, name:'新组'}]}))
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({json:{items:[current]}}))
+  await page.route('**/api/v1/machines/' + machine.machineId, route =>
+    current.groupId === '2' && !patches.length
+      ? route.fulfill({status:503, json:{message:'详情暂不可用'}})
+      : route.fulfill({json:current}))
+  await page.route('**/api/v1/machines/batch', route => {
+    current.groupId = '2'
+    current.notes += '\n' + route.request().postDataJSON().notes
+    return route.fulfill({json:{changed:1}})
+  })
+  await page.route('**/api/v1/machines/' + machine.machineId + '/labels', route => {
+    const patch = route.request().postDataJSON()
+    patches.push(patch)
+    if (patches.length === 1) {
+      current.notes += '\n并发追加'
+      return route.fulfill({status:409, json:{message:'标签已变更'}})
+    }
+    current.alias = patch.alias
+    return route.fulfill({json:current})
+  })
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Alisa', exact: true })).toBeVisible()
+  const detail = page.getByRole('region', {name:'机器详情'})
+  const card = page.locator('.machine-card')
+  await card.click()
+  await expect(detail.locator('.notes-box')).toHaveText('原备注')
+  await card.click({modifiers:['Control']})
+  await page.locator('.batch-edit').click()
+  await page.getByLabel('目标分组').selectOption('2')
+  await page.getByLabel('追加备注').fill('批量追加')
+  await page.locator('.batch-apply').click()
+  await expect(page.locator('.batch-bar')).toHaveCount(0)
+  await card.click()
+  await detail.getByRole('button', {name:'编辑', exact:true}).click()
+  await expect(detail.getByLabel('备注')).toHaveValue('原备注\n批量追加')
+  await detail.getByLabel('别名').fill('主线二号')
+  const save = detail.getByRole('button', {name:'保存', exact:true})
+  await save.click()
+  await expect(detail.getByRole('alert')).toContainText('并发追加')
+  await expect(save).toBeDisabled()
+  await detail.getByRole('button', {name:/已核对/}).click()
+  await expect(detail.getByLabel('别名')).toHaveValue('主线二号')
+  await expect(detail.getByLabel('备注')).toHaveValue(current.notes)
+  await save.click()
+  await expect(detail.getByLabel('别名')).toBeHidden()
+  expect(patches).toEqual(['原备注\n批量追加', current.notes].map(notes => ({
+    alias:'主线二号', groupId:'2', notes, expectedLabels:{alias:'主线', groupId:'2', notes},
+  })))
+})
+
+test('型号筛选列出在用的全部电压，整组选取排除已移除的机器', async ({ page }) => {
+  await mockMonitor(page)
+  const rows = [4,4,5,4,3,3].map((voltageTier,i) => ({
+    ...machine, machineId:machine.machineId + i, name:'电力高炉', energyKind:'EU', metaId:101, voltageTier,
+    availability:i < 3 ? 'LOADED' : 'REMOVED',
+  }))
+  await page.route(url => url.pathname === '/api/v1/machines', route => route.fulfill({json:{items:rows}}))
+  await page.goto('/')
+  await expect(page.getByRole('button', {name:'Alisa', exact:true})).toBeVisible()
+  await page.getByRole('combobox', {name:'机器类型'}).click()
+  const search = page.getByRole('searchbox', {name:'搜索机器类型'})
+  const option = page.getByRole('option', {name:/电力高炉/})
+  for (const tier of ['EV','IV']) {
+    await search.fill(tier)
+    await expect(option).toContainText('IV / EV')
+    await expect(option).not.toContainText('HV')
+  }
+  await option.click()
+  await page.getByRole('button', {name:/显示所有机器/}).click()
+  await page.getByRole('button', {name:'多选', exact:true}).click()
+  const group = page.getByRole('button', {name:'整组选取 · 2'})
+  await expect(page.getByRole('button', {name:'整组选取 · 0'})).toBeDisabled()
+  await group.click()
+  await expect(page.locator('.batch-bar')).toContainText('已选 2 台')
+  await expect(group).toHaveAttribute('aria-pressed', 'true')
+  await group.click()
+  await expect(page.locator('.batch-bar')).toContainText('已选 0 台')
 })
 
 test('找回密码、注册和一次性游戏绑定在网页内完成', async ({ page }) => {

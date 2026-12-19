@@ -86,8 +86,9 @@ final class MachineTeleport {
                 }
             }
             if (player == null) throw new Rejected(409, "player_offline", "请用已绑定的 Minecraft 账号进入服务器");
-            Landing landing = travel(player, runtime.live().get(request.id), authorized);
-            record(runtime, principal.accountId, principal.username, request.id);
+            MachineSnapshot target = resolve(runtime, request.id);
+            Landing landing = travel(player, target, authorized);
+            record(runtime, principal.accountId, principal.username, target.machineId);
             request.result.complete(landing);
         } catch (RuntimeException ex) {
             request.result.completeExceptionally(ex);
@@ -103,8 +104,18 @@ final class MachineTeleport {
     }
 
     void command(EntityPlayerMP player, MonitorRuntime runtime, UUID machine) {
-        travel(player, runtime.live().get(machine), () -> true);
-        record(runtime, player.getUniqueID(), null, machine);
+        MachineSnapshot target = resolve(runtime, machine);
+        travel(player, target, () -> true);
+        record(runtime, player.getUniqueID(), null, target.machineId);
+    }
+
+    /** 旧通知和已排队的网页请求均在执行传送时解析，独立归档不允许跳转到同坐标的新机。 */
+    static MachineSnapshot resolve(MonitorRuntime runtime, UUID requested) {
+        MachineSnapshot machine = runtime.live().get(runtime.currentId(requested));
+        if (machine == null || machine.availability == MachineSnapshot.Availability.REMOVED) {
+            throw new Rejected(404, "machine_not_found", "该机器已不存在或尚未发现");
+        }
+        return machine;
     }
 
     private static void record(MonitorRuntime runtime, UUID actor, String actorName, UUID machine) {
@@ -122,10 +133,6 @@ final class MachineTeleport {
         if (!player.isEntityAlive() || player.isPlayerSleeping() || player.playerConqueredTheEnd) {
             throw new Rejected(409, "player_unavailable", "请先在游戏中复活或起床，再使用传送");
         }
-        if (machine == null || machine.availability == MachineSnapshot.Availability.REMOVED) {
-            throw new Rejected(404, "machine_not_found", "该机器已不存在或尚未发现");
-        }
-
         WorldServer world = DimensionManager.getWorld(machine.dimension);
         if (world == null || !world.blockExists(machine.x, machine.y, machine.z)) {
             throw new Rejected(409, "machine_unavailable", "机器所在维度或区块尚未加载");

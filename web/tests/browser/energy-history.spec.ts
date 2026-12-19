@@ -153,15 +153,52 @@ test('时间滑块请求所选区间，快速切换时旧响应不会覆盖当�
   await page.mouse.move(box.x+61, box.y+box.height-16)
   await page.mouse.down()
   await page.mouse.move(box.x+400, box.y+box.height-16,{steps:6})
+  // 同一轮事件中切换指标，防止慢机器上等待按钮可操作超过原来的缩放延时。
+  await view.getByRole('button',{name:'用电量',exact:true}).evaluate((button: HTMLButtonElement) => {
+    window.addEventListener('mouseup', () => button.click(), {once:true})
+  })
   await page.mouse.up()
+  await expect(view.getByRole('img',{name:'用电量趋势'})).toBeVisible()
   await expect(view.getByRole('button',{name:'恢复范围'})).toBeVisible()
   await expect.poll(()=>queries.length).toBe(2)
+  expect(Number(queries[1].get('from'))).toBeGreaterThan(Number(queries[0].get('from')))
   await view.getByRole('button',{name:'按机器类型'}).click()
   await expect.poll(()=>queries.length).toBe(3)
   await view.getByRole('button',{name:'按电压等级'}).click()
   await expect.poll(()=>queries.length).toBe(4)
   await expect(view.locator('[data-row="5"]')).toBeVisible()
   await expect(view.locator('[data-row="meta:1"]')).toHaveCount(0)
+})
+
+test('切分请求未完成时连按回车不会复用旧分类，分类无读数与采集缺口分开显示', async ({page}) => {
+  const queries: URLSearchParams[] = []
+  let release!: () => void
+  const wait = new Promise<void>(resolve => { release = resolve })
+  const view = await open(page, async (route, query) => {
+    queries.push(query)
+    const report = data(query)
+    if (query.has('machineTypeKey')) {
+      await wait
+      Object.assign(report.buckets.at(-1)!, {ticks:0,eu:null,noMatch:true})
+      for (const row of report.series) row.eu[row.eu.length-1] = null
+    }
+    await route.fulfill({json:report})
+  })
+  await expect(view.locator('[data-row="5"]')).toBeVisible()
+  await view.getByRole('button',{name:'按机器类型'}).click()
+  try {
+    await view.locator('[data-row="meta:1"]').press('Enter')
+    await expect.poll(() => queries.length).toBe(3)
+    await page.keyboard.press('Enter')
+  } finally { release() }
+  await expect(view.locator('[data-row="5"]')).toBeVisible()
+  expect(queries).toHaveLength(3)
+  expect(queries[2].get('machineTypeKey')).toBe('meta:1')
+  expect(queries[2].has('voltageTier')).toBeFalsy()
+  await expect(view).toContainText('1 格采集缺口')
+  await expect(view).toContainText('所选分类有 1 格无读数')
+  await view.locator('.plot').press('ArrowRight')
+  await expect(view.getByRole('tooltip')).toContainText('所选分类无读数')
 })
 
 test.describe('触屏', () => {

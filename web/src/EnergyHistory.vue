@@ -48,13 +48,18 @@ const stamp = new Intl.DateTimeFormat('zh-CN', {
 })
 const clock = new Intl.DateTimeFormat('zh-CN', { timeStyle:'medium', hourCycle:'h23' })
 const lead = computed(() => report.value?.ranking[0])
-const hasData = computed(() => report.value?.buckets.some(b => b.ticks > 0 && b.eu != null))
-const gaps = computed(() => {
-  const result = report.value
-  if (!result?.availableFrom) return 0
-  return result.buckets.filter(b => b.startedAt >= result.availableFrom! && !b.ticks).length
+const coverage = computed(() => {
+  const { buckets = [], availableFrom } = report.value ?? {}
+  let hasData = false, partial = 0, gaps = 0, noMatch = 0
+  for (const bucket of buckets) {
+    if (bucket.ticks > 0) {
+      hasData = true
+      if (bucket.partial) partial++
+    } else if (bucket.noMatch) noMatch++
+    else if (availableFrom != null && bucket.startedAt >= availableFrom) gaps++
+  }
+  return { hasData, partial, gaps, noMatch }
 })
-const partial = computed(() => report.value?.buckets.filter(b => b.partial && b.eu != null && b.ticks > 0).length ?? 0)
 const ranks = computed(() => {
   const rows = report.value?.ranking ?? []
   if (expanded.value) return rows.filter(row => matchesSearchText(row.name, query.value))
@@ -80,6 +85,7 @@ function select(next: EnergyGroup, selection: Selection[] = []) {
   expanded.value = false
 }
 function pick(category: Category) {
+  if (switching.value) return
   if (category.key === '__other__') { focusSearch(); return }
   if (path.value.length >= 2) return
   const other: EnergyGroup = group.value === 'voltage' ? 'type' : 'voltage'
@@ -156,7 +162,7 @@ defineExpose({ reload: () => load(switching.value), focusSearch })
   <section class="energy-history panel" :aria-busy="pending">
     <header>
       <h1><Icon name="bolt" :size="19"/>用电统计</h1>
-      <FieldHelp label="用电统计口径">统计全站监测到的电力消耗，含已隐藏及已拆除机器的历史用电。按相邻采样间的游戏 tick 估算，不含发电及蒸汽。峰值取区间内最高的分桶平均功率。区间边界按可用粒度对齐。</FieldHelp>
+      <FieldHelp label="用电统计口径">统计全站用电，含已隐藏及已拆除机器的历史，不含发电及蒸汽。按采样间实际经过的游戏 tick 估算。区间平均功率按全站有效 tick 计算，分类未出现的时段不计用电量。峰值取各时段平均功率的最大值。区间边界按可用粒度对齐。</FieldHelp>
       <span class="muted">全站 · 采样估算</span>
       <TimeRangeBar :applied-range="range" v-model:editing-range="editing" v-model:custom-from="from"
         v-model:custom-to="to" :draft-range="draft" compact @apply="apply" />
@@ -177,7 +183,7 @@ defineExpose({ reload: () => load(switching.value), focusSearch })
         </template>
         <button v-if="zoom" class="small reset" @click="zoom = undefined"><Icon name="expand"/>恢复范围</button>
       </div>
-      <div v-if="report && hasData" class="summary" :class="{ switching }">
+      <div v-if="report && coverage.hasData" class="summary" :class="{ switching }">
         <div>
           <span><Icon name="bolt"/>区间用电量</span>
           <strong class="accent-text" :title="quantity(report.totalEu) + ' EU'">{{ scaled(report.totalEu, 'EU') }}</strong>
@@ -212,7 +218,7 @@ defineExpose({ reload: () => load(switching.value), focusSearch })
         </div>
         <span v-if="report" class="times"><Icon name="clock"/>{{ stamp.format(report.from) }} – {{ stamp.format(report.to) }}</span>
       </div>
-      <div v-if="report && hasData" class="body" :class="{ switching }">
+      <div v-if="report && coverage.hasData" class="body" :class="{ switching }" :inert="switching">
         <EnergyChart :report="report" :group="group" :metric="metric" :percent="percent" :light="light"
           @hover="hovered = $event" @pick="pick" @zoom="narrow"/>
         <aside>
@@ -243,7 +249,7 @@ defineExpose({ reload: () => load(switching.value), focusSearch })
       <div v-else-if="pending" class="skeleton" role="status">正在加载用电趋势…</div>
       <div v-else-if="report" class="empty">
         <Icon name="chart" :size="32" />
-        <p>{{ report.availableFrom == null ? '尚未采集到用电数据' : '所选范围内没有有效读数' }}</p>
+        <p>{{ report.availableFrom == null ? '尚未采集到用电数据' : coverage.noMatch ? '所选分类无读数' : '所选范围内没有有效读数' }}</p>
         <span class="empty-sub">{{ report.availableFrom == null ? '新版本启用后开始统计，请等待首个完整采样区间。' : '请调整时间或分类筛选。' }}</span>
       </div>
     </div>
@@ -251,8 +257,9 @@ defineExpose({ reload: () => load(switching.value), focusSearch })
       <span>每 {{ granularity }}一格</span>
       <span v-if="report.availableFrom != null">可用数据 {{ stamp.format(report.availableFrom) }}<template v-if="report.availableTo"> – {{ stamp.format(report.availableTo) }}</template></span>
       <span v-if="report.availableFrom != null && report.from < report.availableFrom" class="accent-text">起点前无历史</span>
-      <span v-if="gaps" class="accent-text">{{ gaps }} 格采集缺口</span>
-      <span v-if="partial" class="accent-text">{{ partial }} 格数据不完整</span>
+      <span v-if="coverage.gaps" class="accent-text">{{ coverage.gaps }} 格采集缺口</span>
+      <span v-if="coverage.noMatch">所选分类有 {{ coverage.noMatch }} 格无读数</span>
+      <span v-if="coverage.partial" class="accent-text">{{ coverage.partial }} 格数据不完整</span>
       <span class="updated"><Icon v-if="pending" name="refresh" spin/>{{ clock.format(updated) }} 更新</span>
     </footer>
   </section>

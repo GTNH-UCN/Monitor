@@ -95,6 +95,7 @@ public final class MachineTracker implements AutoCloseable {
     private final Set<List<Integer>> earlyRemovals = new LinkedHashSet<>();
     private final StartupEvents<BaseMetaTileEntity> startup;
     private final BiConsumer<Long, Boolean> startupGap;
+    private final LongConsumer recipeGap;
     private MachineIdentityIndex identities;
     private final Map<Chunk, Set<Tracked>> byChunk = new IdentityHashMap<>();
     private final Set<Chunk> discovery = new LinkedHashSet<>();
@@ -130,8 +131,10 @@ public final class MachineTracker implements AutoCloseable {
     public MachineTracker(WorldServer overworld, Consumer<MachineSnapshot> snapshots,
         BiConsumer<MachineSnapshot, FaultObservation> faults, Function<UUID, Set<Kind>> storedFaults,
         BooleanSupplier faultsRestored, Predicate<RecipeCommit> commits, Supplier<MachineIdentityIndex> restoredIdentities,
-        Consumer<MachineSnapshot> archiveMissing, BiConsumer<Long, Boolean> startupGap, LongConsumer observeTick) {
+        Consumer<MachineSnapshot> archiveMissing, BiConsumer<Long, Boolean> startupGap, LongConsumer recipeGap,
+        LongConsumer observeTick) {
         this.observeTick = observeTick;
+        this.recipeGap = recipeGap;
         this.startupGap = startupGap;
         startup = new StartupEvents<>(startupGap);
         lastStats = new SampleStats(this);
@@ -298,9 +301,15 @@ public final class MachineTracker implements AutoCloseable {
         long boundary = tracked.boundary;
         tracked.boundary = tracked.runSequence;
         if (recipe != null) {
-            tracked.recipe = recipes.copy(recipe);
+            long now = System.currentTimeMillis();
+            try {
+                tracked.recipe = recipes.copy(recipe);
+            } catch (RuntimeException ex) {
+                recipeGap.accept(now);
+                throw ex;
+            }
             if (commits.test(new RecipeCommit(tracked.id, worldId, tracked.runSequence, tick,
-                System.currentTimeMillis(), tracked.recipe, parallel, boundary))) tracked.boundary = boundary;
+                now, tracked.recipe, parallel, boundary))) tracked.boundary = boundary;
         }
         tracked.pendingOutputs = RecipeCapture.copyPendingOutputs(tracked.tile.getMetaTileEntity(), previous);
     }

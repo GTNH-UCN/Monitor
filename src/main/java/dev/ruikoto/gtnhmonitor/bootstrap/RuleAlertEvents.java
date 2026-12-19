@@ -28,6 +28,9 @@ final class RuleAlertEvents {
                 + " UNIQUE(rule_id,machine_id))");
             sql.execute("CREATE INDEX IF NOT EXISTS active_rule_alerts_incident ON active_rule_alerts(incident_id)");
             sql.execute("CREATE INDEX IF NOT EXISTS active_rule_alerts_detached ON active_rule_alerts(event_id) WHERE detached=1");
+            // 早期 v10 归档关联机器时保留了机器行，旧的拆除事件无法通过外键级联回收。
+            sql.execute("DELETE FROM active_rule_alerts WHERE EXISTS (SELECT 1 FROM machine_identity"
+                + " WHERE old_id=active_rule_alerts.machine_id AND reason='DISMANTLED')");
         }
     }
 

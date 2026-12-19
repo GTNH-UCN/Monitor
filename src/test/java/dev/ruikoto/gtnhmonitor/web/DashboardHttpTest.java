@@ -148,6 +148,41 @@ class DashboardHttpTest {
     }
 
     @Test
+    void fullFleetCanFinishOldSnapshotWhenTheRawPageCacheIsTooSmall() throws Exception {
+        FleetPages pages = new FleetPages();
+        JsonObject row = new JsonObject();
+        row.addProperty("availability", "LOADED");
+        row.addProperty("activity", "RUNNING");
+        row.addProperty("recipeSummary", String.join("", Collections.nCopies(50, "研磨机")));
+        row.addProperty("observedAt", 1);
+        List<JsonObject> old = Collections.nCopies(32_768, row);
+        pages.advance(Collections.emptyList(), old);
+        JsonObject overview = new JsonObject();
+        overview.addProperty("running", old.size());
+        SharedJson first = (SharedJson) pages.page(Collections.emptyMap(), old, overview).body;
+        JsonObject page = JsonParser.parseString(new String(first.raw, StandardCharsets.UTF_8)).getAsJsonObject();
+        String version = page.get("snapshotVersion").getAsString();
+        JsonObject updated = row.deepCopy();
+        updated.addProperty("observedAt", 2);
+        List<JsonObject> latest = Collections.nCopies(old.size(), updated);
+        pages.advance(old, latest);
+        pages.page(Collections.emptyMap(), latest, overview);
+        int received = page.getAsJsonArray("states").size();
+        while (page.has("nextCursor")) {
+            String cursor = page.get("nextCursor").getAsString();
+            DashboardBackend.Response response = pages.page(Collections.singletonMap("cursor", cursor), latest, overview);
+            assertEquals(200, response.status);
+            SharedJson body = (SharedJson) response.body;
+            page = JsonParser.parseString(new String(body.raw, StandardCharsets.UTF_8)).getAsJsonObject();
+            assertEquals(received, page.get("offset").getAsInt());
+            assertEquals(version, page.get("snapshotVersion").getAsString());
+            assertEquals(1, page.getAsJsonArray("states").get(0).getAsJsonObject().get("observedAt").getAsLong());
+            received += page.getAsJsonArray("states").size();
+        }
+        assertEquals(old.size(), received);
+    }
+
+    @Test
     void compressesLargeApiResponsesSupportsWeakEtag304AndExpandedPageLimit() throws Exception {
         List<JsonObject> snapshots = new ArrayList<>();
         for (int i = 0; i < 40; i++) {

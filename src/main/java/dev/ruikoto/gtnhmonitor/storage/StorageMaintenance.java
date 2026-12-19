@@ -94,9 +94,8 @@ public final class StorageMaintenance {
             List<UUID> removed = Collections.emptyList();
             if (pass.machines) {
                 List<Long> closedIncidents = new ArrayList<>();
-                removed = purgeRemovedMachines(Math.max(0, pass.now - SnapshotHistory.DAY), pass.now, closedIncidents);
+                removed = purgeRemovedMachines(pass, closedIncidents);
                 for (long id : closedIncidents) onRemoved.accept(connection, id);
-                pass.machines = removed.size() == MACHINE_BATCH;
             }
             if (pass.expire) pass.expire = expire(pass.historyCut, pass.dailyCut, pass.now);
             if (pass.snapshotRow >= 0) pass.snapshotRow = purgeRange("recipe_snapshots", pass.snapshotRow,
@@ -162,7 +161,8 @@ public final class StorageMaintenance {
             expire.setLong(1, now - 30L * SnapshotHistory.DAY);
             more |= expire.executeUpdate() == EXPIRE_BATCH;
         }
-        more |= deleteBefore("machine_state_events", "observed_at", historyCut);
+        more |= purgeRecipeRows("machine_state_events", "observed_at<? ORDER BY observed_at", historyCut,
+            RECIPE_OBSERVATION, EXPIRE_BATCH) == EXPIRE_BATCH;
         more |= deleteBefore("fault_incidents", "ended_at", historyCut);
         // 部分粒度的桶跨越截止时间时保留整桶，网页会标明聚合粒度。
         more |= deleteBefore("metric_buckets", "started_at", Math.max(0, historyCut - SnapshotHistory.QUARTER));
@@ -194,9 +194,39 @@ public final class StorageMaintenance {
         return more ? end : -1;
     }
 
+    private static final String RECIPE_OBSERVATION =
+        "CASE WHEN recipe_id IS NOT NULL AND availability='LOADED' AND activity='RUNNING' THEN observed_at ELSE -1 END";
+
+    /** 仅记录可能影响配方分页的删除。回收和游标水位随维护事务一起提交或回滚。 */
+    private int purgeRecipeRows(String table, String condition, Object key, String time, int limit) throws SQLException {
+        int count = 0;
+        long through = -1;
+        try (PreparedStatement delete = connection.prepareStatement("DELETE FROM " + table
+            + " WHERE rowid IN (SELECT rowid FROM " + table + " WHERE " + condition + " LIMIT ?) RETURNING " + time)) {
+            delete.setObject(1, key);
+            delete.setInt(2, limit);
+            try (ResultSet rows = delete.executeQuery()) {
+                while (rows.next()) {
+                    count++;
+                    through = Math.max(through, rows.getLong(1));
+                }
+            }
+        }
+        if (through >= 0) {
+            try (PreparedStatement update = connection.prepareStatement(
+                "UPDATE recipe_stats SET purge_version=purge_version+1,purged_through=max(purged_through,?)")) {
+                update.setLong(1, through);
+                update.executeUpdate();
+            }
+        }
+        return count;
+    }
+
     /** 永久清理已移除满 24 小时的机器及其关联外键记录，关闭残留未结故障，并保留历史故障与日汇总。 */
-    private List<UUID> purgeRemovedMachines(long cutoff, long now, List<Long> closedIncidents) throws SQLException {
-        List<UUID> removed = new ArrayList<>();
+    private List<UUID> purgeRemovedMachines(Pass pass, List<Long> closedIncidents) throws SQLException {
+        long now = pass.now;
+        long cutoff = Math.max(0, now - SnapshotHistory.DAY);
+        List<UUID> candidates = new ArrayList<>();
         Set<UUID> retained = new LinkedHashSet<>();
         try (PreparedStatement select = connection.prepareStatement(
             "SELECT machine_id,EXISTS(SELECT 1 FROM machine_identity WHERE current_id=machines.machine_id)"
@@ -208,12 +238,32 @@ public final class StorageMaintenance {
             try (ResultSet rows = select.executeQuery()) {
                 while (rows.next()) {
                     UUID id = UUID.fromString(rows.getString(1));
-                    removed.add(id);
+                    candidates.add(id);
                     if (rows.getBoolean(2)) retained.add(id);
                 }
             }
         }
+        pass.machines = candidates.size() == MACHINE_BATCH;
+        // 同一事务的所有机器共享限额。先删观测，避免明细分批移除时被去重的观测重新出现在查询中。
+        int remaining = RecipeHistory.TRIM_LIMIT;
+        List<UUID> removed = new ArrayList<>();
+        for (UUID id : candidates) {
+            if (!retained.contains(id)) {
+                String key = id.toString();
+                remaining -= purgeRecipeRows("machine_state_events", "machine_id=?", key, RECIPE_OBSERVATION, remaining);
+                remaining -= purgeRecipeRows("recipe_runs", "machine_id=?", key, "started_at", remaining);
+                remaining -= purgeRecipeRows("recipe_blocks",
+                    "machine_key IN (SELECT id FROM recipe_machines WHERE machine_id=?)", key, "last_at", remaining);
+                // 最后一块由触发器回收机器字典。用尽限额时留待下一批确认清空，再处理故障、身份和回调。
+                if (remaining == 0) {
+                    pass.machines = true;
+                    break;
+                }
+            }
+            removed.add(id);
+        }
         if (removed.isEmpty()) return removed;
+        retained.retainAll(removed);
         try (PreparedStatement retainFaultMachine = connection.prepareStatement(
             "UPDATE fault_incidents SET location=(SELECT json_set(COALESCE(fault_incidents.location,"
                 + " json_object('dimension',dimension,'x',x,'y',y,'z',z,'name',name)), '$.metaId',meta_id)"
@@ -247,13 +297,23 @@ public final class StorageMaintenance {
                 }
                 archive.executeBatch();
             }
+            // 归档不删除 machines 行，需显式清理原本由外键级联回收的活动通知。
+            try (Statement query = connection.createStatement();
+                ResultSet table = query.executeQuery("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='active_rule_alerts'")) {
+                if (table.next()) {
+                    try (PreparedStatement clear = connection.prepareStatement("DELETE FROM active_rule_alerts WHERE machine_id=?")) {
+                        for (UUID id : retained) {
+                            clear.setString(1, id.toString());
+                            clear.addBatch();
+                        }
+                        clear.executeBatch();
+                    }
+                }
+            }
         }
         String[] childTables = {
             "DELETE FROM machine_labels WHERE machine_id=?",
             "DELETE FROM favorites WHERE machine_id=?",
-            "DELETE FROM recipe_runs WHERE machine_id=?",
-            "DELETE FROM recipe_machines WHERE machine_id=?",
-            "DELETE FROM machine_state_events WHERE machine_id=?",
             "DELETE FROM metric_buckets WHERE machine_id=?",
             "DELETE FROM silences WHERE machine_id=?",
             "DELETE FROM fault_observation_order WHERE machine_id=?",

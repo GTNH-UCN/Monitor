@@ -6,16 +6,21 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.nio.file.Path;
+import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Activity;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Availability;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.EnergyKind;
+import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
+import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 
 class MachineIdentityIndexTest {
 
@@ -42,6 +47,29 @@ class MachineIdentityIndexTest {
         assertEquals(2, index.recoveredCount());
         assertEquals(0, index.pendingCount());
         assertThrows(IllegalArgumentException.class, () -> index(grinder, machine(UUID.randomUUID(), 0, -951, 31041)));
+    }
+
+    @Test
+    void startupReservesEvenTheOldestOfMoreThanOneHundredThousandMachines(@TempDir Path dir) throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(dir.resolve("monitor.db"), 1)) {
+            db.recordSnapshot(grinder);
+            MachineIdentityIndex index = db.execute(sql -> {
+                try (Statement q = sql.createStatement()) {
+                    // 仅第一条完整快照供看板使用。较早机器的身份须完全来自关系字段。
+                    q.execute("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<100000)"
+                        + " INSERT INTO machines(machine_id,world_id,dimension,x,y,z,meta_id,name,machine_class,"
+                        + "first_seen,observed_at,run_id,sequence,availability,activity,energy_kind,tracking,snapshot_json)"
+                        + " SELECT printf('00000000-0000-0000-0000-%012d',i),world_id,0,i,64,0,301,'M','GT',"
+                        + "1,2,run_id,i,'UNLOADED','IDLE','EU',1,'{}' FROM ids CROSS JOIN machines WHERE x=-951");
+                }
+                return new MachineIdentityIndex(MonitorHistory.startupMachines(sql, world, 0, 1), Collections.emptySet());
+            });
+            assertEquals(100_001L, index.pendingCount());
+            UUID original = UUID.fromString("00000000-0000-0000-0000-000000100000");
+            assertNotEquals(original, index.claim(original, 0, -1, 64, 0, 301));
+            assertEquals(original, index.claim(null, 0, 100_000, 64, 0, 301));
+            assertEquals(grinder.machineId, index.claim(null, 0, -951, 64, -1037, 31041));
+        }
     }
 
     @Test

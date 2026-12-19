@@ -24,7 +24,12 @@ type InlineTimelineItem =
   | { kind: 'fault'; time: number; key: string; fault: Fault }
   | { kind: 'state'; time: number; key: string; state: string; stateLabel: string; tags: string[] }
 
-type MachineLabels = { alias: string; groupId: string | null; notes: string }
+type MachineLabels = {
+  alias: string
+  groupId: string | null
+  notes: string
+  expectedLabels: { alias: string | null; groupId: string | null; notes: string | null }
+}
 
 const props = defineProps<{
   machine: Machine
@@ -45,7 +50,7 @@ const props = defineProps<{
   personalHiddenId?: number | null
   hiddenReason?: string
   now: number
-  saveLabels: (labels: MachineLabels) => Promise<boolean>
+  saveLabels: (labels: MachineLabels, onConflict: () => void) => Promise<boolean>
   createQuickAlert: (data: QuickAlertRequest) => Promise<AlertRule | null>
 }>()
 
@@ -65,6 +70,15 @@ const emit = defineEmits<{
 const editingLabels = ref(false)
 const savingLabels = ref(false)
 const draft = ref({ alias: '', groupId: '', notes: '' })
+const original = ref({ ...draft.value })
+const conflict = ref(false)
+const labels = computed(() => ({
+  alias: props.machine.alias ?? '',
+  groupId: String(props.machine.groupId ?? ''),
+  notes: props.machine.notes ?? props.machine.remark ?? '',
+}))
+const labelKeys = ['alias', 'groupId', 'notes'] as const
+const labelsChanged = computed(() => labelKeys.some(key => original.value[key] !== labels.value[key]))
 const positionStatus = ref('')
 const positionError = ref('')
 const quickAlertFeedback = ref({ text: '', error: false })
@@ -210,19 +224,30 @@ function beginEditing() {
     emit('account')
     return
   }
-  draft.value = {
-    alias: props.machine.alias ?? '',
-    groupId: String(props.machine.groupId ?? ''),
-    notes: props.machine.notes ?? props.machine.remark ?? '',
-  }
+  conflict.value = false
+  original.value = labels.value
+  draft.value = { ...labels.value }
   editingLabels.value = true
 }
 
+function reviewLabels() {
+  // 只合并未编辑字段。用户改过的字段仍显示在表单中，核对后再手动保存。
+  for (const key of labelKeys) {
+    if (draft.value[key] === original.value[key]) draft.value[key] = labels.value[key]
+  }
+  original.value = labels.value
+  conflict.value = false
+}
+
 async function submit() {
-  if (savingLabels.value) return
+  if (savingLabels.value || labelsChanged.value) return
   savingLabels.value = true
   try {
-    const saved = await props.saveLabels({ ...draft.value, groupId: draft.value.groupId || null })
+    const { alias, groupId, notes } = original.value
+    const saved = await props.saveLabels({
+      ...draft.value, groupId: draft.value.groupId || null,
+      expectedLabels: { alias: alias || null, groupId: groupId || null, notes: notes || null },
+    }, () => { conflict.value = true })
     if (active && saved) editingLabels.value = false
   } finally {
     savingLabels.value = false
@@ -583,8 +608,15 @@ async function teleport() {
           />
         </div>
         <label>备注<textarea v-model.trim="draft.notes" maxlength="280" rows="3" :disabled="savingLabels" placeholder="记录供电线路、配方用途或维护说明…" /></label>
+        <div v-if="labelsChanged && !savingLabels" class="warning" role="alert">
+          <strong>标签已变更，请核对最新内容</strong>
+          <p>别名　{{ labels.alias || '无' }}　分组　{{ groupLabel || labels.groupId || '未分组' }}</p>
+          <p class="notes-box">备注　{{ labels.notes || '无' }}</p>
+          <button type="button" class="small" @click="reviewLabels">已核对，更新未编辑的字段</button>
+        </div>
+        <p v-else-if="conflict && !savingLabels" class="warning" role="alert">保存时标签已变更，请刷新页面数据后再核对。</p>
         <div class="action-row">
-          <button class="primary small" type="submit" :disabled="savingLabels">{{ savingLabels ? '保存中…' : '保存' }}</button>
+          <button class="primary small" type="submit" :disabled="savingLabels || labelsChanged">{{ savingLabels ? '保存中…' : '保存' }}</button>
           <button type="button" class="small quiet" :disabled="savingLabels" @click="editingLabels = false">取消</button>
         </div>
       </form>

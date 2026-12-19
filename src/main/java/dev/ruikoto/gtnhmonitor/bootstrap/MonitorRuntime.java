@@ -94,6 +94,8 @@ final class MonitorRuntime implements AutoCloseable {
     private final Set<UUID> inactiveMachines = new LinkedHashSet<>();
     // liveLock 仅保护内存操作。替换已有快照不改变排队位置，避免连续更新插队。
     private final Map<UUID, MachineSnapshot> dirty = new LinkedHashMap<>();
+    // 与 dirty 一起在 liveLock 内移交。仅被覆盖的机器丢失了状态变化，不能中断其他机器的累计。
+    private final Map<UUID, Long> coalescedFrom = new HashMap<>();
     private final Object faultStateLock = new Object();
     private volatile ConcurrentHashMap<UUID, Set<Kind>> openFaults = new ConcurrentHashMap<>();
     private volatile boolean faultsRestored;
@@ -255,7 +257,9 @@ final class MonitorRuntime implements AutoCloseable {
             if (snapshot.availability == MachineSnapshot.Availability.LOADED) inactiveMachines.remove(snapshot.machineId);
             else inactiveMachines.add(snapshot.machineId);
             MachineSnapshot pending = dirty.put(snapshot.machineId, snapshot);
-            if (pending != null && changesHistory(pending, snapshot)) markGap(pending.observedAt);
+            if (pending != null && changesHistory(pending, snapshot)) {
+                coalescedFrom.merge(snapshot.machineId, pending.observedAt, Math::min);
+            }
             generation.incrementAndGet();
         }
     }
@@ -371,19 +375,20 @@ final class MonitorRuntime implements AutoCloseable {
     /** 启动事件未能安全重放时，保留最早的缺口，避免网页误报完整采集。 */
     void startupGap(long observedAt, boolean recipe) {
         markGap(observedAt);
-        if (recipe) {
-            droppedRecipes.incrementAndGet();
-            recipeGapStart.accumulateAndGet(Math.max(1L, observedAt),
-                (old, value) -> old == 0 ? value : Math.min(old, value));
-        } else {
-            droppedFaults.incrementAndGet();
-        }
+        if (recipe) recipeGap(observedAt);
+        else droppedFaults.incrementAndGet();
+    }
+
+    /** 常规配方转换失败或入队丢失只影响加工明细，不能截断正常的状态观测。 */
+    void recipeGap(long observedAt) {
+        droppedRecipes.incrementAndGet();
+        recipeGapStart.accumulateAndGet(Math.max(1L, observedAt),
+            (old, value) -> old == 0 ? value : Math.min(old, value));
     }
 
     boolean recipeCommitted(RecipeCommit event) {
         if (recipeQueue.offer(event)) return true;
-        droppedRecipes.incrementAndGet();
-        recipeGapStart.compareAndSet(0, event.startedAt);
+        recipeGap(event.startedAt);
         return false;
     }
 
@@ -796,8 +801,10 @@ final class MonitorRuntime implements AutoCloseable {
                 RuleAlertEvents.initialize(connection);
                 MachineIdentities.reconcile(connection, now);
                 reloadIdentities(connection);
-                List<MachineSnapshot> restored = MonitorHistory.lastMachines(connection, activeWorld, now - TimeUnit.HOURS.toMillis(24));
-                for (MachineSnapshot snapshot : restored) {
+                List<MachineSnapshot> restored = MonitorHistory.startupMachines(connection, activeWorld,
+                    now - TimeUnit.HOURS.toMillis(24), MAX_LIVE);
+                for (int i = 0; i < restored.size(); i++) {
+                    MachineSnapshot snapshot = restored.get(i);
                     synchronized (liveLock) {
                         if (live.containsKey(snapshot.machineId) || missing.containsKey(snapshot.machineId)) continue;
                         if (snapshot.availability != MachineSnapshot.Availability.REMOVED) {
@@ -807,7 +814,8 @@ final class MonitorRuntime implements AutoCloseable {
                                 continue;
                             }
                         }
-                        if (live.size() >= MAX_LIVE) continue;
+                        // 超出看板上限的记录只含身份字段。重开数据库时即使旧机已被隐藏，也不能公开这些占位快照。
+                        if (i >= MAX_LIVE || live.size() >= MAX_LIVE) continue;
                         live.put(snapshot.machineId, snapshot);
                         inactiveMachines.add(snapshot.machineId);
                     }
@@ -891,7 +899,11 @@ final class MonitorRuntime implements AutoCloseable {
             for (RuleAlertEvents.Event event : RuleAlertEvents.inWorld(sql, worldId, false)) {
                 if (event.detached) continue;
                 AlertRule rule = byId.get(event.ruleId);
-                boolean applies = CustomAlertEvaluator.appliesTo(rule, live.get(event.machine), event.kind,
+                MachineSnapshot target = live.get(event.machine);
+                if (target == null && alertEvaluator.isDeferred(event.machine)) {
+                    target = MonitorHistory.pendingIdentity(sql, worldId, event.machine);
+                }
+                boolean applies = CustomAlertEvaluator.appliesTo(rule, target, event.kind,
                     event.threshold, event.incident != null) && !rule.oneShot;
                 if (applies && "ALL".equals(rule.recipientScope)) {
                     if (rule.notifyQq && "INHERIT".equals(rule.qqMode)) legacyQq.remove(event.incident);
@@ -964,6 +976,7 @@ final class MonitorRuntime implements AutoCloseable {
                     live.remove(id);
                     inactiveMachines.remove(id);
                     dirty.remove(id);
+                    coalescedFrom.remove(id);
                     alertEvaluator.discardBaseline(id);
                     evicted.add(id);
                 }
@@ -1067,11 +1080,7 @@ final class MonitorRuntime implements AutoCloseable {
             storageError = null;
             if (now >= maintenanceAt) {
                 // 热修改保留策略与维护恰好同一轮时，禁止按旧的短保留期回收。
-                if (current.recipeStats().retentionDays != config.recipeRetentionDays
-                    || current.recipeStats().budgetBytes != config.recipeBudgetMiB * 1024L * 1024L) {
-                    RecipeHistory.record(current, Collections.emptyList(), now, config.recipeBudgetMiB * 1024L * 1024L,
-                        config.recipeRetentionDays);
-                }
+                RecipeHistory.configure(current, config.recipeBudgetMiB * 1024L * 1024L, config.recipeRetentionDays);
                 maintenanceAt = now + TimeUnit.MINUTES.toMillis(10);
                 current.execute(connection -> MonitorDatabase.transact(connection, () -> {
                     QqStore.maintain(connection, qq.appliedAccount(), config.qq.appId, now);
@@ -1245,7 +1254,7 @@ final class MonitorRuntime implements AutoCloseable {
 
     /** 在同一事务读取转移后的设置和故障。只有提交成功才能改动内存中的绑定和待发通知。 */
     private void reconcileBatch(MonitorDatabase db, List<MachineSnapshot> batch, Map<UUID, UUID> changed,
-        Map<UUID, Archive> empty, MonitorConfig cfg, long gapThreshold, long now) throws Exception {
+        Map<UUID, Archive> empty, Map<UUID, Long> gaps, MonitorConfig cfg, long gapThreshold, long now) throws Exception {
         Map<UUID, UUID> changes = new HashMap<>();
         Map<UUID, Set<Kind>> active = new HashMap<>();
         Set<UUID> rejected = new LinkedHashSet<>();
@@ -1263,6 +1272,7 @@ final class MonitorRuntime implements AutoCloseable {
         }
         List<InGameAlerts.Alert> chat = new ArrayList<>();
         IdentityCache cache = db.execute(sql -> MonitorDatabase.transact(sql, () -> {
+            recordCoalescedGaps(db, batch, gaps);
             // 按首次发布顺序处理连续换号 A→B→C，B 的恢复必须在 A 的故障转入之后生效。
             int start = 0;
             for (int i = 0; i < batch.size(); i++) {
@@ -1351,15 +1361,29 @@ final class MonitorRuntime implements AutoCloseable {
         generation.incrementAndGet();
     }
 
+    private static void recordCoalescedGaps(MonitorDatabase db, List<MachineSnapshot> batch, Map<UUID, Long> gaps)
+        throws java.sql.SQLException {
+        if (gaps.isEmpty()) return;
+        for (MachineSnapshot snapshot : batch) {
+            Long from = gaps.get(snapshot.machineId);
+            if (from != null) {
+                db.recordGap(snapshot.machineId, from, Math.max(from + 1, snapshot.observedAt), "observation_queue");
+            }
+        }
+    }
+
     private void flush(MonitorDatabase db, MonitorConfig cfg, long now) throws Exception {
         Map<UUID, UUID> changed = new LinkedHashMap<>();
         Map<UUID, Archive> empty = new HashMap<>();
+        Map<UUID, Long> gaps = new HashMap<>();
         List<MachineSnapshot> batch = new ArrayList<>(WRITE_BATCH);
         synchronized (liveLock) {
             var pending = dirty.values().iterator();
             while (pending.hasNext() && batch.size() < WRITE_BATCH) {
                 MachineSnapshot snapshot = pending.next();
                 batch.add(snapshot);
+                Long from = coalescedFrom.remove(snapshot.machineId);
+                if (from != null) gaps.put(snapshot.machineId, from);
                 UUID prior = replacements.get(snapshot.machineId);
                 if (prior != null) changed.put(snapshot.machineId, prior);
                 Archive archive = missing.get(snapshot.machineId);
@@ -1373,19 +1397,25 @@ final class MonitorRuntime implements AutoCloseable {
                 db.recordGap(null, gap, Math.max(gap + 1, now), "observation_queue");
             } catch (java.sql.SQLException ex) {
                 markGap(gap);
-                restoreBatch(batch);
+                restoreBatch(batch, gaps);
                 throw ex;
             }
         }
         long gapThreshold = Math.min(60_000, Math.max(5_000, cfg.samplingIntervalMs * 3L));
         try {
-            if (changed.isEmpty() && empty.isEmpty()) {
+            if (!changed.isEmpty() || !empty.isEmpty()) {
+                reconcileBatch(db, batch, changed, empty, gaps, cfg, gapThreshold, now);
+            } else if (gaps.isEmpty()) {
                 db.recordSnapshots(batch, gapThreshold);
             } else {
-                reconcileBatch(db, batch, changed, empty, cfg, gapThreshold, now);
+                db.execute(sql -> MonitorDatabase.transact(sql, () -> {
+                    recordCoalescedGaps(db, batch, gaps);
+                    db.recordSnapshots(batch, gapThreshold);
+                    return null;
+                }));
             }
         } catch (Exception ex) {
-            restoreBatch(batch);
+            restoreBatch(batch, gaps);
             throw ex;
         }
         for (int index = 0; index < WRITE_BATCH; index++) {
@@ -1394,7 +1424,8 @@ final class MonitorRuntime implements AutoCloseable {
             retryFault = pending;
             // 新身份可能排在下一批快照中，不能提前消费它的恢复事件。
             synchronized (liveLock) {
-                if (replacements.containsKey(pending.event.machineId)
+                if (coalescedFrom.containsKey(pending.event.machineId)
+                    || replacements.containsKey(pending.event.machineId)
                     || (!missing.isEmpty() && dirty.containsKey(pending.event.machineId))) break;
             }
             List<InGameAlerts.Alert> pendingChat = new ArrayList<>();
@@ -1427,8 +1458,9 @@ final class MonitorRuntime implements AutoCloseable {
         });
     }
 
-    private void restoreBatch(List<MachineSnapshot> batch) {
+    private void restoreBatch(List<MachineSnapshot> batch, Map<UUID, Long> gaps) {
         synchronized (liveLock) {
+            gaps.forEach((id, from) -> coalescedFrom.merge(id, from, Math::min));
             // 重试仍须先写前一批，避免后续换号越过尚未提交的前驱。
             Map<UUID, MachineSnapshot> later = new LinkedHashMap<>(dirty);
             dirty.clear();
@@ -1436,7 +1468,9 @@ final class MonitorRuntime implements AutoCloseable {
                 MachineSnapshot newer = later.remove(snapshot.machineId);
                 // 取出本批后游戏线程才确认空位，回滚时仍须先补写本批快照。
                 if (newer != null) missing.replace(snapshot.machineId, Archive.ONLY, Archive.AFTER_WRITE);
-                if (newer != null && changesHistory(snapshot, newer)) markGap(snapshot.observedAt);
+                if (newer != null && changesHistory(snapshot, newer)) {
+                    coalescedFrom.merge(snapshot.machineId, snapshot.observedAt, Math::min);
+                }
                 dirty.put(snapshot.machineId, newer == null ? snapshot : newer);
             }
             dirty.putAll(later);
@@ -1689,6 +1723,7 @@ final class MonitorRuntime implements AutoCloseable {
                     long now = System.currentTimeMillis();
                     long from = now;
                     for (MachineSnapshot snapshot : dirty.values()) from = Math.min(from, snapshot.observedAt);
+                    for (long earliest : coalescedFrom.values()) from = Math.min(from, earliest);
                     for (FaultWrite fault : faults) from = Math.min(from, fault.event.observedAt);
                     if (retryFault != null) from = Math.min(from, retryFault.event.observedAt);
                     closing.recordGap(null, from, now + 1, "shutdown_backlog");

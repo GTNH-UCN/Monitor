@@ -53,6 +53,7 @@ import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.Availability;
 import dev.ruikoto.gtnhmonitor.model.MachineSnapshot.EnergyKind;
 import dev.ruikoto.gtnhmonitor.model.RecipeCommit;
 import dev.ruikoto.gtnhmonitor.model.RecipeSnapshot;
+import dev.ruikoto.gtnhmonitor.storage.EnergyQuery;
 import dev.ruikoto.gtnhmonitor.storage.MonitorDatabase;
 import dev.ruikoto.gtnhmonitor.storage.MonitorHistory;
 
@@ -132,6 +133,9 @@ class MonitorRuntimeTest {
             assertEquals(newest.machineId, runtime.currentId(old.machineId));
             assertEquals(2, runtime.priorIds(newest.machineId).size());
             assertEquals(1L, runtime.identityStats().get("archived").longValue());
+            assertEquals(newest.machineId, MachineTeleport.resolve(runtime, old.machineId).machineId);
+            assertEquals(404, assertThrows(MachineTeleport.Rejected.class,
+                () -> MachineTeleport.resolve(runtime, missing.machineId)).status);
             assertEquals(newest.machineId.toString(), new RuntimeDashboard(runtime).machineDetail(old.machineId)
                 .get("machineId").getAsString());
             assertTrue(runtime.read(sql -> MonitorHistory.activeKinds(sql, world)).isEmpty());
@@ -285,6 +289,10 @@ class MonitorRuntimeTest {
             }));
             runtime.publish(current);
             runtime.archiveMissing(unloaded);
+            // 在身份事务提交前编辑另一台机器的规则，不能将暂时隐藏的旧 UUID 判作失效。
+            MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql ->
+                MonitorHistory.createAlertRule(sql, "其他机器拆除", "MACHINE", waiting.machineId.toString(), null,
+                    "MACHINE_REMOVED", 0, null, true, true, UUID.randomUUID(), now + 540_000))));
             runStorageTick(runtime, now + 541_000);
             assertNotNull(runtime.storageError());
             assertEquals(old.machineId, runtime.currentId(old.machineId));
@@ -345,6 +353,65 @@ class MonitorRuntimeTest {
             assertEquals(last.machineId, runtime.currentId(rebuilt.machineId));
             assertEquals(1L, runtime.identityStats().get("archived").longValue());
             assertEquals(Collections.singletonList(rebuilt.machineId), runtime.priorIds(last.machineId));
+            assertThrows(MachineTeleport.Rejected.class, () -> MachineTeleport.resolve(runtime, old.machineId));
+        }
+    }
+
+    @Test
+    void linkedMachineArchiveRetiresDetachedAlertAndPreservesFaultHistory() throws Exception {
+        Path server = Files.createDirectory(base.resolve("linked-removal"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        MachineSnapshot old = machine(world, 1, now);
+        MachineSnapshot current = withActivity(machine(world, 1, now), Activity.RUNNING, now + 1, 10, 2);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            MonitorRuntime.await(runtime.reload());
+            runtime.setOnline(Collections.singleton(UUID.randomUUID()));
+            runtime.publish(old);
+            runtime.publish(current);
+            runStorageTick(runtime, now + 1);
+            assertEquals(current.machineId, runtime.currentId(old.machineId));
+            MonitorRuntime.await(runtime.submit(() -> runtime.writeAlertRules(sql ->
+                MonitorHistory.createAlertRule(sql, "拆机故障", "MACHINE",
+                    Collections.singletonList(new MonitorHistory.AlertRuleTarget(current.machineId.toString(), null)),
+                    "MACHINE_REMOVED", 0, null, true,
+                    new MonitorHistory.AlertDelivery(false, true, "ALL", "PRIVATE_ONLY", "FAULT", true),
+                    UUID.randomUUID(), now + 2))));
+            runtime.publish(current.withAvailability(Availability.REMOVED, now + 3, 11, 3));
+            runStorageTick(runtime, now + 1000);
+            assertEquals(1, runtime.read(sql -> RuleAlertEvents.inWorld(sql, world, true)).size());
+            MonitorRuntime.await(runtime.write(sql -> {
+                try (Statement q = sql.createStatement()) {
+                    q.execute("CREATE TEMP TABLE before_archive AS SELECT * FROM active_rule_alerts");
+                }
+                return null;
+            }));
+            assertEquals(1, runtime.inGameAlerts().drainPending().size());
+            assertThrows(MachineTeleport.Rejected.class, () -> MachineTeleport.resolve(runtime, old.machineId));
+            runStorageTick(runtime, now + TimeUnit.DAYS.toMillis(1) + 2000);
+            assertNull(runtime.storageError());
+            assertFalse(runtime.live().containsKey(current.machineId));
+            assertTrue(runtime.read(sql -> RuleAlertEvents.inWorld(sql, world, false)).isEmpty());
+            // 模拟旧版在归档期间漏掉的事件，再次初始化时也应收敛。
+            MonitorRuntime.await(runtime.write(sql -> {
+                try (Statement q = sql.createStatement()) {
+                    q.execute("INSERT INTO active_rule_alerts SELECT * FROM before_archive");
+                }
+                RuleAlertEvents.initialize(sql);
+                return null;
+            }));
+            assertTrue(runtime.read(sql -> RuleAlertEvents.inWorld(sql, world, true)).isEmpty());
+            runtime.read(sql -> {
+                try (Statement q = sql.createStatement(); ResultSet row = q.executeQuery(
+                    "SELECT end_change FROM fault_incidents WHERE kind='MACHINE_REMOVED'")) {
+                    assertTrue(row.next());
+                    assertEquals("REMOVED", row.getString(1));
+                }
+                return null;
+            });
         }
     }
 
@@ -830,6 +897,61 @@ class MonitorRuntimeTest {
             assertEquals(1, history.gaps.size());
             assertEquals("observation_queue", history.gaps.get(0).reason);
             assertEquals(now, history.gaps.get(0).from);
+        }
+    }
+
+    @Test
+    void coalescedPowerChangeOnlyInterruptsItsOwnMachineEvenAfterRollback() throws Exception {
+        Path server = Files.createDirectory(base.resolve("coalesced-power"));
+        Path config = server.resolve("gtnhmonitor.json");
+        Files.write(config, "{\"web\":{\"enabled\":false}}".getBytes(StandardCharsets.UTF_8));
+        UUID world = UUID.randomUUID();
+        long now = System.currentTimeMillis() / 10_000 * 10_000 - 20_000;
+        MachineSnapshot a = machine(world, 1, now);
+        MachineSnapshot b = machine(world, 2, now);
+        try (MonitorRuntime runtime = new MonitorRuntime(config, server)) {
+            runtime.setWorldId(world);
+            Map<String, Object> type = new HashMap<>();
+            type.put("metaId", a.metaId);
+            type.put("adapter", "basic");
+            runtime.setCoverage(Collections.singletonList(type));
+            MonitorRuntime.await(runtime.reload());
+            runtime.publish(a);
+            runtime.publish(b);
+            runStorageTick(runtime, now);
+            runtime.publish(withActivity(a, Activity.RUNNING, now + 1000, 21, 21));
+            runtime.publish(new MachineSnapshot(a.machineId, world, 0, a.x, a.y, a.z, a.metaId, a.name,
+                a.machineClass, Availability.LOADED, Activity.RUNNING, true, null, EnergyKind.EU,
+                now + 2000, 41, 41, 3, 30, 48L, null));
+            runtime.publish(withActivity(b, Activity.RUNNING, now + 2000, 42, 41));
+            MonitorRuntime.await(runtime.write(sql -> {
+                try (Statement s = sql.createStatement()) {
+                    s.execute("CREATE TRIGGER abort_power BEFORE INSERT ON energy_buckets"
+                        + " BEGIN SELECT RAISE(ABORT, 'test'); END");
+                }
+                return null;
+            }));
+            runStorageTick(runtime, now + 2000);
+            assertNotNull(runtime.storageError());
+            assertTrue(runtime.read(c -> MonitorHistory.history(c, a.machineId, now, now + 10_000, 10, null, null)).gaps.isEmpty());
+            MonitorRuntime.await(runtime.write(sql -> {
+                try (Statement s = sql.createStatement()) { s.execute("DROP TRIGGER abort_power"); }
+                return null;
+            }));
+            runStorageTick(runtime, now + 2300);
+            assertNull(runtime.storageError());
+            MonitorHistory.History affected = runtime.read(c -> MonitorHistory.history(c, a.machineId, now, now + 10_000, 10, null, null));
+            MonitorHistory.History intact = runtime.read(c -> MonitorHistory.history(c, b.machineId, now, now + 10_000, 10, null, null));
+            assertEquals(1, affected.gaps.size());
+            assertEquals(now + 1000, affected.gaps.get(0).from);
+            assertEquals(now + 2000, affected.gaps.get(0).to);
+            assertTrue(intact.gaps.isEmpty());
+            assertEquals(2000, intact.buckets.get(0).observedMs);
+            EnergyQuery.Result result = runtime.read(new EnergyQuery(world, now + 20_000, now, now + 10_000,
+                Collections.emptyMap())::read);
+            assertEquals("960", result.totalEu);
+            assertEquals(40, result.observedTicks);
+            assertTrue(result.buckets[0].partial);
         }
     }
 

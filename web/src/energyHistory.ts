@@ -23,7 +23,7 @@ export interface EnergyReport {
   peakEut?: number | null
   peakAt?: number
   totalEu: string
-  buckets: { startedAt: number; ticks: number; eu?: string | null; partial: boolean }[]
+  buckets: { startedAt: number; ticks: number; eu?: string | null; partial: boolean; noMatch?: boolean }[]
   series: (Category & { eu: (string | null)[] })[]
   ranking: EnergyRank[]
 }
@@ -34,6 +34,7 @@ export function validEnergyReport(report: EnergyReport) {
   const validCategory = (row: Category) => typeof row?.key === 'string' && typeof row.name === 'string'
   return report?.to > report?.from && report.bucketMs > 0 && validEu(report.totalEu)
     && Array.isArray(report.buckets) && report.buckets.every(bucket => Number.isFinite(bucket?.startedAt)
+      && (bucket.noMatch === undefined || bucket.noMatch === false || bucket.noMatch === true && bucket.ticks === 0)
       && Number.isInteger(bucket.ticks) && (bucket.ticks > 0 ? validEu(bucket.eu) : bucket.ticks === 0))
     && Array.isArray(report.ranking) && report.ranking.every(row => validCategory(row) && validEu(row.totalEu))
     && Array.isArray(report.series) && report.series.every(row => validCategory(row) && Array.isArray(row.eu)

@@ -28,6 +28,9 @@ final class FleetPages {
         "dataQuality", "hasRecipe", "recipeSummary"));
     private final String session = UUID.randomUUID().toString();
     private final LinkedHashMap<String, SharedJson> cache = new LinkedHashMap<>(16, .75f, true);
+    // 续页按发布顺序回收，单独计入同一预算。不能让首屏目录和旧版查询驱逐同代的下一页。
+    private final LinkedHashMap<String, SharedJson.Packed> continuations = new LinkedHashMap<>();
+    private int packedBytes;
     private int bytes;
     private long generation;
     private String catalog;
@@ -40,6 +43,8 @@ final class FleetPages {
         if (changed) catalog = snapshot;
         if (changed || rows.size() <= PAGE) {
             cache.clear();
+            continuations.clear();
+            packedBytes = 0;
             bytes = 0;
         }
         published = false;
@@ -80,7 +85,13 @@ final class FleetPages {
         // 只在实际订阅时生成。预留后续状态页，翻页期间发生新采样仍可读到同一代数据。
         if (!published && cursor.isEmpty()) {
             for (int start = PAGE; start < rows.size(); start += PAGE) {
-                statePage(rows, overview, start);
+                SharedJson.Packed packed = new SharedJson.Packed(statePage(rows, overview, start));
+                SharedJson.Packed old = continuations.put(snapshot + "." + start, packed);
+                packedBytes += packed.bytes.length - (old == null ? 0 : old.bytes.length);
+                while (packedBytes > MAX_BYTES / 2 || continuations.size() > 256) {
+                    packedBytes -= continuations.remove(continuations.keySet().iterator().next()).bytes.length;
+                }
+                trim();
             }
             published = true;
         }
@@ -90,8 +101,10 @@ final class FleetPages {
         if (offset > 0 && offset >= rows.size()) return expired();
         SharedJson state = cache.get(key);
         if (state == null) {
-            if (!version.equals(snapshot)) return expired();
-            state = statePage(rows, overview, offset);
+            SharedJson.Packed packed = continuations.get(key);
+            if (packed != null) state = put(key, new SharedJson(packed));
+            else if (version.equals(snapshot)) state = statePage(rows, overview, offset);
+            else return expired();
         }
         if (!full) return Response.ok(state);
         JsonArray entries = new JsonArray();
@@ -148,10 +161,14 @@ final class FleetPages {
         SharedJson old = cache.put(key, value);
         if (old != null) bytes -= old.raw.length * 2;
         bytes += cost;
-        while (bytes > MAX_BYTES || cache.size() > 256) {
+        trim();
+        return value;
+    }
+
+    private void trim() {
+        while (bytes + packedBytes > MAX_BYTES || cache.size() > 256) {
             String eldest = cache.keySet().iterator().next();
             bytes -= cache.remove(eldest).raw.length * 2;
         }
-        return value;
     }
 }

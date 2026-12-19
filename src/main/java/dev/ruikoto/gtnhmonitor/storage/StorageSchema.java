@@ -8,7 +8,7 @@ import java.sql.Statement;
 
 final class StorageSchema {
 
-    static final int VERSION = 11;
+    static final int VERSION = 12;
 
     private StorageSchema() {}
 
@@ -49,9 +49,20 @@ final class StorageSchema {
                     MachineIdentities.reconcile(connection, System.currentTimeMillis());
                 }
                 if (version < 11) versionEleven(sql);
+                if (version < 12) versionTwelve(sql);
                 sql.execute("PRAGMA user_version=" + VERSION);
             });
         }
+    }
+
+    private static void versionTwelve(Statement sql) throws SQLException {
+        // 拆机和旧观测回收可能改变分页结果，不能混入按空间淘汰或按保留期过期的提交计数。
+        try (ResultSet row = sql.executeQuery("SELECT count(*) FROM pragma_table_info('recipe_stats')"
+            + " WHERE name IN ('purge_version','purged_through')")) {
+            if (row.next() && row.getInt(1) == 2) return;
+        }
+        sql.execute("ALTER TABLE recipe_stats ADD COLUMN purge_version INTEGER NOT NULL DEFAULT 0");
+        sql.execute("ALTER TABLE recipe_stats ADD COLUMN purged_through INTEGER NOT NULL DEFAULT -1");
     }
 
     private static void versionEleven(Statement sql) throws SQLException {

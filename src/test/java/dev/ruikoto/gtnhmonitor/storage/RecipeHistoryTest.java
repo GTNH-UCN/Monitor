@@ -141,6 +141,15 @@ class RecipeHistoryTest {
         }
         for (int pass = 1; pass <= 3; pass++) {
             try (MonitorDatabase db = MonitorDatabase.open(file, 2000 + pass)) {
+                if (pass == 1) {
+                    // 低空间期间仍可修改策略并运行维护，不应顺带迁移旧记录。
+                    RecipeHistory.configure(db, BUDGET, 60);
+                    db.maintenance(2000, 30, 180, BUDGET);
+                    assertEquals(BUDGET, db.recipeStats().budgetBytes);
+                    assertEquals(60, db.recipeStats().retentionDays);
+                    assertEquals(600, db.recipeStats().pendingMigration);
+                    assertEquals(0, db.recipeStats().blocks);
+                }
                 RecipeHistory.record(db, pass == 1 ? Collections.singletonList(commit(1, 2001))
                     : Collections.emptyList(), 2000 + pass, BUDGET);
                 assertEquals(601, db.recipeStats().runs);
@@ -329,6 +338,50 @@ class RecipeHistoryTest {
             db.maintenance(removedAt + SnapshotHistory.DAY, 30, 180, BUDGET);
             assertEquals(0, db.recipeStats().runs);
             assertEquals(0, db.recipeStats().templates);
+        }
+    }
+
+    @Test
+    void removalSplitsLargeRecipeHistoryAndDefersMachineNotificationUntilComplete() throws Exception {
+        try (MonitorDatabase db = MonitorDatabase.open(dir.resolve("bounded-purge.db"), 0)) {
+            db.recordSnapshot(snapshot(1, 10));
+            UUID active = UUID.randomUUID();
+            List<RecipeCommit> batch = new ArrayList<>();
+            int blocks = RecipeHistory.TRIM_LIMIT + 20;
+            for (int i = 1; i <= blocks; i++) {
+                batch.add(new RecipeCommit(machine, world, i, i, 10 + i, recipe, 1 + i % 2));
+            }
+            batch.add(new RecipeCommit(active, world, blocks + 1, blocks + 1, blocks + 11, recipe, 2));
+            RecipeHistory.record(db, batch, blocks + 11, BUDGET);
+            assertEquals(blocks + 1, db.recipeStats().blocks);
+            long removedAt = blocks + 12;
+            db.recordSnapshot(snapshot(1, 10).withAvailability(MachineSnapshot.Availability.REMOVED, removedAt, 12, blocks + 2));
+            long now = removedAt + SnapshotHistory.DAY;
+            List<UUID> purged = new ArrayList<>();
+            db.maintenance(now, 30, 180, BUDGET, (sql, id) -> {}, purged::addAll);
+            assertTrue(db.maintenancePending());
+            assertTrue(purged.isEmpty());
+            assertTrue(db.recipeStats().blocks >= blocks + 1 - RecipeHistory.TRIM_LIMIT);
+            assertTrue(db.recipeStats().blocks < blocks + 1);
+            db.read(sql -> {
+                try (Statement query = sql.createStatement();
+                    ResultSet row = query.executeQuery("SELECT availability FROM machines")) {
+                    assertTrue(row.next());
+                    assertEquals("REMOVED", row.getString(1));
+                }
+                return null;
+            });
+            for (int i = 0; db.maintenancePending() && i < 5; i++) {
+                db.continueMaintenance(++now, (sql, id) -> {}, purged::addAll);
+            }
+            assertFalse(db.maintenancePending());
+            assertEquals(Collections.singletonList(machine), purged);
+            assertEquals(1, db.recipeStats().runs);
+            assertEquals(1, db.recipeStats().templates);
+            assertEquals(0, db.recipeStats().expired);
+            assertEquals(0, db.recipeStats().evicted);
+            assertEquals(active.toString(), query(db, now, "").getAsJsonArray("items")
+                .get(0).getAsJsonObject().get("machineId").getAsString());
         }
     }
 

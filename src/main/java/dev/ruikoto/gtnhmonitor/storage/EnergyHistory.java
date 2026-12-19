@@ -65,6 +65,7 @@ final class EnergyHistory {
             long last = next.gameTick;
             if (end <= to) {
                 last = source.boundaryTick(end);
+                if (last == first && at <= old.at) buckets.computeIfAbsent(at, k -> new Bucket()).endTick = last;
                 if (last < 0) {
                     last = old.energyTick + Math.round((double) (end - old.at) / (to - old.at)
                         * (next.gameTick - old.energyTick));
@@ -110,6 +111,7 @@ final class EnergyHistory {
         final Map<Integer, Map<String, Amount>> groups = new HashMap<>();
         final TreeMap<Long, Long> ranges = new TreeMap<>();
         int partial = NO_START | NO_END;
+        long endTick = -1;
 
         // 多台机器共享同一 tick，分母只计一次。保留不连续的段，避免把缺口算入分母。
         void addRange(long first, long last) {
@@ -142,9 +144,15 @@ final class EnergyHistory {
                 for (var item : world.getValue().entrySet()) {
                     long at = item.getKey();
                     Bucket bucket = item.getValue();
+                    long ticks = mergeTicks(take, put, id, at, bucket);
+                    if (bucket.ranges.isEmpty() && (bucket.partial & MISSING) == 0) continue;
+                    // 跨界前已采到最后一 tick 时只补终点。首次采样恰在末尾不能填平其他机器的空白。
+                    if (bucket.endTick >= 0 && !bucket.ranges.isEmpty() && bucket.ranges.lastEntry().getValue() == bucket.endTick) {
+                        bucket.partial &= ~NO_END;
+                    }
                     coverage.setLong(1, at);
                     coverage.setString(2, id);
-                    coverage.setLong(3, mergeTicks(take, put, id, at, bucket));
+                    coverage.setLong(3, ticks);
                     coverage.setInt(4, bucket.ranges.size() > 1 ? bucket.partial | HOLE : bucket.partial);
                     coverage.executeUpdate();
                     save.setLong(1, at);
@@ -168,7 +176,8 @@ final class EnergyHistory {
 
     private long mergeTicks(PreparedStatement take, PreparedStatement put, String id, long at, Bucket bucket)
         throws SQLException {
-        if (bucket.ranges.isEmpty()) return 0;
+        // 单独补终点时仍须读取已落库的区间，避免把原来的中间缺口误判为连续。
+        if (bucket.ranges.isEmpty() && bucket.endTick < 0) return 0;
         long delta = 0;
         take.setLong(1, at);
         take.setString(2, id);

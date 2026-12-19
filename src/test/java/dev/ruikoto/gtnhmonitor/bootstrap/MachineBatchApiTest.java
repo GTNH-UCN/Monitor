@@ -109,6 +109,28 @@ class MachineBatchApiTest {
             assertEquals(2, logCount(runtime, alice, "personal", "add_favorite"));
             assertEquals(1, logCount(runtime, alice, "shared", "create_group"));
             assertEquals(3, logCount(runtime, alice, "shared", "set_labels"));
+            // 详情页仍持有批量编辑前的备注，不能用它覆盖刚追加的内容。
+            String labelsPath = "/machines/" + first + "/labels";
+            JsonObject edit = new JsonObject();
+            edit.addProperty("alias", "A02");
+            edit.addProperty("notes", "原备注");
+            JsonObject before = new JsonObject();
+            before.addProperty("alias", "A01");
+            before.addProperty("notes", "原备注");
+            edit.add("expectedLabels", before);
+            assertEquals(400, request(dashboard, alice, "PATCH", labelsPath, edit).status);
+            before.add("groupId", JsonNull.INSTANCE);
+            assertEquals(409, request(dashboard, alice, "PATCH", labelsPath, edit).status);
+            before.addProperty("groupId", runtime.labels().get(first).groupId.toString());
+            assertEquals(409, request(dashboard, alice, "PATCH", labelsPath, edit).status);
+            assertEquals("原备注\n周一检修", runtime.labels().get(first).notes);
+            assertEquals(3, logCount(runtime, alice, "shared", "set_labels"));
+            before.addProperty("notes", "原备注\n周一检修");
+            edit.add("groupId", before.get("groupId"));
+            edit.add("notes", before.get("notes"));
+            assertEquals(200, request(dashboard, alice, "PATCH", labelsPath, edit).status);
+            assertEquals("A02", runtime.labels().get(first).alias);
+            assertEquals(before.get("groupId").getAsString(), runtime.labels().get(first).groupId.toString());
             // 重放旧预览会先遇到备注版本冲突，不能重复追加。
             assertEquals(409, post(dashboard, alice, body).status);
             assertEquals("周一检修", runtime.labels().get(second).notes);
@@ -166,6 +188,19 @@ class MachineBatchApiTest {
                 }
             }
             assertEquals(Collections.singleton(current), runtime.read(sql -> MonitorHistory.favorites(sql, alice.accountId)));
+            JsonObject edit = new JsonObject();
+            edit.addProperty("alias", "换号后的机器");
+            JsonObject before = new JsonObject();
+            for (String field : Arrays.asList("alias", "groupId", "notes")) before.add(field, JsonNull.INSTANCE);
+            edit.add("expectedLabels", before);
+            String labelsPath = "/machines/" + old + "/labels";
+            assertEquals(200, request(dashboard, alice, "PATCH", labelsPath, edit).status);
+            assertEquals("换号后的机器", runtime.labels().get(current).alias);
+            assertEquals(409, request(dashboard, alice, "PATCH", labelsPath, edit).status);
+            before.addProperty("alias", "换号后的机器");
+            edit.addProperty("notes", "新备注");
+            assertEquals(200, request(dashboard, alice, "PATCH", labelsPath, edit).status);
+            assertEquals("新备注", runtime.labels().get(current).notes);
             for (String method : Arrays.asList("DELETE", "PUT")) {
                 // 同一请求重放时不重复记账。
                 for (int i = 0; i < 2; i++) {

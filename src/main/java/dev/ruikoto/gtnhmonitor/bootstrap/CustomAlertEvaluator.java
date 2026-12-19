@@ -84,6 +84,10 @@ final class CustomAlertEvaluator {
         deferred.computeIfPresent(machine, (id, count) -> count == 1 ? null : count - 1);
     }
 
+    boolean isDeferred(UUID machine) {
+        return deferred.containsKey(machine);
+    }
+
     /** 按已提交的映射迁移运行证据与规则计时。独立归档只丢弃本机状态，旧投递由同一数据库事务撤销。 */
     void reconcileIdentities(Map<UUID, UUID> changes) {
         if (changes.isEmpty()) return;
@@ -204,7 +208,7 @@ final class CustomAlertEvaluator {
             BindingKey key = entry.getKey();
             AlertRule rule = index.enabled.get(key.ruleId);
             MachineSnapshot machine = live.get(key.machineId);
-            if (deferred.containsKey(key.machineId)) continue;
+            if (isDeferred(key.machineId)) continue;
             RuleBinding binding = entry.getValue();
             if (!appliesTo(rule, machine, binding.kind, binding.threshold, binding.fault)
                 || (binding.active && rule.oneShot)) {
@@ -212,7 +216,7 @@ final class CustomAlertEvaluator {
             }
         }
         for (BindingKey stale : staleKeys) {
-            if (deferred.containsKey(stale.machineId)) continue;
+            if (isDeferred(stale.machineId)) continue;
             RuleBinding existing = bindings.get(stale);
             if (existing != null && existing.active) {
                 MachineSnapshot snapshot = live.get(stale.machineId);
@@ -227,7 +231,7 @@ final class CustomAlertEvaluator {
         Set<UUID> liveIds = live.keySet();
         for (Iterator<UUID> it = tracks.keySet().iterator(); it.hasNext();) {
             UUID id = it.next();
-            if (!liveIds.contains(id) && !deferred.containsKey(id)) it.remove();
+            if (!liveIds.contains(id) && !isDeferred(id)) it.remove();
         }
 
         // 评估所有当前机器快照（非 MACHINE_REMOVED 规则先于 MACHINE_REMOVED 执行，避免移除收敛误伤新告警）
@@ -240,7 +244,7 @@ final class CustomAlertEvaluator {
         Set<Long> consumed = new HashSet<>();
         BitSet matching = new BitSet();
         for (MachineSnapshot machine : machines) {
-            if (deferred.containsKey(machine.machineId)) continue;
+            if (isDeferred(machine.machineId)) continue;
             MachineTrack track = tracks.computeIfAbsent(machine.machineId, ignored -> new MachineTrack());
             SampleBaseline baseline = pendingBaselines.get(machine.machineId);
             // 并发发布的新观察不能作为较早快照的停机证据。

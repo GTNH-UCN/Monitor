@@ -39,6 +39,12 @@ describe('用电统计', () => {
     expect(validEnergyReport({...report, buckets:report.buckets.slice(1)})).toBeFalsy()
     expect(validEnergyReport({...report, totalEu:'NaN'})).toBeFalsy()
   })
+  it('全站有读数但分类未出现的时段不应携带有效 tick', () => {
+    const buckets = report.buckets.map(bucket => ({...bucket, noMatch:bucket.ticks === 0}))
+    expect(validEnergyReport({...report, buckets})).toBe(true)
+    buckets[0].noMatch = true
+    expect(validEnergyReport({...report, buckets})).toBe(false)
+  })
   it('数值与颜色适用于大整数和细小占比', () => {
     expect(scaled('9223372036854775808','EU')).toBe('9.22 EEU')
     expect(scaled(999999,'EU/t')).toBe('1 MEU/t')

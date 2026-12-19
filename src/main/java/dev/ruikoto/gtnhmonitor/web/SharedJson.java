@@ -1,10 +1,13 @@
 package dev.ruikoto.gtnhmonitor.web;
 
 import java.io.BufferedWriter;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.zip.GZIPInputStream;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
@@ -19,6 +22,29 @@ final class SharedJson {
 
     SharedJson(Object value) throws IOException {
         raw = encode(value);
+        etag = HttpCompression.weakEtag(raw);
+    }
+
+    /** 续页只保留较小的编码和原长度，避免完整页挤掉尚未读取的状态。 */
+    static final class Packed {
+        final byte[] bytes;
+        final int length;
+
+        Packed(SharedJson page) throws IOException {
+            bytes = page.gzip();
+            length = page.raw.length;
+        }
+    }
+
+    SharedJson(Packed page) throws IOException {
+        compressed = page.bytes;
+        if (page.length == compressed.length) raw = compressed;
+        else {
+            raw = new byte[page.length];
+            try (DataInputStream input = new DataInputStream(new GZIPInputStream(new ByteArrayInputStream(compressed)))) {
+                input.readFully(raw);
+            }
+        }
         etag = HttpCompression.weakEtag(raw);
     }
 

@@ -215,6 +215,7 @@ public final class EnergyQuery {
     public static final class Bucket {
         public final long startedAt;
         public long ticks;
+        public boolean noMatch;
         public boolean partial;
         public String eu;
         private transient long covered;
@@ -256,6 +257,7 @@ public final class EnergyQuery {
     public static final class Result {
         public final long from, to, bucketMs;
         public Long availableFrom, availableTo, peakAt;
+        public long observedTicks;
         public Double averageEut, peakEut;
         public String totalEu;
         public final Bucket[] buckets;
@@ -287,15 +289,16 @@ public final class EnergyQuery {
             }
             if (ordered.size() > top) series.add(new Series("__other__", "其他", buckets.length));
             BigInteger total = BigInteger.ZERO;
-            long ticks = 0;
             for (int i = 0; i < buckets.length; i++) {
                 Bucket bucket = buckets[i];
+                // 分类贡献共用全站分母。先累计再处理空分类，避免放大后平均功率随绘图粒度改变。
+                observedTicks += bucket.ticks;
+                bucket.noMatch = !bucket.matched && bucket.ticks > 0;
                 if (!bucket.matched) bucket.ticks = 0;
                 bucket.partial |= bucket.covered < bucketMs;
                 if (bucket.ticks == 0) continue;
                 BigInteger value = all.value(i);
                 total = total.add(value);
-                ticks += bucket.ticks;
                 bucket.eu = value.toString();
                 double power = value.doubleValue() / bucket.ticks;
                 if (peakEut == null || power > peakEut) {
@@ -310,7 +313,7 @@ public final class EnergyQuery {
                 if (series.size() > top) series.get(top).eu[i] = value.toString();
             }
             totalEu = total.toString();
-            if (ticks != 0) averageEut = total.doubleValue() / ticks;
+            if (peakEut != null) averageEut = total.doubleValue() / observedTicks;
         }
     }
 }

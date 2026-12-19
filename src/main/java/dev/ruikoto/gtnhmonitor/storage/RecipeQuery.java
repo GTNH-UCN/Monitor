@@ -58,6 +58,7 @@ public final class RecipeQuery {
     private boolean migrating;
     private long evicted;
     private long expired;
+    private long purgeVersion;
     private int corruptBlocks;
     private Entry before;
 
@@ -152,7 +153,7 @@ public final class RecipeQuery {
     private void snapshot(String cursor) throws SQLException {
         try (Statement query = sql.createStatement();
             ResultSet row = query.executeQuery("SELECT last_run,last_sequence,evicted,expired,evicted_through,"
-                + "expired_through,(SELECT coalesce(max(id),0) FROM machine_state_events),pending"
+                + "expired_through,(SELECT coalesce(max(id),0) FROM machine_state_events),pending,purge_version,purged_through"
                 + " FROM recipe_stats WHERE singleton=1")) {
             if (!row.next()) throw new SQLException("缺少配方存储状态");
             maxSequence = row.getLong(1) == currentRun ? row.getLong(2) : 0;
@@ -162,9 +163,11 @@ public final class RecipeQuery {
             long expiredThrough = row.getLong(6);
             maxObservation = row.getLong(7);
             migrating = row.getLong(8) > 0;
+            purgeVersion = row.getLong(9);
+            long purgedThrough = row.getLong(10);
             if (!cursor.isEmpty()) {
                 String[] fields = cursor.split(":", -1);
-                if (fields.length != 11) throw new IllegalArgumentException("配方游标无效，请刷新后重试");
+                if (fields.length != 12) throw new IllegalArgumentException("配方游标无效，请刷新后重试");
                 long[] values = new long[fields.length];
                 for (int i = 0; i < values.length; i++) values[i] = number(fields[i]);
                 before = new Entry(values[0], values[2], values[1]);
@@ -175,7 +178,9 @@ public final class RecipeQuery {
                     || before.run < 0 || cutoff < 0 || cutoff > now || values[6] < 0 || values[7] < 0
                     || values[10] != filter || values[6] > maxSequence || values[7] > maxObservation
                     || (values[8] != evicted && evictedThrough >= lower())
-                    || (values[9] != expired && expiredThrough >= lower())) {
+                    || (values[9] != expired && expiredThrough >= lower())
+                    // 状态观测可能早于逐次提交的保留线。
+                    || (values[11] != purgeVersion && purgedThrough >= from)) {
                     throw new IllegalArgumentException("配方分页范围已变化，请刷新后重试");
                 }
                 maxSequence = values[6];
@@ -188,7 +193,8 @@ public final class RecipeQuery {
 
     private String cursor(Entry tail) {
         return tail.at + ":" + tail.sequence + ":" + tail.run + ":" + from + ":" + to + ":" + cutoff
-            + ":" + maxSequence + ":" + maxObservation + ":" + evicted + ":" + expired + ":" + filter;
+            + ":" + maxSequence + ":" + maxObservation + ":" + evicted + ":" + expired + ":" + filter
+            + ":" + purgeVersion;
     }
 
     private void coverage(MonitorHistory.HistoryIds identities) throws SQLException {

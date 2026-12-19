@@ -205,13 +205,18 @@ final class RuntimeDashboard implements DashboardBackend {
             }
             if (request.path.matches("/machines/[^/]+/labels")) {
                 if (!request.method.equals("PATCH")) return method("PATCH");
-                UUID id = runtime.currentId(uuidPart(request, 2));
-                return Response.ok(sharedWrite(request, sql -> {
+                UUID requested = uuidPart(request, 2);
+                return sharedWrite(request, sql -> {
                     requireBoundAccount(sql, request);
-                    return MonitorHistory.setLabels(sql, id,
+                    // 排队期间可能换号或被其他人编辑。身份解析、原值校验与写入使用同一事务。
+                    UUID id = MonitorHistory.canonicalId(sql, requested);
+                    if (request.body.has("expectedLabels") && !labelsMatch(sql, id, request.body.get("expectedLabels"))) {
+                        return error(409, "labels_conflict", "机器资料已变更，请核对最新内容后再保存");
+                    }
+                    return Response.ok(MonitorHistory.setLabels(sql, id,
                         string(request.body, "alias", null), optionalLong(request.body, "groupId"),
-                        string(request.body, "notes", null), request.player.accountId, System.currentTimeMillis());
-                }));
+                        string(request.body, "notes", null), request.player.accountId, System.currentTimeMillis()));
+                });
             }
             if (request.path.matches("/machines/[^/]+/teleport")) {
                 if (!request.method.equals("POST")) return method("POST");
@@ -333,6 +338,24 @@ final class RuntimeDashboard implements DashboardBackend {
             entry.response.completeExceptionally(ex);
             synchronized (trends) { trends.remove(key, entry); }
             throw ex;
+        }
+    }
+
+    private static boolean labelsMatch(java.sql.Connection sql, UUID id, JsonElement expected) throws java.sql.SQLException {
+        if (!expected.isJsonObject()) throw new IllegalArgumentException("原机器资料无效");
+        JsonObject before = expected.getAsJsonObject();
+        if (!before.has("alias") || !before.has("groupId") || !before.has("notes")) {
+            throw new IllegalArgumentException("请同时核对原别名、分组和备注");
+        }
+        try (var query = sql.prepareStatement("SELECT 1 FROM machines LEFT JOIN machine_labels USING(machine_id)"
+            + " WHERE machine_id=? AND alias IS ? AND machine_labels.group_id IS ? AND notes IS ?")) {
+            query.setString(1, id.toString());
+            query.setString(2, string(before, "alias", null));
+            query.setObject(3, groupId(before.get("groupId")));
+            query.setString(4, string(before, "notes", null));
+            try (var result = query.executeQuery()) {
+                return result.next();
+            }
         }
     }
 

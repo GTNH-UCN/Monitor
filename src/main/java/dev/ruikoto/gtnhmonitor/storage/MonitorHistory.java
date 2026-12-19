@@ -35,6 +35,8 @@ public final class MonitorHistory {
     private static final String FAULT_WORLD_FILTER = " AND (m.world_id=? OR m.world_id IS NULL)";
 
     private static final String CURRENT = " AND NOT EXISTS (SELECT 1 FROM machine_identity WHERE old_id=machine_id)";
+    private static final String IDENTITY_COLUMNS = "SELECT machine_id,dimension,x,y,z,meta_id,machine_class,"
+        + "observed_at,sequence FROM machines WHERE world_id=? AND availability<>'REMOVED'" + CURRENT;
     private static final String CURRENT_TARGET = " AND (scope<>'MACHINE' OR NOT EXISTS"
         + " (SELECT 1 FROM machine_identity WHERE old_id=target_key))";
 
@@ -105,15 +107,62 @@ public final class MonitorHistory {
 
     /** 仅恢复当前世界中的旧快照，其他世界的历史仍保存在数据库。 */
     public static List<MachineSnapshot> lastMachines(Connection connection, UUID worldId) throws SQLException {
-        List<MachineSnapshot> result = knownMachines(connection, worldId, MAX_RESTORED_MACHINES);
+        return unknownMachines(connection, worldId, MAX_RESTORED_MACHINES);
+    }
+
+    private static List<MachineSnapshot> unknownMachines(Connection connection, UUID worldId, int limit) throws SQLException {
+        List<MachineSnapshot> result = knownMachines(connection, worldId, limit);
         result.replaceAll(s -> s.withAvailability(MachineSnapshot.Availability.UNKNOWN, s.observedAt, s.sequence, s.gameTick));
         return result;
+    }
+
+    /** 看板之外仅保留身份和空位核验所需的字段，不为历史机器反序列化配方。 */
+    public static List<MachineSnapshot> startupMachines(Connection connection, UUID worldId, long removedAfter, int liveLimit)
+        throws SQLException {
+        List<MachineSnapshot> result = unknownMachines(connection, worldId, liveLimit);
+        if (worldId != null && result.size() == liveLimit) {
+            // 与 knownMachines 用相同顺序划分，时间相同的机器也不能重复或遗漏。
+            try (PreparedStatement sql = connection.prepareStatement(
+                IDENTITY_COLUMNS + " ORDER BY observed_at DESC,machine_id LIMIT -1 OFFSET ?")) {
+                sql.setString(1, worldId.toString());
+                sql.setInt(2, liveLimit);
+                try (ResultSet rows = sql.executeQuery()) {
+                    while (rows.next()) result.add(identity(rows, worldId));
+                }
+            }
+        }
+        appendRemoved(connection, worldId, removedAfter, result);
+        return result;
+    }
+
+    /** 换号提交前，旧 UUID 仍拥有持久化规则，按当时的型号核对收件范围。 */
+    public static MachineSnapshot pendingIdentity(Connection connection, UUID worldId, UUID machineId) throws SQLException {
+        try (PreparedStatement sql = connection.prepareStatement(IDENTITY_COLUMNS + " AND machine_id=?")) {
+            sql.setString(1, worldId.toString());
+            sql.setString(2, machineId.toString());
+            try (ResultSet rows = sql.executeQuery()) {
+                return rows.next() ? identity(rows, worldId) : null;
+            }
+        }
+    }
+
+    private static MachineSnapshot identity(ResultSet row, UUID worldId) throws SQLException {
+        return new MachineSnapshot(UUID.fromString(row.getString("machine_id")), worldId, row.getInt("dimension"),
+            row.getInt("x"), row.getInt("y"), row.getInt("z"), row.getInt("meta_id"), null, row.getString("machine_class"),
+            MachineSnapshot.Availability.UNKNOWN, MachineSnapshot.Activity.UNKNOWN, null, null, MachineSnapshot.EnergyKind.UNKNOWN,
+            row.getLong("observed_at"), row.getLong("sequence"), 0, 0, 0, null, null);
     }
 
     /** 恢复当前世界快照，包含 24 小时内刚移除、尚未永久清理的机器。 */
     public static List<MachineSnapshot> lastMachines(Connection connection, UUID worldId, long removedAfter)
         throws SQLException {
         List<MachineSnapshot> result = lastMachines(connection, worldId);
+        appendRemoved(connection, worldId, removedAfter, result);
+        return result;
+    }
+
+    private static void appendRemoved(Connection connection, UUID worldId, long removedAfter, List<MachineSnapshot> result)
+        throws SQLException {
         try (PreparedStatement sql = connection.prepareStatement(
             "SELECT snapshot_json, COALESCE(removed_at, observed_at) AS removed_at FROM machines"
                 + " WHERE availability='REMOVED' AND COALESCE(removed_at, observed_at)>?" + CURRENT
@@ -127,7 +176,6 @@ public final class MonitorHistory {
                 }
             }
         }
-        return result;
     }
 
     /** 保留尚未确认恢复的故障类别，避免重启造成重复告警。 */

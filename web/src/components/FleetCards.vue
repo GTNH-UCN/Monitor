@@ -80,7 +80,7 @@ function select(id:string, event:MouseEvent) {
       :data-id="m.machineId" :class="{marked:board.multi && board.checked.has(m.machineId)}"
       @pointerover="reveal($event,m)" @pointerleave="dismiss" @focusin="reveal($event,m)" @focusout="dismiss">
       <label v-if="board.multi" class="check">
-        <input type="checkbox" :disabled="m.availability === 'REMOVED' && !board.checked.has(m.machineId)" :aria-label="'选择 '+machineName(m)" :checked="board.checked.has(m.machineId)" @click="checkBox(m.machineId, $event)">
+        <input type="checkbox" :disabled="!board.canSelect(m.machineId)" :aria-label="'选择 '+machineName(m)" :checked="board.checked.has(m.machineId)" @click="checkBox(m.machineId, $event)">
       </label>
       <MachineCard v-if="!board.compact" :machine="m" :selected="board.selected===m.machineId"
         :favorite="board.favorites.has(m.machineId)" :layout="board.density" :icon-pack="board.iconPack"

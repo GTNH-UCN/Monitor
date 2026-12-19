@@ -212,7 +212,8 @@ def energy_query(client, collector, preset, end):
     if (total <= 0 or total != sum(buckets) or total != sum(int(row["totalEu"]) for row in page["ranking"])
             or buckets != stacked or len(page["series"]) > 9 or len(page["ranking"]) != categories):
         raise ValueError(f"{preset} 统计为空、分类数量错误或堆积合计不符")
-    if (not sum(ticks) or not math.isclose(page["averageEut"], total / sum(ticks))
+    observed = page["observedTicks"]
+    if (not observed or observed < sum(ticks) or not math.isclose(page["averageEut"], total / observed)
             or not math.isclose(page["peakEut"], max(eu / n for eu, n in zip(buckets, ticks) if n))):
         raise ValueError(f"{preset} 区间平均功率或分桶峰值功率不符")
 
