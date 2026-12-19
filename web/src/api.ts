@@ -285,7 +285,7 @@ export async function request<T>(path: string, method = 'GET', csrf?: string, bo
   if (cached) headers.set('If-None-Match', cached.etag)
   if (csrf) headers.set('X-CSRF-Token', csrf)
   if (body !== undefined) headers.set('Content-Type', 'application/json')
-  const response = await fetch('/api/v1' + path, {
+  const response = await fetch(import.meta.env.BASE_URL + 'api/v1' + path, {
     method, headers, credentials: 'same-origin', cache: 'no-store', redirect: 'manual',
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),

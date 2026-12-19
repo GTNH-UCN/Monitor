@@ -1,3 +1,4 @@
+const SCOPE = new URL(self.registration.scope).pathname;
 const CACHE_NAME = 'gtnh-monitor-static-v1';
 
 const OFFLINE_HTML = `<!doctype html>
@@ -107,7 +108,9 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin || isBypassPath(url.pathname)) return;
+  if (url.origin !== self.location.origin || !url.pathname.startsWith(SCOPE)) return;
+  const path = url.pathname.slice(SCOPE.length - 1);
+  if (isBypassPath(path)) return;
 
   if (request.mode === 'navigate') {
     event.respondWith(
@@ -119,7 +122,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (isImmutableAssetPath(url.pathname)) {
+  if (isImmutableAssetPath(path)) {
     event.respondWith(
       caches.open(CACHE_NAME)
         .then((cache) => cache.match(request).then((cached) => cached || fetchAndCache(cache, request)))
@@ -128,7 +131,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (isRevalidatedIconPath(url.pathname)) {
+  if (isRevalidatedIconPath(path)) {
     event.respondWith(
       caches.open(CACHE_NAME)
         .then((cache) =>

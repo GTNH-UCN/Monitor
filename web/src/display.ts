@@ -146,8 +146,9 @@ export function progressPercent(machine: Machine) {
 export function resourceIcon(resource: Resource | Pick<Machine, 'display' | 'icons' | 'icon' | 'iconUrl'>, pack: IconPack = 'vanilla') {
   const display = 'display' in resource ? resource.display : undefined
   const icons = display?.icons ?? resource.icons
-  return [icons?.[pack], icons?.vanilla, display?.iconUrl, resource.iconUrl, resource.icon]
+  const path = [icons?.[pack], icons?.vanilla, display?.iconUrl, resource.iconUrl, resource.icon]
     .find(url => url?.startsWith('/') && !url.startsWith('//'))
+  return path && import.meta.env.BASE_URL + path.slice(1)
 }
 export function resourceName(resource: Resource) {
   return resource.displayName || resource.name || resource.registryId || resource.identifier || '未知资源'

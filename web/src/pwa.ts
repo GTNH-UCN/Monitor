@@ -52,7 +52,7 @@ export function initPwa() {
 
   if ('serviceWorker' in navigator && window.isSecureContext) {
     const register = () => {
-      navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' }).catch(() => {
+      navigator.serviceWorker.register(import.meta.env.BASE_URL + 'sw.js', { updateViaCache: 'none' }).catch(() => {
         /* 浏览器限制或开发环境不允许注册 Service Worker 时静默回退 */
       })
     }
